@@ -1,0 +1,72 @@
+/// Tests for `pdf` font tables: CMap rows, their limits, and glyph names.
+namespace pdf
+
+priv fn cmap_rows(src: str) -> Vec<CodeRange> fails { Error } {
+    let ranges: Vec<CodeRange> = []
+    let prefixes = std.bytes.Bytes.new()
+    let code_len: [u8; 256] = [0u8; 256]
+    parse_cmap(src, mut ranges, mut prefixes, mut code_len)?
+    ranges
+}
+
+test "malformed CMap rows are skipped and the rest is kept" {
+    // Odd digits, bad digits, a 5-byte code, a reversed range, and a missing target.
+    let rows = cmap_rows("beginbfchar <1> <0041> <0G> <0042> <0102030405> <0043> <04> <0044> endbfchar beginbfrange <09> <05> <0041> <0A> <0B> endbfrange beginbfchar <06> <0046> endbfchar")?
+    assert rows.len() == 2
+    assert rows[0].first == 4 && rows[0].target.scalar == 'D'
+    assert rows[1].first == 6 && rows[1].target.scalar == 'F'
+    assert cmap_rows("beginbfchar <01> <0041> <02 ")?.len() == 1
+    assert cmap_rows("beginbfrange <01> <05> [<0041> <0042>")?.len() == 2
+    assert cmap_rows("beginbfrange <01> <02> [<0041> <0042> <0043>] endbfrange")?.len() == 2
+    assert cmap_rows(") > >> ] } endbfchar beginbfchar")?.len() == 0
+    assert cmap_rows("")?.len() == 0
+}
+
+/// The scalar `rows` give each code of `0..n` by a plain scan: the row that starts last wins, and
+/// the later one of two that start together.
+priv fn ref_scalar(rows: [CodeRange], code: u32) -> u32 {
+    let best: Option<CodeRange> = .None
+    for r in rows {
+        if r.first > code || r.last < code { continue }
+        if best is .Some(b) && b.first > r.first { continue }
+        best = .Some(r)
+    }
+    if best is .Some(b) { mapped_scalar(b, code) } else { 0 }
+}
+
+test "overlapping CMap ranges sort into disjoint ones with the same meaning" {
+    let target = MapTarget { scalar: 0x100, prefix_start: 0, prefix_len: 0 }
+    let seed: u64 = 7
+    for _ in 0..200 {
+        let rows: Vec<CodeRange> = []
+        for i in 0u32..12 {
+            seed = (seed * 48271) % 2147483647
+            let first = (seed % 40).to_u32()
+            let last = first + ((seed / 64) % 20).to_u32()
+            rows.push(CodeRange { first, last, target: MapTarget { scalar: 0x100 * (i + 1), ..target } })
+        }
+        let sorted = rows.clone()
+        sort_ranges(mut sorted, 0)
+        for i in 1..sorted.len() { assert sorted[i - 1].last < sorted[i].first }
+        for code in 0u32..64 { assert ref_scalar(sorted, code) == ref_scalar(rows, code) }
+    }
+}
+
+test "a range that ends at the last code does not overflow" {
+    let rows = cmap_rows("beginbfrange <00000000> <FFFFFFFF> <0041> <00000005> <FFFFFFFF> <0061> <FFFFFFFE> <FFFFFFFF> <0030> endbfrange")?
+    assert rows.len() == 3
+    assert rows[2].first == 0xFFFF_FFFE && rows[2].last == 0xFFFF_FFFF
+    assert mapped_scalar(rows[1], 0xFFFF_FFFD) == 0
+}
+
+test "GLYPHS is sorted so the binary search finds every name" {
+    for i in 1..GLYPHS.len() { assert std.bytes.cmp(GLYPHS[i - 1].0, GLYPHS[i].0) is .Less }
+    for g in GLYPHS { assert glyph_scalar(g.0) == g.1 }
+}
+
+test "CMap rows are capped across all fonts" {
+    let row = CodeRange { first: 1, last: 1, target: MapTarget { scalar: 65, prefix_start: 0, prefix_len: 0 } }
+    let ranges = Vec.filled(MAX_DOC_CMAP_ROWS - 1, row)
+    push_range(mut ranges, row)?
+    assert (try push_range(mut ranges, row)) is .Err(.LimitExceeded { .. })
+}
