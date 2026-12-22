@@ -1,5 +1,5 @@
-/// Tests for `pdf` font decoding: CMaps, encodings, glyph names, undecoded codes,
-/// and limits on hostile fonts.
+/// Tests for `pdf` font decoding: CMaps, encodings, glyph names, undecoded codes, gaps between
+/// placed glyphs, and limits on hostile fonts.
 namespace pdf
 
 /// Text and summary of a one-page PDF. `fonts` is the page's `/Font` dictionary body, and `objs`
@@ -215,6 +215,21 @@ test "a missing font shows ASCII only and a broken one shows nothing as text" {
     let map = "<< /Length 2 /Filter /LZWDecode >>\nstream\nxx\nendstream"
     let (filter, _) = font_text("/F1 4 0 R", [COMPOSITE, map], "BT /F1 10 Tf <0041> Tj ET")?
     assert filter.undecoded == 1
+}
+
+test "a Td adds a space only when it leaves a gap after the last glyph" {
+    let font = "<< /Subtype /Type1 /Encoding /WinAnsiEncoding /FirstChar 65 /Widths [500 500.0 6 0 R] >>"
+    let content = "BT /F1 10 Tf (A) Tj 5 0 Td (B) Tj 5.2 0 Td [(A) -100 (B)] TJ 14 0 Td (C) Tj 0 -12 Td (A) Tj /F2 20 Tf (B) Tj 15 0 Td (A) Tj 1 Tc 11 0 Td (A) Tj (A) Tj 26 0 Td (B) Tj ET"
+    let (_, text) = font_text("/F1 4 0 R /F2 5 0 R", [font.clone(), font, "250"], content)?
+    assert text == "ABAB C\nABAAA B\n\x0c"
+}
+
+test "2-byte glyphs placed one by one use the widths in W" {
+    let font = "<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 5 0 R /DescendantFonts [<< /DW 1000 /W [3 [250] 65 66 500] >>] >>"
+    let map = stream_obj("1 beginbfrange <0020> <007E> <0020> endbfrange")
+    let content = "BT /F1 10 Tf <0041> Tj 5 0 Td <0042> Tj 5 0 Td <0043> Tj 10 0 Td <0041> Tj 7.5 0 Td <0042> Tj ET"
+    let (_, text) = font_text("/F1 4 0 R", [font, map], content)?
+    assert text == "ABCA B\n\x0c"
 }
 
 test "font data has its own budget and output limits still hold" {

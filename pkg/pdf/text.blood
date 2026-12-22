@@ -26,7 +26,6 @@ priv enum TjItem {
     Kern(f64),
 }
 
-@derive(Copy)
 priv struct TextState {
     priv in_text: bool,
     priv has_on_line: bool,
@@ -34,6 +33,13 @@ priv struct TextState {
     priv tm_y: f64,
     /// Current font: an index into `TextFonts.fonts`.
     priv font: u32,
+    /// Its size, 0 when set outside `BT..ET`, where numbers are not read.
+    priv size: f64,
+    priv char_space: f64,
+    priv word_space: f64,
+    /// Where the string or array operand being read starts.
+    priv operand_start: u64,
+    priv line: LineEnd,
     /// Last name operand, which `Tf` reads.
     priv name_start: u64,
     priv name_end: u64,
@@ -318,10 +324,11 @@ priv fn skip_non_text(stream: [u8], p0: u64, slen: u64, data: [u8], mut doc: Doc
 priv fn apply_font_op(stream: [u8], at: u64, n: u64, data: [u8], mut doc: Doc, mut fonts: TextFonts, mut st: TextState) fails { Error } {
     let c0 = stream[at]
     if n == 1 {
-        if c0 == 'q' { save_font(mut fonts, st.font) }
-        else if c0 == 'Q' && restore_font(mut fonts) is .Some(font) { st.font = font }
+        if c0 == 'q' { save_font(mut fonts, st.font, st.size) }
+        else if c0 == 'Q' && restore_font(mut fonts) is .Some(state) { st.font = state.0; st.size = state.1 }
     } else if n == 2 && c0 == 'T' && stream[at + 1] == 'f' {
         st.font = select_font(data, mut doc, mut fonts, stream[st.name_start..st.name_end])?
+        st.size = 0.0
     }
 }
 
@@ -375,7 +382,7 @@ priv fn extract_stream_text(
     ops.clear(); tj.clear()
     fonts.saved.clear(); fonts.unsaved = 0
     let lex = Lexer.new(0, stream.len())
-    let st = TextState { in_text: false, has_on_line: false, has_tm: false, tm_y: 0.0, font: NO_FONT, name_start: 0, name_end: 0 }
+    let st = TextState { in_text: false, has_on_line: false, has_tm: false, tm_y: 0.0, font: NO_FONT, size: 0.0, char_space: 0.0, word_space: 0.0, operand_start: 0, line: LINE_START, name_start: 0, name_end: 0 }
     let arr_depth: u64 = 0; let arr_start: u64 = 0; let in_top_arr: bool = false
     let dict_depth: u64 = 0; let open_kinds: [u8; 128] = [0u8; 128]; let open_len: u64 = 0
     let slen = stream.len(); let p: u64 = skip_non_text(stream, 0u64, slen, data, mut doc, mut fonts, mut st)?
@@ -394,6 +401,7 @@ priv fn extract_stream_text(
                             let q = if p < slen && stream[p] == ' ' { p + 1u64 } else { p }
                             if q + 2u64 <= slen && stream[q] == 'T' && stream[q + 1u64] == 'j' && (q + 2u64 == slen || !is_pdf_regular(stream[q + 2u64])) {
                                 push_codes(mut out, mut fonts, st.font, stream[s..e], max_out)?
+                                note_shown(mut st.line, stream, data, mut doc, mut fonts, shown_text(st, s - 1u64, q))?
                                 if e > s { st.has_on_line = true }
                                 ops.clear(); tj.clear(); in_top_arr = false; arr_start = 0u64
                                 p = q + 2u64
@@ -421,13 +429,14 @@ priv fn extract_stream_text(
                 if st.in_text && shows_ascii(fonts, st.font) {
                     let (ok, np, nol) = try_emit_tj_fast(stream, p, slen, mut out, max_out, st.has_on_line, mut fonts.codes)
                     if ok {
+                        note_shown(mut st.line, stream, data, mut doc, mut fonts, shown_text(st, p, np - 2u64))?
                         st.has_on_line = nol
                         ops.clear(); tj.clear(); in_top_arr = false; arr_start = 0u64
                         p = np; continue
                     }
                 }
                 arr_depth = 1u64; open_kinds[open_len] = 0u8; open_len += 1u64
-                arr_start = tj.len(); in_top_arr = true; p += 1u64; continue
+                arr_start = tj.len(); in_top_arr = true; st.operand_start = p; p += 1u64; continue
             } else if b == ']' && arr_depth == 1u64 && open_len > 0u64 && open_kinds[open_len - 1u64] == 0u8 {
                 if in_top_arr && st.in_text && tj.len() >= arr_start { ops.push(.Array { start: arr_start, len: tj.len() - arr_start }) }
                 in_top_arr = false; arr_start = 0u64; arr_depth = 0u64; open_len -= 1u64; p = if !st.in_text { skip_non_text(stream, p + 1u64, slen, data, mut doc, mut fonts, mut st)? } else { p + 1u64 }; continue
@@ -459,10 +468,11 @@ priv fn extract_stream_text(
                 let kl = q - p
                 if arr_depth == 0u64 && !(kl == 2u64 && b == 'B' && stream[p + 1u64] == 'I') {
                     if !st.in_text {
-                        if kl == 2u64 && b == 'B' && stream[p + 1u64] == 'T' { st = TextState { in_text: true, has_on_line: false, has_tm: false, tm_y: 0.0, ..st } }
+                        if kl == 2u64 && b == 'B' && stream[p + 1u64] == 'T' { st = TextState { in_text: true, has_on_line: false, has_tm: false, tm_y: 0.0, line: LINE_START, ..st } }
                         else if kl <= 2u64 { apply_font_op(stream, p, kl, data, mut doc, mut fonts, mut st)? }
                     } else {
                         if kl == 2u64 && b == 'T' && stream[p + 1u64] == '*' {
+                            st.line = LINE_START
                             if st.has_on_line { push_out_byte(mut out, '\n', max_out)?; st.has_on_line = false }
                         } else {
                             dispatch_text_op(stream, p, kl, data, mut doc, mut fonts, ops.view_of(), tj.view_of(), mut st, mut out, max_out)?
@@ -502,6 +512,7 @@ priv fn extract_stream_text(
                 if dict_depth == 0 && arr_depth == 1 {
                     arr_start = tj.len()
                     in_top_arr = true
+                    st.operand_start = tok.tok_start
                 }
             },
             .RBracket => {
@@ -575,7 +586,7 @@ priv fn extract_stream_text(
                 }
                 if !st.in_text {
                     if n == 2 && stream[tok.start] == 'B' && stream[tok.start + 1] == 'T' {
-                        st.in_text = true; st.has_on_line = false; st.has_tm = false; st.tm_y = 0.0
+                        st.in_text = true; st.has_on_line = false; st.has_tm = false; st.tm_y = 0.0; st.line = LINE_START
                     } else if n <= 2 {
                         apply_font_op(stream, tok.start, n, data, mut doc, mut fonts, mut st)?
                     }
@@ -591,6 +602,11 @@ priv fn extract_stream_text(
         check_out_budget(out.len(), 1, max_out)?
         out.push_byte('\n')
     }
+}
+
+/// The last operand, if it is a number.
+priv fn top_number(ops: [ContentOp]) -> Option<f64> {
+    if ops.len() > 0 && ops[ops.len() - 1] is .Num(n) { .Some(n) } else { .None }
 }
 
 @inline(always)
@@ -617,10 +633,17 @@ priv fn emit_str_slice(stream: [u8], kind: StrKind, start: u64, end: u64, mut fo
     fonts.scratch = move codes
 }
 
-priv fn show_top_str(stream: [u8], ops: [ContentOp], min_ops: u64, mut st: TextState, mut fonts: TextFonts, mut out: std.bytes.Bytes, max_out: u64) fails { Error } {
+/// Text in the current font whose operands are `stream[start..end]`.
+@inline
+priv fn shown_text(st: TextState, start: u64, end: u64) -> ShownText {
+    ShownText { start, end, font: st.font, size: st.size, char_space: st.char_space, word_space: st.word_space }
+}
+
+priv fn show_top_str(stream: [u8], at: u64, data: [u8], mut doc: Doc, ops: [ContentOp], min_ops: u64, mut st: TextState, mut fonts: TextFonts, mut out: std.bytes.Bytes, max_out: u64) fails { Error } {
     if ops.len() >= min_ops && ops[ops.len() - 1] is .Str { kind, start, end } {
         let before = out.len()
         emit_str_slice(stream, kind, start, end, mut fonts, st.font, mut out, max_out)?
+        note_shown(mut st.line, stream, data, mut doc, mut fonts, shown_text(st, start - 1, at))?
         if out.len() > before { st.has_on_line = true }
     }
 }
@@ -646,7 +669,8 @@ priv fn dispatch_text_op(
                 push_out_byte(mut out, '\n', max_out)?
                 st.has_on_line = false
             }
-            show_top_str(stream, ops, if c0 == '"' { 3 } else { 1 }, mut st, mut fonts, mut out, max_out)?
+            st.line = LINE_START
+            show_top_str(stream, at, data, mut doc, ops, if c0 == '"' { 3 } else { 1 }, mut st, mut fonts, mut out, max_out)?
         } else {
             apply_font_op(stream, at, n, data, mut doc, mut fonts, mut st)?
         }
@@ -656,7 +680,7 @@ priv fn dispatch_text_op(
     let c1 = stream[at + 1]
     if c0 == 'T' {
         if c1 == 'j' {
-            show_top_str(stream, ops, 1, mut st, mut fonts, mut out, max_out)?
+            show_top_str(stream, at, data, mut doc, ops, 1, mut st, mut fonts, mut out, max_out)?
         } else if c1 == 'J' {
             if ops.len() >= 1 {
                 if ops[ops.len() - 1] is .Array { start, len } {
@@ -674,19 +698,26 @@ priv fn dispatch_text_op(
                             },
                         }
                     }
+                    note_shown(mut st.line, stream, data, mut doc, mut fonts, shown_text(st, st.operand_start, at))?
                 }
             }
         } else if c1 == 'f' {
             apply_font_op(stream, at, n, data, mut doc, mut fonts, mut st)?
+            st.size = top_number(ops) ?? 0.0
+        } else if c1 == 'c' {
+            st.char_space = top_number(ops) ?? 0.0
+        } else if c1 == 'w' {
+            st.word_space = top_number(ops) ?? 0.0
         } else if c1 == 'd' || c1 == 'D' {
             if ops.len() >= 2 {
                 if ops[ops.len() - 2] is .Num(tx) && ops[ops.len() - 1] is .Num(ty) {
                     if f64_abs(ty) > 0.1 {
+                        st.line = LINE_START
                         if st.has_on_line {
                             push_out_byte(mut out, '\n', max_out)?
                             st.has_on_line = false
                         }
-                    } else if tx > 0.5 && st.has_on_line && out.len() > 0 {
+                    } else if (move_along_line(mut st.line, stream, data, mut doc, mut fonts, tx, st.size)? ?? (tx > 0.5)) && st.has_on_line && out.len() > 0 {
                         let last = out.byte(out.len() - 1)
                         if last != ' ' && last != '\n' {
                             push_out_byte(mut out, ' ', max_out)?
@@ -695,6 +726,7 @@ priv fn dispatch_text_op(
                 }
             }
         } else if c1 == '*' {
+            st.line = LINE_START
             if st.has_on_line {
                 push_out_byte(mut out, '\n', max_out)?
                 st.has_on_line = false
@@ -702,6 +734,7 @@ priv fn dispatch_text_op(
         } else if c1 == 'm' {
             if ops.len() >= 6 {
                 if ops[ops.len() - 1] is .Num(f) {
+                    st.line = LINE_START
                     if st.has_tm && f64_abs(f - st.tm_y) > 0.5 && st.has_on_line {
                         push_out_byte(mut out, '\n', max_out)?
                         st.has_on_line = false

@@ -47,8 +47,12 @@ priv struct TextFonts {
     /// Font index plus 1 by `ObjId`, 0 when not loaded.
     priv by_object: Vec<u32>,
     priv page: PageFonts,
-    /// Fonts saved by `q` in the current content stream.
-    priv saved: Vec<u32>,
+    /// By font index: the dictionary it came from, and its widths once a `Td` needs them.
+    priv font_dicts: Vec<Option<ObjId>>,
+    priv font_widths: Vec<FontWidths>,
+    priv widths: Vec<WidthRange>,
+    /// Fonts and sizes saved by `q` in the current content stream.
+    priv saved: Vec<(u32, f64)>,
     priv unsaved: u64,
     /// Decoded bytes and entries that font lookups may still read.
     priv work_left: u64,
@@ -66,6 +70,9 @@ priv fn new_text_fonts(max_work: u64) -> TextFonts {
         prefixes: std.bytes.Bytes.new(),
         by_object: [],
         page: .Missing,
+        font_dicts: [.None, .None],
+        font_widths: [.Unknown, .Unknown],
+        widths: [],
         saved: [],
         unsaved: 0,
         work_left: max_work,
@@ -81,18 +88,18 @@ priv fn begin_page_fonts(mut fonts: TextFonts, resources: Option<ObjId>) {
     fonts.page = .Unread { resources }
 }
 
-priv fn save_font(mut fonts: TextFonts, font: u32) {
-    if fonts.saved.len() < MAX_SAVED_FONTS { fonts.saved.push(font) } else { fonts.unsaved += 1 }
+priv fn save_font(mut fonts: TextFonts, font: u32, size: f64) {
+    if fonts.saved.len() < MAX_SAVED_FONTS { fonts.saved.push((font, size)) } else { fonts.unsaved += 1 }
 }
 
-/// The font to restore at `Q`, `.None` when no saved `q` matches.
-priv fn restore_font(mut fonts: TextFonts) -> Option<u32> {
+/// The font and size to restore at `Q`, `.None` when no saved `q` matches.
+priv fn restore_font(mut fonts: TextFonts) -> Option<(u32, f64)> {
     if fonts.unsaved > 0 { fonts.unsaved -= 1; return .None }
     let n = fonts.saved.len()
     if n == 0 { return .None }
-    let font = fonts.saved[n - 1]
+    let state = fonts.saved[n - 1]
     fonts.saved.truncate(n - 1)
-    .Some(font)
+    .Some(state)
 }
 
 priv fn spend_font_work(mut fonts: TextFonts, amount: u64) fails { Error } {
@@ -165,6 +172,8 @@ priv fn load_font(data: [u8], mut doc: Doc, mut fonts: TextFonts, font: ObjId) -
         load_simple_font(data, mut doc, mut fonts, font, first)?
     }
     fonts.fonts.push(loaded)
+    fonts.font_dicts.push(.Some(font))
+    fonts.font_widths.push(.Unread)
     index.to_u32()
 }
 
