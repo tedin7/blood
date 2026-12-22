@@ -60,10 +60,10 @@ test "pdf.w1: lexer numbers, refs, and text fast-path edge cases" {
     assert try_read_ref_tail(b" 0 R", mut lr2) is .Some((0u16, 4u64)) && lr2.pos == 4u64
     let out = std.bytes.Bytes.new()
     let ops: Vec<ContentOp> = []; let tj: Vec<TjItem> = []
-    extract_stream_text(b"q 10 20 m S Q BT [(A) -179 (B) -180 (C) -179.9 (D) -180.0 (E)] TJ (F) Tj ET", mut out, mut ops, mut tj, 1024u64)?
+    extract_fontless_text(b"q 10 20 m S Q BT [(A) -179 (B) -180 (C) -179.9 (D) -180.0 (E)] TJ (F) Tj ET", mut out, mut ops, mut tj, 1024u64)?
     assert std.bytes.eq(out.view_of(), b"AB CD EF\n")
     let out2 = std.bytes.Bytes.new()
-    assert (try extract_stream_text(b"12abc BT (x) Tj ET", mut out2, mut ops, mut tj, 1024u64)) is .Err(.Syntax { .. })
+    assert (try extract_fontless_text(b"12abc BT (x) Tj ET", mut out2, mut ops, mut tj, 1024u64)) is .Err(.Syntax { .. })
 }
 
 test "pdf.w1: predictor SIMD and narrow SWAR Up match scalar across widths" {
@@ -393,7 +393,7 @@ test "pdf.w2: hex 64B/72B wrap, adaptive name/lit fast paths, and decode limits"
 test "pdf.w2: text skip_non_text, try_emit_tj_fast, and escaped literal without rescan" {
     let ops: Vec<ContentOp> = []; let tj: Vec<TjItem> = []
     let out = std.bytes.Bytes.new()
-    extract_stream_text(
+    extract_fontless_text(
         b"q 1 0 0 1 0 0 cm /GS0 gs (ignored (nest) \\)) [1 2] BI /W 1 ID x EI % cmt\nBT [-200 (A) -179 (B) -180 (C) +200 (D) 180 (E) -00180 (F)]TJ [-200 (G)] TJ T* [(H)]  TJ [(I\\nJ)] TJ [(K) [1] (L)] TJ [(M) -1000000000000000000 (N)] TJ [(O)] TJ2 ET 3 4 m S Q",
         mut out, mut ops, mut tj, 4096u64,
     )?
@@ -404,19 +404,19 @@ test "pdf.w2: text skip_non_text, try_emit_tj_fast, and escaped literal without 
     for _ in 0u64..265u64 { big.push_byte('P') }
     big.push_str(")] TJ ET")
     let bo = std.bytes.Bytes.new()
-    extract_stream_text(big.view_of(), mut bo, mut ops, mut tj, 300u64)?
+    extract_fontless_text(big.view_of(), mut bo, mut ops, mut tj, 300u64)?
     assert bo.len() == 266u64
     // TJ max_out fallback: exact fit succeeds, 1 short fails LimitExceeded.
     let mo = std.bytes.Bytes.new()
-    extract_stream_text(b"BT [(abc) -200 (de)] TJ", mut mo, mut ops, mut tj, 7u64)?
+    extract_fontless_text(b"BT [(abc) -200 (de)] TJ", mut mo, mut ops, mut tj, 7u64)?
     assert std.bytes.eq(mo.view_of(), b"abc de\n")
     let mf = std.bytes.Bytes.new()
-    assert (try extract_stream_text(b"BT [(abc) -200 (de)] TJ", mut mf, mut ops, mut tj, 5u64)) is .Err(.LimitExceeded { .. })
+    assert (try extract_fontless_text(b"BT [(abc) -200 (de)] TJ", mut mf, mut ops, mut tj, 5u64)) is .Err(.LimitExceeded { .. })
     // Malformed standalone numbers outside BT..ET still fail.
     let o1 = std.bytes.Bytes.new()
-    assert (try extract_stream_text(b"-. BT (x) Tj ET", mut o1, mut ops, mut tj, 64u64)) is .Err(.Syntax { .. })
+    assert (try extract_fontless_text(b"-. BT (x) Tj ET", mut o1, mut ops, mut tj, 64u64)) is .Err(.Syntax { .. })
     let o2 = std.bytes.Bytes.new()
-    assert (try extract_stream_text(b"- BT (x) Tj ET", mut o2, mut ops, mut tj, 64u64)) is .Err(.Syntax { .. })
+    assert (try extract_fontless_text(b"- BT (x) Tj ET", mut o2, mut ops, mut tj, 64u64)) is .Err(.Syntax { .. })
 }
 
 test "pdf.w2: indirect header, classic xref, and writer shared attrs" {

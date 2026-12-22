@@ -1,0 +1,463 @@
+/// Font decoding for text extraction: from the character codes of a string to UTF-8.
+///
+/// A simple font starts from its `/Encoding` and `/Differences`, and `/ToUnicode` overrides them.
+/// A `/Type0` font has only its `/ToUnicode`: predefined CJK CMaps are not included. A code that
+/// neither explains becomes U+FFFD and counts in `TextSummary.undecoded`.
+namespace pdf
+
+/// Most fonts one extraction loads.
+pub const MAX_DOC_FONTS: u64 = 65_536
+/// Most bytes one decoded Type 1 font program may hold.
+pub const MAX_FONT_PROGRAM_SIZE: u64 = 16_777_216
+/// Most nested `q` operators whose font is restored by `Q`.
+priv const MAX_SAVED_FONTS: u64 = 65_536
+
+/// Used before any `Tf`, and for a font name the page does not define: ASCII only.
+priv const NO_FONT: u32 = 0
+/// A font whose dictionary cannot be read: no code decodes.
+priv const BROKEN_FONT: u32 = 1
+
+/// In `TextFonts.tables`, marks an index into `TextFonts.ranges` instead of a scalar.
+priv const RANGE_BIT: u32 = 0x8000_0000
+
+@derive(Copy, Eq, Show)
+priv enum Font {
+    /// 1-byte codes. `table` is the first of 256 entries in `TextFonts.tables`: a scalar, 0 for
+    /// an undecoded code, or `RANGE_BIT` and a range. `ascii` when printable ASCII maps to itself.
+    Simple { table: u64, ascii: bool },
+    /// Codes found by binary search in `TextFonts.ranges[first..end]`. `code_len` is the first of
+    /// 256 code lengths by first byte in `TextFonts.code_lens`, `.None` when all take 2 bytes.
+    Composite { first: u64, end: u64, code_len: Option<u64> },
+}
+
+@derive(Copy, Eq, Show)
+priv enum PageFonts {
+    Unread { resources: Option<ObjId> },
+    Missing,
+    Dict(ObjId),
+}
+
+/// Fonts loaded so far in one extraction, and the counts for its `TextSummary`.
+priv struct TextFonts {
+    priv fonts: Vec<Font>,
+    priv tables: Vec<u32>,
+    priv code_lens: Vec<u8>,
+    priv ranges: Vec<CodeRange>,
+    priv prefixes: std.bytes.Bytes,
+    /// Font index plus 1 by `ObjId`, 0 when not loaded.
+    priv by_object: Vec<u32>,
+    priv page: PageFonts,
+    /// Fonts saved by `q` in the current content stream.
+    priv saved: Vec<u32>,
+    priv unsaved: u64,
+    /// Decoded bytes and entries that font lookups may still read.
+    priv work_left: u64,
+    priv scratch: std.bytes.Bytes,
+    priv codes: u64,
+    priv undecoded: u64,
+}
+
+priv fn new_text_fonts(max_work: u64) -> TextFonts {
+    let fonts = TextFonts {
+        fonts: [.Simple { table: 0, ascii: true }, .Simple { table: 256, ascii: false }],
+        tables: Vec.filled(512, 0u32),
+        code_lens: [],
+        ranges: [],
+        prefixes: std.bytes.Bytes.new(),
+        by_object: [],
+        page: .Missing,
+        saved: [],
+        unsaved: 0,
+        work_left: max_work,
+        scratch: std.bytes.Bytes.new(),
+        codes: 0,
+        undecoded: 0,
+    }
+    fill_ascii(mut fonts.tables)
+    fonts
+}
+
+priv fn begin_page_fonts(mut fonts: TextFonts, resources: Option<ObjId>) {
+    fonts.page = .Unread { resources }
+}
+
+priv fn save_font(mut fonts: TextFonts, font: u32) {
+    if fonts.saved.len() < MAX_SAVED_FONTS { fonts.saved.push(font) } else { fonts.unsaved += 1 }
+}
+
+/// The font to restore at `Q`, `.None` when no saved `q` matches.
+priv fn restore_font(mut fonts: TextFonts) -> Option<u32> {
+    if fonts.unsaved > 0 { fonts.unsaved -= 1; return .None }
+    let n = fonts.saved.len()
+    if n == 0 { return .None }
+    let font = fonts.saved[n - 1]
+    fonts.saved.truncate(n - 1)
+    .Some(font)
+}
+
+priv fn spend_font_work(mut fonts: TextFonts, amount: u64) fails { Error } {
+    if amount > fonts.work_left { fail .LimitExceeded { what: "cumulative font data size" } }
+    fonts.work_left -= amount
+}
+
+/// The font a `Tf` operand names, loading it on first use.
+priv fn select_font(data: [u8], mut doc: Doc, mut fonts: TextFonts, name: [u8]) -> u32 fails { Error } {
+    if fonts.page is .Unread { resources } {
+        fonts.page = .Missing
+        if resources is .Some(id) {
+            let resolved = resolve_or_null(data, mut doc, id)?
+            let dict = dict_value(data, mut doc, resolved, "Font")?
+            if arena_get(doc.arena, dict) is .Dict { .. } { fonts.page = .Dict(dict) }
+        }
+    }
+    let .Dict(dict) = fonts.page else { return NO_FONT }
+    if arena_get(doc.arena, dict) is .Dict { len, .. } { spend_font_work(mut fonts, len.to_u64() / 4 + 1)? }
+    let entry = if std.bytes.find_byte(name, 0, name.len(), '#') < name.len() {
+        fonts.scratch.clear()
+        decode_name_into(name, 0, name.len(), mut fonts.scratch)?
+        dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, fonts.scratch.view_of())
+    } else {
+        dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, name)
+    }
+    let .Some(entry) = entry else { return NO_FONT }
+    let id = resolve_or_null(data, mut doc, entry)?
+    if !(arena_get(doc.arena, id) is .Dict { .. }) { return BROKEN_FONT }
+    let slot = id.idx.to_u64()
+    ensure_zeroed_u32(mut fonts.by_object, doc.arena.objs.len())
+    if fonts.by_object[slot] == 0 {
+        fonts.by_object[slot] = load_font(data, mut doc, mut fonts, id)? + 1
+    }
+    fonts.by_object[slot] - 1
+}
+
+/// Resolves `id`, or gives null when its object is malformed: a broken font leaves its text
+/// undecoded instead of failing the document.
+priv fn resolve_or_null(data: [u8], mut doc: Doc, id: ObjId) -> ObjId fails { Error } {
+    resolve_obj(data, mut doc, id) catch {
+        Error.LimitExceeded { what } => fail .LimitExceeded { what },
+        _ => arena_push(mut doc.arena, .Null)?,
+    }
+}
+
+/// The resolved value of `key`, null when absent.
+priv fn dict_value(data: [u8], mut doc: Doc, dict: ObjId, key: [u8]) -> ObjId fails { Error } {
+    match dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, key) {
+        .Some(id) => resolve_or_null(data, mut doc, id)?,
+        .None => arena_push(mut doc.arena, .Null)?,
+    }
+}
+
+priv fn is_name(data: [u8], doc: Doc, id: ObjId, name: [u8]) -> bool {
+    obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), id, name)
+}
+
+priv fn load_font(data: [u8], mut doc: Doc, mut fonts: TextFonts, font: ObjId) -> u32 fails { Error } {
+    let index = fonts.fonts.len()
+    if index >= MAX_DOC_FONTS { fail .LimitExceeded { what: "font count" } }
+    let first = fonts.ranges.len()
+    let code_len: [u8; 256] = [0u8; 256]
+    let to_unicode = dict_value(data, mut doc, font, "ToUnicode")?
+    read_cmap(data, doc, mut fonts, to_unicode, mut code_len)?
+    let subtype = dict_value(data, mut doc, font, "Subtype")?
+    let loaded = if is_name(data, doc, subtype, "Type0") {
+        load_composite_font(data, mut doc, mut fonts, font, first, mut code_len)?
+    } else {
+        load_simple_font(data, mut doc, mut fonts, font, first)?
+    }
+    fonts.fonts.push(loaded)
+    index.to_u32()
+}
+
+/// The decoded bytes of stream `id`, or `.None` when it is not a stream or does not decode.
+priv fn read_font_stream(data: [u8], doc: Doc, mut fonts: TextFonts, id: ObjId, max_size: u64) -> Option<Vec<u8>> fails { Error } {
+    let .Stream { dict, data_src: .Main, data_start, data_len } = arena_get(doc.arena, id) else { return .None }
+    let raw = data[data_start..(data_start + data_len)]
+    let limit = std.num.min(max_size, fonts.work_left)
+    match move (try decode_stream_with_dict(data, doc.arena, doc.objstm_pool.view_of(), dict, raw, limit)) {
+        .Ok(bytes) => {
+            spend_font_work(mut fonts, bytes.len())?
+            .Some(move bytes)
+        },
+        .Err(.LimitExceeded { what }) => fail .LimitExceeded { what },
+        .Err(_) => .None,
+    }
+}
+
+priv fn read_cmap(data: [u8], doc: Doc, mut fonts: TextFonts, id: ObjId, mut code_len: [u8]) fails { Error } {
+    if read_font_stream(data, doc, mut fonts, id, MAX_CMAP_SIZE)? is .Some(cmap) {
+        parse_cmap(cmap, mut fonts.ranges, mut fonts.prefixes, mut code_len)?
+    }
+}
+
+/// The font's `/Encoding` splits strings into codes. `/ToUnicode` explains codes, so its own
+/// codespace only matters for an encoding this package does not know.
+priv fn load_composite_font(data: [u8], mut doc: Doc, mut fonts: TextFonts, font: ObjId, first: u64, mut code_len: [u8]) -> Font fails { Error } {
+    let end = fonts.ranges.len()
+    let encoding = dict_value(data, mut doc, font, "Encoding")?
+    if is_name(data, doc, encoding, "Identity-H") || is_name(data, doc, encoding, "Identity-V") {
+        return .Composite { first, end, code_len: .None }
+    }
+    if arena_get(doc.arena, encoding) is .Stream { .. } {
+        for len in mut code_len { len = 0 }
+        read_cmap(data, doc, mut fonts, encoding, mut code_len)?
+        // Its rows map codes to CIDs, not to text.
+        fonts.ranges.truncate(end)
+    }
+    let start = fonts.code_lens.len()
+    fonts.code_lens.push_bytes(code_len)
+    .Composite { first, end, code_len: .Some(start) }
+}
+
+priv fn load_simple_font(data: [u8], mut doc: Doc, mut fonts: TextFonts, font: ObjId, first: u64) -> Font fails { Error } {
+    let mapped = fonts.ranges.len()
+    let base = fonts.tables.len()
+    fonts.tables.append_copy(Vec.filled(256, 0u32))
+    let encoding = dict_value(data, mut doc, font, "Encoding")?
+    let named = if arena_get(doc.arena, encoding) is .Dict { .. } {
+        dict_value(data, mut doc, encoding, "BaseEncoding")?
+    } else { encoding }
+    let known: Option<BaseEncoding> = if is_name(data, doc, named, "WinAnsiEncoding") { .Some(.WinAnsi) }
+        else if is_name(data, doc, named, "MacRomanEncoding") { .Some(.MacRoman) }
+        else if is_name(data, doc, named, "StandardEncoding") { .Some(.Standard) }
+        else { .None }
+    let encoded = match known {
+        .Some(e) => e,
+        .None => default_encoding(data, mut doc, font)?,
+    }
+    fill_base_encoding(encoded, mut fonts.tables[base..])
+    // `/ToUnicode` usually covers every code a font shows, which saves reading its program.
+    if encoded is .Unknown && mapped == first {
+        let descriptor = dict_value(data, mut doc, font, "FontDescriptor")?
+        let program = dict_value(data, mut doc, descriptor, "FontFile")?
+        if read_font_stream(data, doc, mut fonts, program, MAX_FONT_PROGRAM_SIZE)? is .Some(bytes) {
+            apply_type1_encoding(bytes, mut fonts, base)?
+        }
+    }
+    if arena_get(doc.arena, encoding) is .Dict { .. } {
+        let differences = dict_value(data, mut doc, encoding, "Differences")?
+        apply_differences(data, doc, mut fonts, base, differences)?
+    }
+    for i in first..mapped {
+        let range = fonts.ranges[i]
+        if range.first > 0xFF { break }
+        for code in range.first..=std.num.min(range.last, 0xFF) {
+            let scalar = mapped_scalar(range, code)
+            if scalar != 0 {
+                fonts.tables[base + code.to_u64()] = if range.target.prefix_len == 0 { scalar } else { RANGE_BIT | i.to_u32() }
+            }
+        }
+    }
+    let ascii = for code in 0x20u32..0x7F {
+        if fonts.tables[base + code.to_u64()] != code { break false }
+    } else { true }
+    .Simple { table: base, ascii }
+}
+
+/// The encoding of a font that names none: its program's own when the font is symbolic, which
+/// only the program states, or StandardEncoding.
+priv fn default_encoding(data: [u8], mut doc: Doc, font: ObjId) -> BaseEncoding fails { Error } {
+    let subtype = dict_value(data, mut doc, font, "Subtype")?
+    let base_font = dict_value(data, mut doc, font, "BaseFont")?
+    if is_name(data, doc, subtype, "Type3") || is_name(data, doc, base_font, "Symbol") || is_name(data, doc, base_font, "ZapfDingbats") {
+        return .Unknown
+    }
+    let descriptor = dict_value(data, mut doc, font, "FontDescriptor")?
+    let flags = dict_value(data, mut doc, descriptor, "Flags")?
+    if arena_get(doc.arena, flags) is .Int(bits) && bits & 4 != 0 { return .Unknown }
+    .Standard
+}
+
+priv fn apply_differences(data: [u8], doc: Doc, mut fonts: TextFonts, base: u64, differences: ObjId) fails { Error } {
+    let .Array { start, len } = arena_get(doc.arena, differences) else { return }
+    spend_font_work(mut fonts, len.to_u64())?
+    let from = start.to_u64()
+    let code: u64 = 0
+    for i in from..(from + len.to_u64()) {
+        match arena_get(doc.arena, doc.arena.items[i]) {
+            .Int(n) => { code = if n >= 0 { n.to_u64() } else { 256 } },
+            .Name(span) => {
+                if code < 256 {
+                    let name = span_bytes(data, doc, span)
+                    set_glyph(mut fonts, base, code.to_u32(), name)?
+                }
+                code += 1
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Reads the built-in encoding from the clear text of a Type 1 font program: `StandardEncoding`
+/// or `dup <code> /<name> put` entries.
+priv fn apply_type1_encoding(program: [u8], mut fonts: TextFonts, base: u64) fails { Error } {
+    let clear = std.bytes.find(program, 0, program.len(), b"eexec")
+    let key = std.bytes.find(program, 0, clear, b"/Encoding")
+    if key >= clear { return }
+    let lex = Lexer.new(key + 9, clear)
+    let code: Option<i64> = .None
+    while (try next_token(program, mut lex)) is .Ok(tok) {
+        match tok.kind {
+            .Eof => return,
+            .Int(n) => { code = .Some(n) },
+            .Name { .. } => {
+                if code is .Some(n) && n >= 0 && n < 256 { set_glyph(mut fonts, base, n.to_u32(), program[tok.start..tok.end])? }
+                code = .None
+            },
+            .Kw => {
+                if tok_eq(program, tok, "StandardEncoding") { fill_base_encoding(.Standard, mut fonts.tables[base..]); return }
+                if tok_eq(program, tok, "def") || tok_eq(program, tok, "readonly") { return }
+                code = .None
+            },
+            _ => { code = .None },
+        }
+    }
+}
+
+priv fn span_bytes(data: [u8], doc: Doc, span: ByteSpan) -> [u8] from { data, doc } {
+    let src: [u8] = match span.src {
+        .Main => data,
+        .Pool => doc.arena.pool.view_of(),
+        .ObjStm => doc.objstm_pool.view_of(),
+    }
+    if span_in_bounds(span, src.len()) { src[span.start..(span.start + span.len)] } else { "" }
+}
+
+/// Makes `code` show the text of glyph `name` in the simple font whose table starts at `base`.
+priv fn set_glyph(mut fonts: TextFonts, base: u64, code: u32, name: [u8]) fails { Error } {
+    fonts.tables[base + code.to_u64()] = match glyph_text(name, mut fonts.prefixes) {
+        .None => 0,
+        .Some(target) => {
+            if target.prefix_len == 0 { target.scalar } else {
+                let index = fonts.ranges.len()
+                push_range(mut fonts.ranges, CodeRange { first: code, last: code, target })?
+                RANGE_BIT | index.to_u32()
+            }
+        },
+    }
+}
+
+/// Whether printable ASCII codes in `font` are their own text.
+@inline
+priv fn shows_ascii(fonts: TextFonts, font: u32) -> bool {
+    fonts.fonts[font.to_u64()] is .Simple { ascii: true, .. }
+}
+
+/// Appends the text of a string's character `codes` in `font`.
+priv fn push_codes(mut out: std.bytes.Bytes, mut fonts: TextFonts, font: u32, codes: [u8], max_out: u64) fails { Error } {
+    match fonts.fonts[font.to_u64()] {
+        .Simple { table, ascii } => {
+            fonts.codes += codes.len()
+            let at: u64 = 0
+            while at < codes.len() {
+                if ascii {
+                    let stop = find_non_ascii(codes, at)
+                    if stop > at {
+                        check_out_budget(out.len(), stop - at, max_out)?
+                        out.push_bytes(codes[at..stop])
+                        at = stop
+                        continue
+                    }
+                }
+                let code = codes[at]
+                at += 1
+                let entry = fonts.tables[table + code.to_u64()]
+                if entry & RANGE_BIT != 0 {
+                    let range = fonts.ranges[(entry ^ RANGE_BIT).to_u64()]
+                    push_prefix(mut out, fonts, range, max_out)?
+                    push_text_scalar(mut out, mapped_scalar(range, code.to_u32()), max_out)?
+                } else {
+                    if entry == 0 { fonts.undecoded += 1 }
+                    push_text_scalar(mut out, entry, max_out)?
+                }
+            }
+        },
+        .Composite { first, end, code_len } => push_composite_codes(mut out, mut fonts, codes, first, end, code_len, max_out)?,
+    }
+}
+
+priv fn push_composite_codes(
+    mut out: std.bytes.Bytes,
+    mut fonts: TextFonts,
+    codes: [u8],
+    first: u64,
+    end: u64,
+    code_len: Option<u64>,
+    max_out: u64,
+) fails { Error } {
+    let at: u64 = 0
+    while at < codes.len() {
+        let declared = match code_len {
+            .Some(start) => fonts.code_lens[start + codes[at].to_u64()].to_u64(),
+            .None => 2,
+        }
+        let stop = std.num.min(at + (if declared == 0 { 2 } else { declared }), codes.len())
+        let whole = stop - at == declared || declared == 0
+        let code: u32 = 0
+        for b in codes[at..stop] { code = (code << 8) | b.to_u32() }
+        at = stop
+        fonts.codes += 1
+        let i = first + find_range(fonts.ranges[first..end], code)
+        if whole && i < end && fonts.ranges[i].first <= code {
+            let range = fonts.ranges[i]
+            let scalar = mapped_scalar(range, code)
+            if scalar != 0 {
+                push_prefix(mut out, fonts, range, max_out)?
+                push_text_scalar(mut out, scalar, max_out)?
+                continue
+            }
+        }
+        fonts.undecoded += 1
+        push_text_scalar(mut out, 0, max_out)?
+    }
+}
+
+/// Index of the first of the sorted `ranges` that ends at or after `code`.
+@inline
+priv fn find_range(ranges: [CodeRange], code: u32) -> u64 {
+    // Subset fonts number their glyphs in a row, one range each: try that position first.
+    if ranges.len() > 0 && code >= ranges[0].first {
+        let i = (code - ranges[0].first).to_u64()
+        if i < ranges.len() && ranges[i].first == code { return i }
+    }
+    ranges.partition_point({ r => r.last < code })
+}
+
+priv fn push_prefix(mut out: std.bytes.Bytes, fonts: TextFonts, range: CodeRange, max_out: u64) fails { Error } {
+    let target = range.target
+    if target.prefix_len == 0 { return }
+    check_out_budget(out.len(), target.prefix_len, max_out)?
+    out.push_bytes(fonts.prefixes.view_range(target.prefix_start, target.prefix_start + target.prefix_len))
+}
+
+/// Letters of the presentation forms U+FB00-U+FB04, which only say how those letters are drawn.
+priv const LIGATURES: [str; 5] = ["ff", "fi", "fl", "ffi", "ffl"]
+
+/// Appends `scalar`, a ligature as its letters, or U+FFFD for the 0 that marks an undecoded code.
+@inline
+priv fn push_text_scalar(mut out: std.bytes.Bytes, scalar: u32, max_out: u64) fails { Error } {
+    if scalar != 0 && scalar < 0x80 { push_out_byte(mut out, scalar.to_u8(), max_out)?; return }
+    if scalar >= 0xFB00 && scalar <= 0xFB04 {
+        let letters: view str = LIGATURES[(scalar - 0xFB00).to_u64()]
+        check_out_budget(out.len(), letters.len(), max_out)?
+        out.push_str(letters)
+        return
+    }
+    let len: u64 = if scalar == 0 { 3 } else if scalar < 0x800 { 2 } else if scalar < 0x10000 { 3 } else { 4 }
+    check_out_budget(out.len(), len, max_out)?
+    let _ = out.push_scalar(if scalar == 0 { 0xFFFD } else { scalar })
+}
+
+/// Index of the first byte of `bytes[from..]` that is not printable ASCII, or its end.
+@overflow(wrap)
+priv fn find_non_ascii(bytes: [u8], from: u64) -> u64 {
+    let n = bytes.len()
+    let i = from
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load(bytes, i)
+        let other: u32 = ((v < 32u8) | (v > 126u8)).bitmask()
+        if other != 0u32 { return i + other.trailing_zeros().to_u64() }
+        i += 32u64
+    }
+    while i < n && bytes[i] - 32u8 <= 94u8 { i += 1u64 }
+    i
+}

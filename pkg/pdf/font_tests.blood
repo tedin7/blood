@@ -1,5 +1,87 @@
-/// Tests for `pdf` font tables: CMap rows, their limits, and glyph names.
+/// Tests for `pdf` font decoding: CMaps, encodings, glyph names, undecoded codes,
+/// and limits on hostile fonts.
 namespace pdf
+
+/// Text and summary of a one-page PDF. `fonts` is the page's `/Font` dictionary body, and `objs`
+/// are objects 4 and up; the content stream comes last.
+priv fn font_text(fonts: str, objs: [str], content: str) -> (TextSummary, str) fails { Error } {
+    let all: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R /Resources << /Font << $fonts >> >> /Contents ${objs.len() + 4} 0 R >>",
+    ]
+    for o in objs { all.push(o.clone()) }
+    let data = build_mini_pdf_with_stream(all, "", content, 1)
+    let doc = parse_doc(data)?
+    let pages = collect_pages(data, mut doc)?
+    let out = std.bytes.Bytes.new()
+    let summary = extract_all_text(data, mut doc, pages, mut out)?
+    (summary, out.to_str() catch { std.Malformed { .. } => "not UTF-8" })
+}
+
+priv fn stream_obj(body: str) -> str { "<< /Length ${body.len()} >>\nstream\n$body\nendstream" }
+
+priv const COMPOSITE: str = "<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 5 0 R >>"
+
+/// What a 2-byte font with `rows` as its `/ToUnicode` shows for the hex string `codes`.
+priv fn composite_text(rows: str, codes: str) -> (TextSummary, str) fails { Error } {
+    let cmap = stream_obj("begincmap 1 begincodespacerange <0000> <FFFF> endcodespacerange $rows endcmap")
+    font_text("/F1 4 0 R", [COMPOSITE, cmap], "BT /F1 10 Tf <$codes> Tj ET")?
+}
+
+test "ToUnicode maps 2-byte codes through bfchar and both bfrange forms" {
+    let (sum, text) = composite_text(
+        "2 beginbfchar <0001> <0050> <0002> <00E9> endbfchar 2 beginbfrange <0010> <0012> <0061> <0020> <0021> [<20AC> <0078>] endbfrange",
+        "0001000200100012002000210001",
+    )?
+    assert text == "Péac€xP\n\x0c"
+    assert sum == TextSummary { codes: 7, undecoded: 0 }
+}
+
+test "ToUnicode targets hold surrogate pairs and several characters" {
+    let (sum, text) = composite_text(
+        "3 beginbfchar <0001> <D83DDE00> <0002> <00660066> <0003> <0041D83DDE000042> endbfchar 1 beginbfrange <0005> <0006> <0041005A0061> endbfrange",
+        "00010002000300050006",
+    )?
+    assert text == "😀ffA😀BAZaAZb\n\x0c"
+    assert sum.undecoded == 0
+}
+
+test "ToUnicode identity range and 1-byte targets decode" {
+    let (_, text) = composite_text("1 beginbfrange <0000> <FFFF> <0000> endbfrange", "0041004200E8")?
+    assert text == "ABè\n\x0c"
+    let (_, short) = composite_text("1 beginbfchar <0041> <5A> endbfchar", "0041")?
+    assert short == "Z\n\x0c"
+}
+
+test "a code the font does not map becomes U+FFFD and is counted" {
+    let (sum, text) = composite_text("1 beginbfchar <0001> <0041> endbfchar", "00010002000103")?
+    assert text == "A\u{FFFD}A\u{FFFD}\n\x0c"
+    assert sum == TextSummary { codes: 4, undecoded: 2 }
+    let (none, _) = font_text("/F1 4 0 R", ["<< /Type /Font /Subtype /Type0 /Encoding /Identity-H >>"], "BT /F1 10 Tf <00410042> Tj ET")?
+    assert none == TextSummary { codes: 2, undecoded: 2 }
+}
+
+test "targets that are not text stay undecoded" {
+    let (sum, text) = composite_text(
+        "5 beginbfchar <0001> <0000> <0002> <D800> <0003> <FFFF> <0004> <0007> <0005> <DC00D800> endbfchar",
+        "00010002000300040005",
+    )?
+    assert sum == TextSummary { codes: 5, undecoded: 5 }
+    assert text == "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\n\x0c"
+}
+
+test "an embedded encoding CMap mixes 1-byte and 2-byte codes" {
+    let encoding = stream_obj("2 begincodespacerange <00> <7F> <8140> <9FFC> endcodespacerange 1 begincidrange <00> <7F> 0 endcidrange")
+    let map = stream_obj("1 beginbfrange <41> <43> <0041> endbfrange 1 beginbfchar <8141> <3042> endbfchar")
+    let (sum, text) = font_text(
+        "/F1 4 0 R",
+        ["<< /Type /Font /Subtype /Type0 /Encoding 6 0 R /ToUnicode 5 0 R >>", map, encoding],
+        "BT /F1 10 Tf <4181414381> Tj ET",
+    )?
+    assert text == "AあC\u{FFFD}\n\x0c"
+    assert sum == TextSummary { codes: 4, undecoded: 1 }
+}
 
 priv fn cmap_rows(src: str) -> Vec<CodeRange> fails { Error } {
     let ranges: Vec<CodeRange> = []
@@ -59,9 +141,102 @@ test "a range that ends at the last code does not overflow" {
     assert mapped_scalar(rows[1], 0xFFFF_FFFD) == 0
 }
 
+/// What a simple font whose dictionary holds `entries` shows for the string `shown`.
+priv fn simple_text(entries: str, shown: str) -> (TextSummary, str) fails { Error } {
+    font_text("/F1 4 0 R", ["<< /Type /Font /Subtype /Type1 $entries >>"], "BT /F1 10 Tf $shown Tj ET")?
+}
+
+test "base encodings decode to UTF-8" {
+    let (_, win) = simple_text("/Encoding /WinAnsiEncoding", "<63697474E02080>")?
+    assert win == "città €\n\x0c"
+    let (_, mac) = simple_text("/Encoding /MacRomanEncoding", "<63697474882E>")?
+    assert mac == "città.\n\x0c"
+    let (sum, standard) = simple_text("/BaseFont /Helvetica", "(it's \\256 \\200)")?
+    assert standard == "it’s fi \u{FFFD}\n\x0c"
+    assert sum == TextSummary { codes: 8, undecoded: 1 }
+}
+
+test "Differences replace codes by glyph name" {
+    let (sum, text) = simple_text(
+        "/Encoding << /BaseEncoding /WinAnsiEncoding /Differences [65 /egrave /f_f_i /uni20AC /u1F600 /a.sc /uni00410042 200 /ffl 66000 /B -1 /C] >>",
+        "(ABCDEFG\\310)",
+    )?
+    assert text == "èffi€😀aABGffl\n\x0c"
+    assert sum.undecoded == 0
+    let (unknown, _) = simple_text("/Encoding << /Differences [65 /g12 /.notdef /uniD800 /u12] >>", "(ABCD)")?
+    assert unknown == TextSummary { codes: 4, undecoded: 4 }
+}
+
+test "ToUnicode overrides the encoding of a simple font, which fills in the rest" {
+    let map = stream_obj("1 beginbfchar <41> <0416> <0042> <00660069> endbfchar")
+    let font = "<< /Type /Font /Subtype /TrueType /Encoding /WinAnsiEncoding /ToUnicode 5 0 R >>"
+    let (sum, text) = font_text("/F1 4 0 R", [font, map], "BT /F1 10 Tf [(ABC)] TJ ET")?
+    assert text == "ЖfiC\n\x0c"
+    assert sum == TextSummary { codes: 3, undecoded: 0 }
+}
+
 test "GLYPHS is sorted so the binary search finds every name" {
     for i in 1..GLYPHS.len() { assert std.bytes.cmp(GLYPHS[i - 1].0, GLYPHS[i].0) is .Less }
     for g in GLYPHS { assert glyph_scalar(g.0) == g.1 }
+}
+
+test "a symbolic Type 1 font uses the encoding in its program" {
+    let font = "<< /Type /Font /Subtype /Type1 /FontDescriptor << /Flags 4 /FontFile 5 0 R >> >>"
+    let program = stream_obj("%!PS-AdobeFont\n/Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\ndup 11 /ff put\ndup 65 /A put\nreadonly def\ndup 66 /B put\ncurrentfile eexec dup 67 /C put")
+    let (sum, text) = font_text("/F1 4 0 R", [font.clone(), program], "BT /F1 10 Tf (A\\013BC) Tj ET")?
+    assert text == "Aff\u{FFFD}\u{FFFD}\n\x0c"
+    assert sum == TextSummary { codes: 4, undecoded: 2 }
+    let (_, standard) = font_text("/F1 4 0 R", [font, stream_obj("/Encoding StandardEncoding def eexec")], "BT /F1 10 Tf (A) Tj ET")?
+    assert standard == "A\n\x0c"
+    let (opaque, _) = font_text("/F1 4 0 R", ["<< /Subtype /TrueType /FontDescriptor << /Flags 4 >> >>"], "BT /F1 10 Tf (AB) Tj ET")?
+    assert opaque == TextSummary { codes: 2, undecoded: 2 }
+}
+
+test "q and Q restore the font, and Tf works outside BT" {
+    let win = "<< /Subtype /Type1 /Encoding /WinAnsiEncoding >>"
+    let mac = "<< /Subtype /Type1 /Encoding /MacRomanEncoding >>"
+    let (_, text) = font_text(
+        "/W 4 0 R /M#61c 5 0 R",
+        [win, mac],
+        "/W 10 Tf q BT /Mac 10 Tf <88> Tj ET Q BT <E0> Tj q /M#61c 10 Tf <88> Tj Q <E0> Tj ET Q Q BT <E0> Tj ET",
+    )?
+    assert text == "à\nààà\nà\n\x0c"
+}
+
+test "a missing font shows ASCII only and a broken one shows nothing as text" {
+    let (missing, text) = font_text("", [], "BT /F1 10 Tf (a\\200) Tj ET")?
+    assert text == "a\u{FFFD}\n\x0c"
+    assert missing == TextSummary { codes: 2, undecoded: 1 }
+    let (broken, _) = font_text("/F1 4 0 R", ["[1 2]"], "BT /F1 10 Tf (ab) Tj ET")?
+    assert broken == TextSummary { codes: 2, undecoded: 2 }
+    // Object 9 is not in the file, and the CMap has a filter this package lacks.
+    let (gone, _) = font_text("/F1 9 0 R", [], "BT /F1 10 Tf (ab) Tj ET")?
+    assert gone.undecoded == 2
+    let map = "<< /Length 2 /Filter /LZWDecode >>\nstream\nxx\nendstream"
+    let (filter, _) = font_text("/F1 4 0 R", [COMPOSITE, map], "BT /F1 10 Tf <0041> Tj ET")?
+    assert filter.undecoded == 1
+}
+
+test "font data has its own budget and output limits still hold" {
+    let map = stream_obj("1 beginbfrange <0020> <007E> <0020> endbfrange")
+    let data = build_mini_pdf_with_stream([
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 1 /Kids [3 0 R] /Resources << /Font << /F1 4 0 R >> >> >>",
+        "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>",
+        COMPOSITE,
+        map,
+    ], "", "BT /F1 10 Tf <00410042> Tj ET", 1)
+    let doc = parse_doc(data)?
+    let pages = collect_pages(data, mut doc)?
+    let out = std.bytes.Bytes.new()
+    assert (try extract_all_text_with_limits(data, mut doc, pages, mut out, 40, 64)) is .Err(.LimitExceeded { .. })
+    out.clear()
+    assert (try extract_all_text_with_limits(data, mut doc, pages, mut out, 1024, 1)) is .Err(.LimitExceeded { .. })
+    assert out.len() <= 1
+    out.clear()
+    let sum = extract_all_text_with_limits(data, mut doc, pages, mut out, 1024, 64)?
+    assert sum == TextSummary { codes: 2, undecoded: 0 }
+    assert std.bytes.eq(out.view_of(), "AB\n\x0c")
 }
 
 test "CMap rows are capped across all fonts" {
@@ -69,4 +244,16 @@ test "CMap rows are capped across all fonts" {
     let ranges = Vec.filled(MAX_DOC_CMAP_ROWS - 1, row)
     push_range(mut ranges, row)?
     assert (try push_range(mut ranges, row)) is .Err(.LimitExceeded { .. })
+}
+
+test "find_non_ascii stops at the first byte outside printable ASCII at every offset" {
+    for at in 0u64..70 {
+        for b in [0x1Fu8, 0x7F, 0x80, 0xFF] {
+            let bytes: Vec<u8> = Vec.filled(70, 0x7Eu8)
+            bytes[at] = b
+            assert find_non_ascii(bytes, 0) == at
+            assert find_non_ascii(bytes, at + 1) == 70
+        }
+    }
+    assert find_non_ascii(" ~", 0) == 2 && find_non_ascii("", 0) == 0
 }

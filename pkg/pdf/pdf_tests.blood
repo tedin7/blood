@@ -429,7 +429,7 @@ priv fn run_text_ops_check() fails { Error } {
     let out = std.bytes.Bytes.new()
     let ops: Vec<ContentOp> = []
     let tj: Vec<TjItem> = []
-    extract_stream_text(stream, mut out, mut ops, mut tj, MAX_DOC_TEXT_OUTPUT)?
+    extract_fontless_text(stream, mut out, mut ops, mut tj, MAX_DOC_TEXT_OUTPUT)?
     assert std.bytes.eq(out.view_of(), "Hello World!\nLine2\nLine3\nLine4\nLine5\n")
 }
 
@@ -592,23 +592,23 @@ test "text extractor guards empty output before Td and mismatched bracket or dic
     let ops: Vec<ContentOp> = []
     let tj: Vec<TjItem> = []
     let out = std.bytes.Bytes.new()
-    extract_stream_text("BT () Tj 1 0 Td ET", mut out, mut ops, mut tj, 64)?
+    extract_fontless_text("BT () Tj 1 0 Td ET", mut out, mut ops, mut tj, 64)?
     assert out.len() == 0
 
     out.clear()
-    extract_stream_text("BT [()] TJ 1 0 Td ET", mut out, mut ops, mut tj, 64)?
+    extract_fontless_text("BT [()] TJ 1 0 Td ET", mut out, mut ops, mut tj, 64)?
     assert out.len() == 0
 
     out.clear()
-    extract_stream_text("BT () Tj 1 0 Td (Hi) Tj ET", mut out, mut ops, mut tj, 64)?
+    extract_fontless_text("BT () Tj 1 0 Td (Hi) Tj ET", mut out, mut ops, mut tj, 64)?
     assert std.bytes.eq(out.view_of(), "Hi\n")
 
     out.clear()
-    assert (try extract_stream_text("BT [(A)] [(B)] Tf << [ >> ] ET", mut out, mut ops, mut tj, 64)) is .Err(.Syntax { .. })
-    assert (try extract_stream_text("BT [ << ] >> ET", mut out, mut ops, mut tj, 64)) is .Err(.Syntax { .. })
+    assert (try extract_fontless_text("BT [(A)] [(B)] Tf << [ >> ] ET", mut out, mut ops, mut tj, 64)) is .Err(.Syntax { .. })
+    assert (try extract_fontless_text("BT [ << ] >> ET", mut out, mut ops, mut tj, 64)) is .Err(.Syntax { .. })
 
     out.clear()
-    extract_stream_text("BT << /K [1 2] >> (ok) Tj ET", mut out, mut ops, mut tj, 64)?
+    extract_fontless_text("BT << /K [1 2] >> (ok) Tj ET", mut out, mut ops, mut tj, 64)?
     assert std.bytes.eq(out.view_of(), "ok\n")
 }
 
@@ -617,33 +617,33 @@ test "extract_stream_text enforces max_out before decoding strings and pushing s
     let tj: Vec<TjItem> = []
     let out = std.bytes.Bytes.new()
 
-    assert (try extract_stream_text("BT (a\\nb\\nc\\nd) Tj ET", mut out, mut ops, mut tj, 3)) is .Err(.LimitExceeded { .. })
+    assert (try extract_fontless_text("BT (a\\nb\\nc\\nd) Tj ET", mut out, mut ops, mut tj, 3)) is .Err(.LimitExceeded { .. })
     assert out.len() <= 3
 
     // Line-continuation backslashes shrink decoded length to fit within max_out.
     out.clear()
-    extract_stream_text("BT (\\\n\\\n\\\nA) Tj ET", mut out, mut ops, mut tj, 2)?
+    extract_fontless_text("BT (\\\n\\\n\\\nA) Tj ET", mut out, mut ops, mut tj, 2)?
     assert std.bytes.eq(out.view_of(), "A\n")
 
     out.clear()
-    assert (try extract_stream_text("BT <414243444546> Tj ET", mut out, mut ops, mut tj, 3)) is .Err(.LimitExceeded { .. })
+    assert (try extract_fontless_text("BT <414243444546> Tj ET", mut out, mut ops, mut tj, 3)) is .Err(.LimitExceeded { .. })
     assert out.len() <= 3
 
     out.clear()
-    extract_stream_text("BT < 41   42 > Tj ET", mut out, mut ops, mut tj, 3)?
+    extract_fontless_text("BT < 41   42 > Tj ET", mut out, mut ops, mut tj, 3)?
     assert std.bytes.eq(out.view_of(), "AB\n")
 
     out.clear()
-    assert (try extract_stream_text("BT [(AB) -250 (CD)] TJ ET", mut out, mut ops, mut tj, 2)) is .Err(.LimitExceeded { .. })
+    assert (try extract_fontless_text("BT [(AB) -250 (CD)] TJ ET", mut out, mut ops, mut tj, 2)) is .Err(.LimitExceeded { .. })
     assert out.len() == 2
 
     out.clear()
-    assert (try extract_stream_text("BT (AB) Tj 5 0 Td (C) Tj ET", mut out, mut ops, mut tj, 2)) is .Err(.LimitExceeded { .. })
+    assert (try extract_fontless_text("BT (AB) Tj 5 0 Td (C) Tj ET", mut out, mut ops, mut tj, 2)) is .Err(.LimitExceeded { .. })
     assert out.len() == 2
 
     out.clear()
     out.push_str("abcd")
-    assert (try extract_stream_text("BT ET", mut out, mut ops, mut tj, 2)) is .Err(.LimitExceeded { .. })
+    assert (try extract_fontless_text("BT ET", mut out, mut ops, mut tj, 2)) is .Err(.LimitExceeded { .. })
 }
 
 test "arena bounds, byte span overflow, and out-of-range page Kids do not trap" {
@@ -1114,4 +1114,11 @@ test "extract_all_text separates multi-stream /Contents with newline after trail
     extract_all_text(pdf.view_of(), mut doc, pages.view_of(), mut out)?
     let txt = std.bytes.to_str(out.view_of())?
     assert txt.contains("Hello")
+}
+
+/// Text of a content stream that has no page resources, so every string is ASCII or undecoded.
+priv fn extract_fontless_text(stream: [u8], mut out: std.bytes.Bytes, mut ops: Vec<ContentOp>, mut tj: Vec<TjItem>, max_out: u64) fails { Error } {
+    let doc = empty_doc(0)
+    let fonts = new_text_fonts(MAX_DOC_TEXT_DECODE)
+    extract_stream_text(stream, "", mut doc, mut fonts, mut out, mut ops, mut tj, max_out)?
 }
