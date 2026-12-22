@@ -210,19 +210,19 @@ priv fn sink_build_twins(units: Vec<LinkUnit>, cands: Vec<SinkCand>, taken_ids: 
 }
 
 /// Callers `jobs[lo..hi]` (unit index, picks) rewritten through one reused probe row.
-priv fn sink_rewrites_in(units: Vec<LinkUnit>, jobs: Vec<(u64, Vec<SinkPick>)>, lo: u64, hi: u64) -> Vec<Option<LinkUnit>> {
+priv fn sink_rewrites_in(units: Vec<LinkUnit>, jobs: Vec<(u64, Vec<SinkPick>)>, nominals: Map<LayoutId, NominalLayout>, lo: u64, hi: u64) -> Vec<Option<LinkUnit>> {
     let probe: Vec<compiler.BirRef> = []
     let out: Vec<Option<LinkUnit>> = Vec.with_capacity(hi - lo)
-    for i in lo..hi { out.push(sink_rewrite_caller(units[jobs[i].0], jobs[i].1, mut probe)) }
+    for i in lo..hi { out.push(sink_rewrite_caller(units[jobs[i].0], jobs[i].1, nominals, mut probe)) }
     out
 }
 
 /// Each caller's rewrite (`sink_rewrites_in`), in `jobs` order, across `PoolTasks` past one span.
-priv fn sink_rewrite_callers(units: Vec<LinkUnit>, jobs: Vec<(u64, Vec<SinkPick>)>) -> Vec<Option<LinkUnit>> {
+priv fn sink_rewrite_callers(units: Vec<LinkUnit>, jobs: Vec<(u64, Vec<SinkPick>)>, nominals: Map<LayoutId, NominalLayout>) -> Vec<Option<LinkUnit>> {
     let spans = sink_spans_by(jobs.len(), SINK_EDIT_CHUNK)
-    if spans.len() <= 1 { return sink_rewrites_in(units, jobs, 0, jobs.len()) }
+    if spans.len() <= 1 { return sink_rewrites_in(units, jobs, nominals, 0, jobs.len()) }
     let parts = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-        std.tasks.par_map(spans.view_of(), |sp: (u64, u64)| -> Vec<Option<LinkUnit>> { sink_rewrites_in(units, jobs, sp.0, sp.1) })
+        std.tasks.par_map(spans.view_of(), |sp: (u64, u64)| -> Vec<Option<LinkUnit>> { sink_rewrites_in(units, jobs, nominals, sp.0, sp.1) })
     }
     let out: Vec<Option<LinkUnit>> = []
     for part in move parts { out.append_move(move part) }

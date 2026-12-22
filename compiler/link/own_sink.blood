@@ -559,6 +559,7 @@ priv fn sink_spec_callee(lu: LinkUnit, mask: u64, sid: blood.Hash, sym: compiler
         }
     }
     f.counted = Option.Some(move c)
+    if !sink_verified(lu, f, nominals, []) { return Option.None }
     let refs = lu.refs.clone()
     refs[def] = Option.Some(sid)
     let strings = lu.unit.strings.clone()
@@ -600,7 +601,7 @@ priv fn sink_remap_call_muts(f: compiler.BirFunction, added: Vec<(u32, blood.Has
 /// before the call, the argument passes `ByValue` by `Move`, the drop after the call goes, and
 /// the frames and counted rows move in lockstep. `None` leaves the caller as it was. `probe` is a
 /// reused probe row.
-priv fn sink_rewrite_caller(lu: LinkUnit, picks: Vec<SinkPick>, mut probe: Vec<compiler.BirRef>) -> Option<LinkUnit> {
+priv fn sink_rewrite_caller(lu: LinkUnit, picks: Vec<SinkPick>, nominals: Map<LayoutId, NominalLayout>, mut probe: Vec<compiler.BirRef>) -> Option<LinkUnit> {
     let .Some(d) = sink_decode_with(lu, mut probe) else { return Option.None }
     let DecodedUnit { function: f, frames: fr } = move d
     let c = (f.counted ?? return Option.None).clone()
@@ -666,6 +667,7 @@ priv fn sink_rewrite_caller(lu: LinkUnit, picks: Vec<SinkPick>, mut probe: Vec<c
     }
     f.counted = Option.Some(move c)
     if f.call_muts.len() > 0 { f.call_muts = sink_remap_call_muts(f, added) }
+    if !sink_verified(lu, f, nominals, added) { return Option.None }
     let strings = lu.unit.strings.clone()
     let index = string_index(strings)
     let (_, body) = write_exact_indexed_owned(move f, move fr, mut strings, mut index, 0) ?? return Option.None
@@ -764,7 +766,7 @@ pub fn specialize_owned_units(mut units: Vec<LinkUnit>, roots: Vec<blood.Hash>, 
         }
         if picks.len() > 0 { jobs.push((row.0, move picks)) }
     }
-    let rewritten = sink_rewrite_callers(units, jobs)
+    let rewritten = sink_rewrite_callers(units, jobs, nominals)
     let ji: u64 = 0
     for r in move rewritten {
         let job = jobs[ji]

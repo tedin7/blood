@@ -1,0 +1,67 @@
+/// Verify move specialization in the unit's own type and ref numbering.
+namespace blood.link;
+
+/// Keep the original ref positions. A field can refer to a nominal not otherwise named by
+/// this body, so append those layouts after the caller's new twin refs. In particular the
+/// verifier needs the actual interior-mutability flags to replay bounds proofs across takes.
+priv fn sink_layouts(lu: LinkUnit, nominals: Map<LayoutId, NominalLayout>, mut m: compiler.BirModule) fails { blood.Unsupported } {
+    let positions: Map<LayoutId, u64> = Map.new()
+    let pending: Vec<(LayoutId, u32)> = []
+    for i in 0..lu.refs.len() {
+        if !(m.refs[i] is compiler.BirRef.Layout) { continue }
+        // Result rows are synthetic. The function carries its own failure row inline.
+        if lu.unit.refs[i] is blood.UnitRef.ResultOf | blood.UnitRef.CallbackResult { continue }
+        let h = lu.refs[i] ?? fail link_stop(LinkStop.UnknownDef)
+        let id = layout_id_content(h)
+        positions.insert(id, i)
+        pending.push((id, i.to_u32()))
+    }
+    let index = compiler.TableIndex.new()
+    while pending.len() > 0 {
+        let (id, def) = pending.pop() ?? break
+        let nom = nominals.get_view(id) ?? fail link_stop(LinkStop.UnknownDef)
+        for child in nominal_layout_defs(nom) {
+            if positions.contains(child) { continue }
+            let at = m.refs.len()
+            positions.insert(child, at)
+            pending.push((child, at.to_u32()))
+            let layout = m.refs[def.to_u64()]
+            m.refs.push(layout)
+        }
+        let dm = nominal_closure_dm(nom, positions)
+        nominal_push_into_module(nom, def, dm, mut m, mut index)?
+    }
+    if m.structs.len() != 0 || m.enums.len() != 0 {
+        let n = m.refs.len()
+        complete_nominal_layouts(mut m, n)?
+    }
+}
+
+/// Check the finished body before packing. A rejected twin never enters the pick table;
+/// a rejected caller neither replaces the original nor marks any of its twins used.
+priv fn sink_verified(lu: LinkUnit, f: compiler.BirFunction, nominals: Map<LayoutId, NominalLayout>, added: Vec<(u32, blood.Hash, u32)>) -> bool {
+    let refs = probe_refs(lu.unit)
+    for (old, _, _) in added {
+        let callee = refs[old.to_u64()]
+        refs.push(callee)
+    }
+    let m = compiler.BirModule { types: lu.unit.types.clone(), refs, ..compiler.empty_module() }
+    if f.fails is .Some(row) { m.enums.push(row.clone()) }
+    try {
+        sink_layouts(lu, nominals, mut m)?
+        let vm = blood.prove.VerifiedModule.new(m)?
+        vm.check_unit(f)?
+    } catch {
+        blood.Unsupported { .. } => return false
+        blood.prove.BirFault { block, inst, kind, .. } => {
+            let reason = match kind {
+                blood.prove.VerifyKind.Structural { rule } => "BIR rule ${compiler.rule_code(rule)}"
+                blood.prove.VerifyKind.Proof { site } => proof_site_word(site)
+                blood.prove.VerifyKind.Ownership { rule } => own_rule_word(rule)
+            }
+            let _ = dbg("rejected move specialization for ${blood.Hash.hex(lu.id)} at block $block inst $inst: $reason")
+            return false
+        }
+    }
+    true
+}

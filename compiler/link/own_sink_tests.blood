@@ -59,14 +59,14 @@ priv fn osk_io(inst: compiler.BirInst) -> compiler.InstOwnership {
     compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes }
 }
 
-/// A solved function over `slots` (kind, type); the first `np` are its parameters, read when
-/// `ParamBorrow` and moved otherwise, and arrive `Init` in every block.
+/// A solved function over `slots` (kind, type); the first `np` are its parameters, moved when
+/// `ParamSink` and read otherwise, and arrive `Init` in every block.
 priv fn osk_fn(slots: Vec<(compiler.BirSlotKind, u32)>, np: u64, move reg_types: Vec<u32>, ret: u32, move blocks: Vec<compiler.BirBlock>) -> compiler.BirFunction {
     let ns = slots.len()
     let entry: Vec<compiler.SlotState> = [if i < np { compiler.SlotState.Init } else { compiler.SlotState.Uninit } for i in 0..ns]
     let cblocks: Vec<compiler.BlockOwnership> = [compiler.BlockOwnership { dead_on_entry: [], entry: entry.clone(), insts: [osk_io(inst) for inst in b.insts] } for b in blocks]
     let counted = compiler.FnOwnership { regs: Vec.filled(reg_types.len(), osk_no()), slots: Vec.filled(ns, osk_no()), blocks: cblocks }
-    let params: Vec<compiler.BirParam> = [compiler.BirParam { name: "p$i", slot: i.to_u32(), ty: slots[i].1, convention: if slots[i].0 is compiler.BirSlotKind.ParamBorrow { compiler.ParamConvention.Read } else { compiler.ParamConvention.Move } } for i in 0..np]
+    let params: Vec<compiler.BirParam> = [compiler.BirParam { name: "p$i", slot: i.to_u32(), ty: slots[i].1, convention: if slots[i].0 is compiler.BirSlotKind.ParamSink { compiler.ParamConvention.Move } else { compiler.ParamConvention.Read } } for i in 0..np]
     let bslots: Vec<compiler.BirSlot> = [compiler.BirSlot { id: i.to_u32(), name: "s$i", ty: slots[i].1, kind: slots[i].0 } for i in 0..ns]
     compiler.BirFunction { counted: Option.Some(counted), def: 0, always_inline: false, budget: Option.None, overflow: Option.None, params, return_type: ret, slots: bslots, reg_types, blocks, uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [] }
 }
@@ -219,7 +219,7 @@ priv fn osk_pick() -> compiler.BirFunction {
     let b0 = osk_block(0, [osk_copy(0, 2)], osk_branch(0, 2, 1))
     let b1 = osk_block(1, [osk_copy(1, 0)], osk_ret(1))
     let b2 = osk_block(2, [osk_copy(2, 1)], osk_ret(2))
-    osk_fn([osk_pb(), osk_pb(), (compiler.BirSlotKind.ParamBorrow, 2u32)], 3, [2u32, 1u32, 1u32], 1, [b0, b1, b2])
+    osk_fn([osk_pb(), osk_pb(), (compiler.BirSlotKind.ParamValue, 2u32)], 3, [2u32, 1u32, 1u32], 1, [b0, b1, b2])
 }
 
 test "a conditional clone takes the slot on its miss path and drops it before the hit path returns" {
@@ -242,11 +242,11 @@ test "a conditional clone takes the slot on its miss path and drops it before th
 
 test "a loop, a second clone, a read after the clone or a moved-or-kept merge declines the move" {
     assert osk_mask(osk_keep())? == 1
-    let lp = osk_fn([osk_pb(), (compiler.BirSlotKind.ParamBorrow, 2u32)], 2, [1u32, 2u32, 0u32], 0, [osk_block(0, [], osk_jump(1)), osk_block(1, [osk_copy(0, 0), osk_copy(1, 1)], osk_branch(1, 1, 2)), osk_block(2, [osk_unit(2)], osk_ret(2))])
+    let lp = osk_fn([osk_pb(), (compiler.BirSlotKind.ParamValue, 2u32)], 2, [1u32, 2u32, 0u32], 0, [osk_block(0, [], osk_jump(1)), osk_block(1, [osk_copy(0, 0), osk_copy(1, 1)], osk_branch(1, 1, 2)), osk_block(2, [osk_unit(2)], osk_ret(2))])
     assert osk_mask(lp)? == 0
     assert osk_mask(osk_fn([osk_pb()], 1, [1u32, 1u32, 0u32], 0, [osk_block(0, [osk_copy(0, 0), osk_copy(1, 0), osk_unit(2)], osk_ret(2))]))? == 0
     assert osk_mask(osk_fn([osk_pb()], 1, [1u32, 0u32], 1, [osk_block(0, [osk_copy(0, 0), osk_call(1, 1, [0u32])], osk_ret(0))]))? == 0
-    let diamond = osk_fn([osk_pb(), (compiler.BirSlotKind.ParamBorrow, 2u32)], 2, [2u32, 1u32, 0u32], 0, [osk_block(0, [osk_copy(0, 1)], osk_branch(0, 1, 2)), osk_block(1, [osk_copy(1, 0)], osk_jump(3)), osk_block(2, [], osk_jump(3)), osk_block(3, [osk_unit(2)], osk_ret(2))])
+    let diamond = osk_fn([osk_pb(), (compiler.BirSlotKind.ParamValue, 2u32)], 2, [2u32, 1u32, 0u32], 0, [osk_block(0, [osk_copy(0, 1)], osk_branch(0, 1, 2)), osk_block(1, [osk_copy(1, 0)], osk_jump(3)), osk_block(2, [], osk_jump(3)), osk_block(3, [osk_unit(2)], osk_ret(2))])
     assert osk_mask(diamond)? == 0
 }
 
@@ -338,7 +338,10 @@ test "a rewritten caller's call_muts row follows its call to the twin, and the o
 /// `fn alias(move x: str) { let v = x[..]; keep2(x, v) }` when `aliased`, else `keep2(x, y)`
 /// with `y` unrelated: a local holding a borrow of `x` across the call blocks the move.
 priv fn osk_alias(aliased: bool) -> compiler.BirFunction {
-    let insts: Vec<compiler.BirInst> = if aliased { [osk_view(1, 0), osk_op(compiler.BirOp.StorePlace { place: compiler.BirPlace { root: 1, projections: [] }, src: 1 })] } else { [] }
+    if !aliased {
+        return osk_fn([(.ParamSink, 1u32), osk_pb()], 2, [1u32], 1, [osk_block(0, [osk_call(0, 1, [0u32, 1u32]), osk_drop(0)], osk_ret(0))])
+    }
+    let insts: Vec<compiler.BirInst> = [osk_view(1, 0), osk_op(compiler.BirOp.StorePlace { place: compiler.BirPlace { root: 1, projections: [] }, src: 1 })]
     insts.push(osk_call(0, 1, [0u32, 1u32]))
     insts.push(osk_drop(0))
     osk_fn([(compiler.BirSlotKind.ParamSink, 1u32), (compiler.BirSlotKind.Local, 3u32)], 1, [1u32, 3u32], 1, [osk_block(0, move insts, osk_ret(0))])
@@ -498,6 +501,48 @@ test "fn_may_sink keeps a whole-copy sink parameter and rules out what can never
 /// `[keep, user]`: `keep` the one unit with a move mask, `user` its dropping caller.
 priv fn osk_pair() -> Vec<LinkUnit> fails { std.Malformed } { [osk_lu(osk_h(1), "app.keep", osk_keep(), [])?, osk_lu(osk_h(2), "app.user", osk_user(), [osk_h(1)])?] }
 
+test "a take that invalidates a checked buffer index keeps the verified callee" {
+    let zero = osk_op(compiler.BirOp.Const { dst: 0, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U64, bits: 0 } })
+    let src = compiler.BirBufRead.Place { place: compiler.BirPlace { root: 1, projections: [] } }
+    let first = osk_op(compiler.BirOp.BufGet { dst: 1, source: src.clone(), index: 0, bounds: compiler.Bounds.Checked, take: false })
+    let next = osk_op(compiler.BirOp.BufGet { dst: 3, source: src, index: 0, bounds: compiler.Bounds.Proved, take: false })
+    let f = osk_fn([osk_pb(), (.ParamBorrow, 6u32), (.ParamBorrow, 7u32)], 3, [4u32, 4u32, 1u32, 4u32], 1,
+        [osk_block(0, [zero, first, osk_copy(2, 0), next], osk_ret(2))])
+    let lu = osk_lu(osk_h(1), "app.read", f, [osk_h(77)])?
+    lu.unit.types.push(compiler.BirTypeNode.Buf { elem: 4 })
+    lu.unit.types.push(compiler.BirTypeNode.Struct { def: 1 })
+    let probe: Vec<compiler.BirRef> = []
+    let sym = sink_own_symbol(lu.id, 1)
+    for interior_mut in [false, true] {
+        let noms = osk_noms()
+        let id = layout_id_content(osk_h(77))
+        noms.insert(id, NominalLayout.Struct { id, types: [], defs: [], fields: [], field_ranges: [], interior_mut })
+        assert sink_verified(lu, f, noms, [])
+        let twin = sink_spec_callee(lu, 1, osk_h(3), sym, noms, mut probe)
+        assert (twin is .None) == interior_mut
+    }
+}
+
+test "a rejected move twin or caller leaves the original pair and no orphan twin" {
+    for bad in 0..2 {
+        let units = osk_pair()?
+        // Keep the candidate eligible and the counted dimensions intact, but contradict
+        // the returned register's type. Only the full verifier checks the return.
+        let f = if bad == 0 { osk_keep() } else { osk_user() }
+        f.return_type = 0
+        units[bad] = if bad == 0 { osk_lu(osk_h(1), "app.keep", f, [])? } else { osk_lu(osk_h(2), "app.user", f, [osk_h(1)])? }
+        assert osk_mask_in(units[0], osk_noms()) == 1
+        let before = units.clone()
+        let touched = specialize_owned_units(mut units, [], [], osk_noms(), [])
+        assert touched.is_empty() && units.len() == 2
+        for i in 0..2 {
+            assert units[i].unit.body == before[i].unit.body
+            assert units[i].unit.hash.eq(before[i].unit.hash)
+            assert units[i].refs == before[i].refs
+        }
+    }
+}
+
 test "candidates covering every unit skip the units they rule out, and any other length decodes all" {
     let all = osk_pair()?
     let all_touched = specialize_owned_units(mut all, [], [], osk_noms(), [])
@@ -648,7 +693,7 @@ test "a fallible callee whose error may borrow, or whose failure row a twin cann
 }
 
 test "sink_spec_callee drops live moved parameters before Interrupt and skips already-taken ones" {
-    let fa = osk_fn([osk_pb(), osk_pb(), (compiler.BirSlotKind.ParamBorrow, 2u32)], 3, [2u32, 1u32, 1u32], 1, [
+    let fa = osk_fn([osk_pb(), osk_pb(), (compiler.BirSlotKind.ParamValue, 2u32)], 3, [2u32, 1u32, 1u32], 1, [
         osk_block(0, [osk_copy(0, 2)], osk_branch(0, 1, 2)),
         osk_block(1, [osk_copy(1, 0)], osk_ret(1)),
         osk_block(2, [osk_copy(2, 1)], compiler.BirTerminator.Interrupt { origin: Option.None }),
@@ -687,7 +732,7 @@ test "sink_spec_callee drops live moved parameters before Interrupt and skips al
     let cb = db.function.counted ?? fail std.Malformed { at: 5 }
     assert cb.blocks[1].insts.len() == 0
     assert cb.blocks[1].entry[0] is compiler.SlotState.Uninit
-    let fc = osk_fn([osk_pb(), osk_pb(), (compiler.BirSlotKind.ParamBorrow, 2u32)], 3, [2u32, 1u32, 1u32], 1, [
+    let fc = osk_fn([osk_pb(), osk_pb(), (compiler.BirSlotKind.ParamValue, 2u32)], 3, [2u32, 1u32, 1u32], 1, [
         osk_block(0, [osk_copy(0, 2)], osk_branch(0, 1, 2)),
         osk_block(1, [osk_copy(1, 0), osk_copy(2, 1)], osk_ret(1)),
         osk_block(2, [], compiler.BirTerminator.Interrupt { origin: Option.None }),
