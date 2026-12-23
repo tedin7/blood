@@ -1,0 +1,114 @@
+namespace mongo
+
+priv fn one(key: str, n: i32) -> bson.Doc { bson.Doc.new().with_field(key.clone(), .Int32(n)) }
+
+test "find sends the filter and the options that are set" {
+    provide { Db.Scripted } {
+        Script.reply_docs([one("a", 1), one("a", 2)])
+        let found = collection("cards").find(one("a", 1), FindOptions { sort: one("b", -1), limit: 5 })?
+        assert found == [one("a", 1), one("a", 2)]
+        assert Script.sent()[0].to_json(.Simple) == r#"{"find":"cards","filter":{"a":1},"sort":{"b":-1},"limit":5}"#
+    }
+}
+
+test "a cursor walks every batch and asks for the next one by id" {
+    provide { Db.Scripted } {
+        let first = bson.Doc.new()
+            .with_field("firstBatch", doc_array([one("n", 1)]))
+            .with_field("id", .Int64(77))
+            .with_field("ns", .String("test.a.b"))
+        let last = bson.Doc.new()
+            .with_field("nextBatch", doc_array([one("n", 2), one("n", 3)]))
+            .with_field("id", .Int64(0))
+            .with_field("ns", .String("test.a.b"))
+        Script.reply(bson.Doc.new().with_field("cursor", .Document(first)))
+        Script.reply(bson.Doc.new().with_field("cursor", .Document(last)))
+        let found = collection("a.b").find(bson.Doc.new(), FindOptions { batch_size: 1 })?
+        assert found == [one("n", 1), one("n", 2), one("n", 3)]
+        assert Script.sent()[1].to_json(.Simple) == r#"{"getMore":77,"collection":"a.b","batchSize":1}"#
+    }
+}
+
+test "closing a cursor early kills it on the server" {
+    provide { Db.Scripted } {
+        let head = bson.Doc.new()
+            .with_field("firstBatch", doc_array([one("n", 1)]))
+            .with_field("id", .Int64(9))
+            .with_field("ns", .String("test.c"))
+        Script.reply(bson.Doc.new().with_field("cursor", .Document(head)))
+        let cursor = collection("c").find_cursor(bson.Doc.new())?
+        let first = try cursor.next()
+        cursor.close()
+        assert first is .Ok(.Some(_))
+        assert Script.sent()[1].to_json(.Simple) == r#"{"killCursors":"c","cursors":[9]}"#
+    }
+}
+
+test "an insert without an id gets one, and it is the first field" {
+    provide { Db.Scripted } {
+        Script.reply(one("n", 1))
+        let id = collection("c").insert_one(one("a", 1))?
+        let sent = Script.sent()
+        assert sent[0].get_path("documents.0") is .Some(.Document(doc)) && doc == bson.Doc.new().with_field("_id", id).with_field("a", .Int32(1))
+    }
+}
+
+test "refused writes are reported at their place in the caller's list" {
+    provide { Db.Scripted } {
+        let refusal = one("index", 1).with_field("code", .Int32(11000)).with_field("errmsg", .String("dup"))
+        Script.reply(one("n", 1).with_field("writeErrors", .Array([.Document(refusal)])))
+        Script.reply(one("n", 1))
+        let writes: Vec<WriteModel> = [
+            .InsertOne(one("_id", 1)),
+            .DeleteOne { filter: one("_id", 9) },
+            .InsertOne(one("_id", 1)),
+        ]
+        let outcome = try collection("c").bulk_write(writes, BulkOptions { ordered: false })
+        assert outcome is .Err(.Write(w)) && w.errors[0].index == 2 && w.done.inserted == 1 && w.done.deleted == 1 && w.is_only_duplicates()
+    }
+}
+
+test "an ordered bulk write keeps the order and stops at a refusal" {
+    provide { Db.Scripted } {
+        let refusal = one("index", 0).with_field("code", .Int32(121)).with_field("errmsg", .String("no"))
+        Script.reply(one("n", 1))
+        Script.reply(one("n", 0).with_field("writeErrors", .Array([.Document(refusal)])))
+        let writes: Vec<WriteModel> = [
+            .InsertOne(one("_id", 1)),
+            .DeleteOne { filter: one("_id", 1) },
+            .InsertOne(one("_id", 2)),
+        ]
+        let outcome = try collection("c").bulk_write(writes)
+        assert outcome is .Err(.Write(w)) && w.errors[0].index == 1 && w.done.inserted == 1
+        assert Script.sent().len() == 2
+    }
+}
+
+test "an update without operators is refused before it can wipe a document" {
+    provide { Db.Scripted } {
+        assert (try collection("c").update_one(one("_id", 1), one("a", 1))) is .Err(.Usage(_))
+        assert (try collection("c").replace_one(one("_id", 1), one("$$set", 1))) is .Err(.Usage(_))
+        assert Script.sent().is_empty()
+    }
+}
+
+test "a reply that reports a failure becomes a server error with its code and name" {
+    provide { Db.Scripted } {
+        Script.reply(one("ok", 0)
+            .with_field("code", .Int32(50))
+            .with_field("codeName", .String("MaxTimeMSExpired"))
+            .with_field("errmsg", .String("operation exceeded time limit")))
+        let outcome = try ping()
+        assert outcome is .Err(.Server(e)) && e.code == MAX_TIME_EXPIRED && e.name == "MaxTimeMSExpired"
+    }
+}
+
+test "only failures that a second try can cure are retryable" {
+    assert Error.Network { stage: .Receive, detail: "" }.is_retryable()
+    assert Error.Network { stage: .Receive, detail: "" }.is_outcome_unknown()
+    assert !Error.Network { stage: .Send, detail: "" }.is_outcome_unknown()
+    assert Error.PoolTimeout.is_retryable()
+    assert Error.Server(ServerError { code: 11600, name: "", message: "" }).is_retryable()
+    assert !Error.Server(ServerError { code: 2, name: "", message: "" }).is_retryable()
+    assert !Error.Auth("").is_retryable()
+}

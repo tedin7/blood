@@ -1,0 +1,196 @@
+/// Packing writes into messages the server accepts, and adding up what it answers.
+namespace mongo
+
+/// Room left in a message for everything that is not the list of writes.
+priv const COMMAND_ROOM: u64 = 65_536
+
+/// One write, borrowed from the caller.
+@derive(Copy)
+priv enum Step {
+    Insert(view bson.Doc, Option<bson.ObjectId>),
+    Update { filter: view bson.Doc, update: view bson.Doc, options: view UpdateOptions, many: bool },
+    Delete { filter: view bson.Doc, many: bool },
+}
+
+@derive(Copy, Eq)
+priv enum StepKind { Insert, Update, Delete }
+
+/// Writes of one kind on their way into one message.
+priv struct Batch {
+    kind: StepKind,
+    sequence: Sequence,
+    /// Where each write stands in the caller's list.
+    positions: Vec<u64> = [],
+}
+
+priv struct BulkRun {
+    collection: Collection,
+    options: BulkOptions,
+    max_bytes: u64,
+    max_count: u64,
+    /// One batch when ordered, one for each kind when not.
+    batches: Vec<Batch> = [],
+    done: BulkResult = BulkResult {},
+    errors: Vec<WriteError> = [],
+    concern: Option<WriteConcernError> = .None,
+    /// An ordered run met a refusal: nothing more may be sent.
+    stopped: bool = false,
+}
+
+priv fn bulk_start(c: Collection, options: BulkOptions) -> BulkRun needs { Db } {
+    let limits = Db.limits()
+    BulkRun {
+        collection: c.clone(),
+        options,
+        max_bytes: std.u64.saturating_sub(limits.max_message_bytes, COMMAND_ROOM),
+        max_count: limits.max_write_batch,
+    }
+}
+
+priv fn kind_of(step: Step) -> StepKind {
+    match step { .Insert(_, _) => .Insert, .Update { .. } => .Update, .Delete { .. } => .Delete }
+}
+
+priv fn new_batch(kind: StepKind) -> Batch {
+    let field = match kind { .Insert => "documents", .Update => "updates", .Delete => "deletes" }
+    Batch { kind, sequence: Sequence.new(field) }
+}
+
+/// Queues a write, sending what is queued already when there is no room for more.
+priv fn bulk_add(mut run: BulkRun, position: u64, step: Step) needs { Db } fails { Error } {
+    let slot = run_slot(mut run, kind_of(step))?
+    if run.stopped { return }
+    let before = run.batches[slot].sequence.bytes.len()
+    encode_step(mut run.batches[slot].sequence.bytes, step)?
+    let full = run.batches[slot].sequence.bytes.len() > run.max_bytes || run.batches[slot].positions.len() >= run.max_count
+    if full && before > 0 {
+        run.batches[slot].sequence.bytes.truncate(before)
+        run_flush(mut run, slot)?
+        if run.stopped { return }
+        encode_step(mut run.batches[slot].sequence.bytes, step)?
+    }
+    run.batches[slot].positions.push(position)
+}
+
+/// The batch for writes of `kind`. An ordered run sends the writes of another kind first.
+priv fn run_slot(mut run: BulkRun, kind: StepKind) -> u64 needs { Db } fails { Error } {
+    for i in 0..run.batches.len() {
+        if run.batches[i].kind == kind { return i }
+    }
+    if run.options.ordered && !run.batches.is_empty() {
+        run_flush(mut run, 0)?
+        run.batches.clear()
+    }
+    run.batches.push(new_batch(kind))
+    run.batches.len() - 1
+}
+
+priv fn encode_step(mut out: std.bytes.Bytes, step: Step) fails { Error } {
+    match step {
+        .Insert(doc, .None) => push_doc(mut out, doc)?,
+        .Insert(doc, .Some(id)) => push_doc_with_id(mut out, doc, id)?,
+        .Update { filter, update, options, many } => {
+            let start = open_doc(mut out)
+            push_doc_field(mut out, "q", filter)?
+            push_doc_field(mut out, "u", update)?
+            push_bool_field(mut out, "multi", many)
+            push_bool_field(mut out, "upsert", options.upsert)
+            if !options.array_filters.is_empty() { push_docs_field(mut out, "arrayFilters", options.array_filters)? }
+            if options.hint is .Some(h) { push_hint_field(mut out, h)? }
+            close_doc(mut out, start)
+        }
+        .Delete { filter, many } => {
+            let start = open_doc(mut out)
+            push_doc_field(mut out, "q", filter)?
+            push_int32_field(mut out, "limit", if many { 0 } else { 1 })
+            close_doc(mut out, start)
+        }
+    }
+}
+
+priv fn push_hint_field(mut out: std.bytes.Bytes, h: Hint) fails { Error } {
+    match h {
+        .Name(name) => push_str_field(mut out, "hint", name),
+        .Keys(keys) => push_doc_field(mut out, "hint", keys)?,
+    }
+}
+
+/// Sends one batch and leaves it empty.
+priv fn run_flush(mut run: BulkRun, slot: u64) needs { Db } fails { Error } {
+    let kind = run.batches[slot].kind
+    if run.batches[slot].positions.is_empty() { return }
+    let batch = std.mem.replace(mut run.batches[slot], new_batch(kind))
+    let Batch { sequence, positions, .. } = move batch
+    let count = positions.len()
+    sequence.count = count
+    let verb = match kind { .Insert => "insert", .Update => "update", .Delete => "delete" }
+    let reply = Db.run(Command {
+        database: run.collection.database.clone(),
+        body: command_on(run.collection, verb).with_field("ordered", .Bool(run.options.ordered)),
+        kind: .Write,
+        sequence: .Some(move sequence),
+        max_time_ms: run.options.max_time_ms,
+        write_concern: .Some(run.collection.write_concern),
+    })?
+    if reply.is_silent() { return }
+    count_reply(mut run, kind, positions, reply.to_doc()?)
+}
+
+/// Adds one reply to the totals.
+priv fn count_reply(mut run: BulkRun, kind: StepKind, positions: [u64], reply: bson.Doc) {
+    let n = count_field(reply, "n")
+    match kind {
+        .Insert => { run.done.inserted += n }
+        .Delete => { run.done.deleted += n }
+        .Update => {
+            let created = count_upserts(mut run, positions, reply)
+            run.done.matched += std.u64.saturating_sub(n, created)
+            run.done.modified += count_field(reply, "nModified")
+        }
+    }
+    if reply.get_array("writeErrors") is .Some(items) {
+        for i in 0..items.len() {
+            if items[i].as_doc() is .Some(e) { run.errors.push(write_error(e, positions)) }
+        }
+        if run.options.ordered { run.stopped = true }
+    }
+    if concern_failure(reply) is .Some(concern) { run.concern = .Some(concern) }
+}
+
+priv fn position_of(positions: [u64], entry: bson.Doc) -> u64 {
+    let i = count_field(entry, "index")
+    if i < positions.len() { positions[i] } else { i }
+}
+
+priv fn count_upserts(mut run: BulkRun, positions: [u64], reply: bson.Doc) -> u64 {
+    let .Some(items) = reply.get_array("upserted") else { return 0 }
+    for i in 0..items.len() {
+        if items[i].as_doc() is .Some(entry) {
+            if entry.get_view("_id") is .Some(id) {
+                run.done.upserted.push(Upserted { index: position_of(positions, entry), id: id.to_owned() })
+            }
+        }
+    }
+    items.len()
+}
+
+priv fn write_error(entry: bson.Doc, positions: [u64]) -> WriteError {
+    WriteError { index: position_of(positions, entry), code: error_code(entry), message: text_field(entry, "errmsg") }
+}
+
+priv fn concern_failure(reply: bson.Doc) -> Option<WriteConcernError> {
+    let .Some(e) = reply.get_doc("writeConcernError") else { return .None }
+    .Some(WriteConcernError { code: error_code(e), name: text_field(e, "codeName"), message: text_field(e, "errmsg") })
+}
+
+/// Sends what is still queued and reports the totals, or everything that was refused.
+priv fn bulk_finish(move run: BulkRun) -> BulkResult needs { Db } fails { Error } {
+    for slot in 0..run.batches.len() {
+        if !run.stopped { run_flush(mut run, slot)? }
+    }
+    let BulkRun { done, errors, concern, .. } = move run
+    if errors.is_empty() && concern is .None { return done }
+    errors.sort_by { a, b => std.Ord.cmp(a.index, b.index) }
+    done.upserted.sort_by { a, b => std.Ord.cmp(a.index, b.index) }
+    fail Error.Write(WriteFailure { done, errors, concern })
+}

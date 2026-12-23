@@ -1,0 +1,155 @@
+/// What can go wrong between a caller and a MongoDB server, and what is worth trying again.
+namespace mongo
+
+/// The point an operation had reached when the network failed or the time ran out.
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    /// Dialing, `hello` or authentication. The operation was not sent.
+    Connect,
+    /// Writing the request. The server ignores a request it received only in part.
+    Send,
+    /// Waiting for the reply. The server may have carried out the operation.
+    Receive,
+}
+
+/// An error document sent by the server in place of a result.
+@derive(Eq, Show)
+pub struct ServerError {
+    pub code: i32,
+    /// Symbolic name such as `"NamespaceNotFound"`. Empty when the server sends none.
+    pub name: str,
+    pub message: str,
+    /// `errorLabels` attached by the server.
+    pub labels: Vec<str> = [],
+}
+
+/// One write the server refused.
+@derive(Eq, Show)
+pub struct WriteError {
+    /// Position of the write in the caller's list. `0` for single writes.
+    pub index: u64,
+    pub code: i32,
+    pub message: str,
+}
+
+/// The writes were carried out, but the requested durability was not confirmed.
+@derive(Eq, Show)
+pub struct WriteConcernError {
+    pub code: i32,
+    pub name: str,
+    pub message: str,
+}
+
+/// A write call that did not fully succeed. `done` counts what the server did carry out.
+@derive(Eq, Show)
+pub struct WriteFailure {
+    pub done: BulkResult,
+    /// Refused writes in ascending `index` order. Empty when only `concern` failed.
+    pub errors: Vec<WriteError>,
+    pub concern: Option<WriteConcernError> = .None,
+}
+
+/// Every failure a client operation reports.
+@derive(Eq, Show)
+pub enum Error {
+    /// The settings cannot work. Nothing was sent.
+    Config(str),
+    /// The arguments cannot work. Nothing was sent.
+    Usage(str),
+    /// A feature this client does not have.
+    Unsupported(str),
+    Network { stage: Stage, detail: str },
+    Timeout { stage: Stage },
+    /// No connection came free within `wait_queue_timeout_ms`.
+    PoolTimeout,
+    /// The task scope around the call was cancelled.
+    Cancelled { stage: Stage },
+    /// The client was closed.
+    Closed,
+    /// The server refused the credentials, or failed to prove it knows them.
+    Auth(str),
+    /// The server broke the wire protocol.
+    Protocol(str),
+    /// A document could not be encoded or decoded.
+    Bson(str),
+    Server(ServerError),
+    Write(WriteFailure),
+}
+
+/// `E11000`: a unique index already holds the value.
+pub const DUPLICATE_KEY: i32 = 11000
+/// `maxTimeMS` ran out on the server.
+pub const MAX_TIME_EXPIRED: i32 = 50
+pub const NAMESPACE_NOT_FOUND: i32 = 26
+pub const CURSOR_NOT_FOUND: i32 = 43
+
+/// Codes that mean "not now": the server is stopping, starting, or dropped the connection.
+priv const RETRYABLE_CODES: [i32; 13] = [6, 7, 89, 91, 134, 189, 262, 9001, 10107, 11600, 11602, 13435, 13436]
+
+priv fn is_retryable_code(code: i32) -> bool {
+    for c in RETRYABLE_CODES {
+        if c == code { return true }
+    }
+    false
+}
+
+/// True when the same call may succeed if made again: the network failed, the time ran out, no
+/// connection was free, or the server is restarting.
+///
+/// Retrying a write also needs [[Error.is_outcome_unknown]] to be false, or a write that gives the
+/// same result twice.
+pub fn Error.is_retryable(e: Error) -> bool {
+    match e {
+        .Network { .. } | .Timeout { .. } | .PoolTimeout => true,
+        .Server(s) => is_retryable_code(s.code),
+        .Config(_) | .Usage(_) | .Unsupported(_) | .Cancelled { .. } | .Closed | .Auth(_) | .Protocol(_) | .Bson(_) | .Write(_) => false,
+    }
+}
+
+/// True when the server may have carried out the operation although no answer arrived.
+pub fn Error.is_outcome_unknown(e: Error) -> bool {
+    match e {
+        .Network { stage, .. } => stage is .Receive,
+        .Timeout { stage } => stage is .Receive,
+        .Cancelled { stage } => stage is .Receive,
+        .Protocol(_) => true,
+        _ => false,
+    }
+}
+
+/// True when a unique index refused at least one write.
+pub fn Error.is_duplicate_key(e: Error) -> bool {
+    match e {
+        .Server(s) => s.code == DUPLICATE_KEY,
+        .Write(w) => w.errors.any { x => x.code == DUPLICATE_KEY },
+        _ => false,
+    }
+}
+
+/// True when every refused write was a duplicate key and nothing else went wrong: the usual
+/// outcome of an unordered insert that skips what is already stored.
+pub fn WriteFailure.is_only_duplicates(w: WriteFailure) -> bool {
+    w.concern is .None && !w.errors.is_empty() && w.errors.all { x => x.code == DUPLICATE_KEY }
+}
+
+/// True when the client or the server ran out of time.
+pub fn Error.is_timeout(e: Error) -> bool {
+    match e {
+        .Timeout { .. } | .PoolTimeout => true,
+        .Server(s) => s.code == MAX_TIME_EXPIRED,
+        _ => false,
+    }
+}
+
+/// The server's error code, when the server is what failed.
+pub fn Error.code(e: Error) -> Option<i32> {
+    match e {
+        .Server(s) => .Some(s.code),
+        .Write(w) => {
+            if !w.errors.is_empty() { return .Some(w.errors[0].code) }
+            if w.concern is .Some(c) { return .Some(c.code) }
+            .None
+        }
+        _ => .None,
+    }
+}

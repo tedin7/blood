@@ -1,0 +1,210 @@
+/// Opening a connection: TCP, `hello`, and authentication.
+namespace mongo
+
+priv const DRIVER_NAME: str = "blood-mongo"
+priv const DRIVER_VERSION: str = "0.1.0"
+/// First wire version with `OP_MSG` and the `hello` command on a standalone server (MongoDB 4.4).
+priv const OLDEST_WIRE_VERSION: i64 = 9
+
+/// Sizes the server accepts, as it reports them.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_document_bytes: u64 = 16_777_216,
+    pub max_message_bytes: u64 = 48_000_000,
+    pub max_write_batch: u64 = 100_000,
+}
+
+/// What a fresh connection learned while logging in.
+@derive(Copy)
+priv struct Welcome {
+    limits: Limits,
+    mechanism: Scram,
+    compressor: Option<Compressor>,
+}
+
+priv fn parse_ip(host: str) -> Option<std.sys.IpAddr> {
+    try { .Some(std.sys.IpAddr.parse(host)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn addresses_of(host: str) -> Vec<std.sys.IpAddr> needs { std.sys.Dns } fails { Error } {
+    if parse_ip(host) is .Some(ip) { return [ip] }
+    let names = std.sys.Dns.resolve(host) catch {
+        e => fail Error.Network { stage: .Connect, detail: std.text.show(e) }
+    }
+    let out: Vec<std.sys.IpAddr> = []
+    for i in 0..names.len() {
+        if parse_ip(names[i]) is .Some(ip) { out.push(ip) }
+    }
+    if out.is_empty() { fail Error.Network { stage: .Connect, detail: "the host name has no address" } }
+    out
+}
+
+priv fn timespec_of(ns: Option<u64>) -> Option<std.os.Timespec> {
+    match ns {
+        .Some(n) => .Some(std.os.Timespec { sec: (n / 1_000_000_000).to_i64(), nsec: (n % 1_000_000_000).to_i64() }),
+        .None => .None,
+    }
+}
+
+/// Tries every address of the host until one accepts.
+priv fn dial_tcp(config: Config, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+    let last = Error.Network { stage: .Connect, detail: "no address to connect to" }
+    for ip in addresses_of(config.host)? {
+        let timeout = timespec_of(time_left(deadline, .Connect)?)
+        match move (try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, config.port), timeout)) {
+            .Ok(fd) => return move fd,
+            .Err(e) => { last = network_failure(.Connect, e) }
+        }
+    }
+    fail last
+}
+
+/// Opens a connection that is ready for commands.
+priv fn dial(config: Config, mut keys: Option<ScramKeys>) -> (Link, Limits) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    check_cancelled(.Connect)?
+    let deadline = deadline_after(config.connect_timeout_ms)
+    let link = link_open(dial_tcp(config, deadline)?)?
+    match move (try greet(mut link, config, mut keys, deadline)) {
+        .Ok(limits) => (move link, limits),
+        .Err(e) => {
+            link_close(move link)
+            fail as_connect_failure(e)
+        }
+    }
+}
+
+/// The operation itself was not sent yet, whatever the handshake was doing.
+priv fn as_connect_failure(move e: Error) -> Error {
+    match move e {
+        .Network { detail, .. } => .Network { stage: .Connect, detail },
+        .Timeout { .. } => .Timeout { stage: .Connect },
+        .Cancelled { .. } => .Cancelled { stage: .Connect },
+        other => other,
+    }
+}
+
+priv fn greet(mut link: Link, config: Config, mut keys: Option<ScramKeys>, deadline: u64) -> Limits needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let terms = Terms { max_time_ms: 0, concern: .None, deadline, max_reply_bytes: config.max_reply_bytes }
+    let hello = link_run(mut link, Command { body: hello_body(config) }, "admin", terms)?.to_doc()?
+    let welcome = read_welcome(hello, config)?
+    if !config.username.is_empty() { log_in(mut link, config, welcome.mechanism, mut keys, terms)? }
+    link.compressor = welcome.compressor
+    welcome.limits
+}
+
+priv fn hello_body(config: Config) -> bson.Doc {
+    let client = bson.Doc.new()
+    if !config.app_name.is_empty() {
+        client.push("application", .Document(bson.Doc.new().with_field("name", .String(config.app_name.clone()))))
+    }
+    client.push("driver", .Document(bson.Doc.new()
+        .with_field("name", .String(DRIVER_NAME))
+        .with_field("version", .String(DRIVER_VERSION))))
+    client.push("os", .Document(bson.Doc.new().with_field("type", .String("Unknown"))))
+    let names: Vec<bson.Value> = []
+    for c in config.compressors { names.push(.String(compressor_name(c))) }
+    let body = bson.Doc.new()
+        .with_field("hello", .Int32(1))
+        .with_field("client", .Document(client))
+        .with_field("compression", .Array(names))
+    if !config.username.is_empty() {
+        body.push("saslSupportedMechs", .String("${config.auth_source}.${config.username}"))
+    }
+    body
+}
+
+priv fn compressor_name(c: Compressor) -> str {
+    match c { .Snappy => "snappy", .Zstd => "zstd" }
+}
+
+priv fn list_holds(d: bson.Doc, key: str, wanted: str) -> bool {
+    if d.get_array(key) is .Some(items) {
+        for i in 0..items.len() {
+            if items[i].as_str() is .Some(s) {
+                if s == wanted { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn size_field(d: bson.Doc, key: str, fallback: u64) -> u64 {
+    let n = d.get_i64(key) ?? 0
+    if n > 0 { n.to_u64() } else { fallback }
+}
+
+priv fn read_welcome(hello: bson.Doc, config: Config) -> Welcome fails { Error } {
+    if (hello.get_i64("maxWireVersion") ?? 0) < OLDEST_WIRE_VERSION { fail Error.Unsupported("servers older than MongoDB 4.4") }
+    let usual = Limits {}
+    let compressor: Option<Compressor> = .None
+    for c in config.compressors {
+        if compressor is .None && list_holds(hello, "compression", compressor_name(c)) { compressor = .Some(c) }
+    }
+    Welcome {
+        limits: Limits {
+            max_document_bytes: size_field(hello, "maxBsonObjectSize", usual.max_document_bytes),
+            max_message_bytes: size_field(hello, "maxMessageSizeBytes", usual.max_message_bytes),
+            max_write_batch: size_field(hello, "maxWriteBatchSize", usual.max_write_batch),
+        },
+        mechanism: match config.mechanism {
+            .ScramSha1 => .Sha1,
+            .ScramSha256 => .Sha256,
+            // A user the server does not name mechanisms for still gets a normal refusal.
+            .Auto => if list_holds(hello, "saslSupportedMechs", "SCRAM-SHA-256") || !hello.contains("saslSupportedMechs") {
+                .Sha256
+            } else {
+                .Sha1
+            },
+        },
+        compressor,
+    }
+}
+
+priv fn sasl_payload(text: str) -> bson.Value {
+    let data: Vec<u8> = []
+    data.push_str(text)
+    .Binary(bson.Binary { subtype: 0, data })
+}
+
+/// Runs one step of the login and returns the server's message and whether it is done.
+priv fn sasl_step(mut link: Link, config: Config, move body: bson.Doc, terms: Terms) -> bson.Doc needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    match move (try link_run(mut link, Command { body: move body }, config.auth_source, terms)) {
+        .Ok(reply) => reply.to_doc()?,
+        .Err(.Server(e)) => fail Error.Auth(e.message),
+        .Err(e) => fail e,
+    }
+}
+
+priv fn sasl_text(reply: bson.Doc) -> str fails { Error } {
+    if reply.get_view("payload") is .Some(v) {
+        if v is .Binary(b) {
+            return b.data.to_str() catch { _ => fail Error.Auth("the server's SCRAM message is not text") }
+        }
+    }
+    fail Error.Auth("the server's SCRAM message is missing")
+}
+
+priv fn sasl_continue(conversation: i64, text: str) -> bson.Doc {
+    bson.Doc.new()
+        .with_field("saslContinue", .Int32(1))
+        .with_field("conversationId", .Int64(conversation))
+        .with_field("payload", sasl_payload(text))
+}
+
+priv fn log_in(mut link: Link, config: Config, mechanism: Scram, mut keys: Option<ScramKeys>, terms: Terms) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let random = std.sys.Random.bytes(24) catch { _ => fail Error.Auth("no random bytes for the nonce") }
+    let login = scram_login(mechanism, config.username, std.enc.base64_str(random, .Standard))
+    let start = bson.Doc.new()
+        .with_field("saslStart", .Int32(1))
+        .with_field("mechanism", .String(Scram.name(mechanism)))
+        .with_field("payload", sasl_payload(scram_first(login)))
+        .with_field("options", .Document(bson.Doc.new().with_field("skipEmptyExchange", .Bool(true))))
+    let challenge = sasl_step(mut link, config, start, terms)?
+    let conversation = challenge.get_i64("conversationId") ?? 0
+    let answer = scram_answer(mut login, config.username, config.password, sasl_text(challenge)?, mut keys)?
+    let verdict = sasl_step(mut link, config, sasl_continue(conversation, answer), terms)?
+    scram_check(login, sasl_text(verdict)?)?
+    if verdict.get_bool("done") == .Some(true) { return }
+    let last = sasl_step(mut link, config, sasl_continue(conversation, ""), terms)?
+    if last.get_bool("done") != .Some(true) { fail Error.Auth("the server did not finish the login") }
+}

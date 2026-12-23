@@ -1,0 +1,107 @@
+/// Commands that are not about the documents of one collection.
+namespace mongo
+
+/// Sends any database command and returns its reply. The command's name must be the first field.
+/// It is sent once: run again only if it cannot have reached the server.
+pub fn run_command(body: bson.Doc, database: str = "", max_time_ms: u64 = 0) -> bson.Doc needs { Db } fails { Error } {
+    if body.is_empty() { fail Error.Usage("empty command") }
+    Db.run(Command { database: database.clone(), body: body.clone(), kind: .Write, max_time_ms })?.to_doc()?
+}
+
+/// Checks that the server answers.
+pub fn ping() needs { Db } fails { Error } {
+    let _ = Db.run(Command { body: bson.Doc.new().with_field("ping", .Int32(1)) })?
+}
+
+/// Describes the collections of a database: `name`, `type`, `options` and `info` of each.
+pub fn list_collections(database: str = "") -> Vec<bson.Doc> needs { Db } fails { Error } {
+    let body = bson.Doc.new()
+        .with_field("listCollections", .Int32(1))
+        .with_field("cursor", .Document(bson.Doc.new()))
+    open_cursor(Command { database: database.clone(), body }, 0)?.collect()?
+}
+
+/// An index to create.
+pub struct Index {
+    /// Fields in order, each `1`, `-1` or a type such as `"text"`.
+    pub keys: bson.Doc,
+    /// Empty for the usual name, such as `"arena_1_wins_-1"`.
+    pub name: str = "",
+    pub unique: bool = false,
+    pub sparse: bool = false,
+    /// Deletes documents this long after the date in the indexed field.
+    pub expire_after_seconds: Option<u32> = .None,
+    pub partial_filter: bson.Doc = bson.Doc.new(),
+    /// Any other index options, passed on as they are.
+    pub more: bson.Doc = bson.Doc.new(),
+}
+
+priv fn usual_name(keys: bson.Doc) -> str {
+    let out: str = ""
+    for i in 0..keys.len() {
+        if i > 0 { out.push("_") }
+        out.push(keys.fields[i].key)
+        out.push("_")
+        let v = keys.fields[i].value
+        if v.as_str() is .Some(kind) { out.push(kind) } else { out.push("${v.as_i64() ?? 1}") }
+    }
+    out
+}
+
+priv fn index_doc(index: Index, name: str) -> bson.Doc {
+    let out = bson.Doc.new()
+        .with_field("key", .Document(index.keys.clone()))
+        .with_field("name", .String(name.clone()))
+    if index.unique { out.push("unique", .Bool(true)) }
+    if index.sparse { out.push("sparse", .Bool(true)) }
+    if index.expire_after_seconds is .Some(n) { out.push("expireAfterSeconds", .Int64(n.to_i64())) }
+    push_if_set(mut out, "partialFilterExpression", index.partial_filter)
+    for i in 0..index.more.len() {
+        out.push(index.more.fields[i].key.clone(), index.more.fields[i].value.clone())
+    }
+    out
+}
+
+/// Creates the indexes that do not exist yet and returns the names of all of them. An index that
+/// exists with other settings fails with [[Error.Server]].
+pub fn Collection.create_indexes(c: Collection, indexes: [Index]) -> Vec<str> needs { Db } fails { Error } {
+    if indexes.is_empty() { fail Error.Usage("no indexes to create") }
+    let names: Vec<str> = []
+    let docs: Vec<bson.Doc> = []
+    for i in 0..indexes.len() {
+        if indexes[i].keys.is_empty() { fail Error.Usage("an index needs at least one field") }
+        let name = if indexes[i].name.is_empty() { usual_name(indexes[i].keys) } else { indexes[i].name.clone() }
+        docs.push(index_doc(indexes[i], name))
+        names.push(name)
+    }
+    let body = command_on(c, "createIndexes").with_field("indexes", doc_array(docs))
+    let _ = Db.run(Command {
+        database: c.database.clone(),
+        body,
+        kind: .Write,
+        write_concern: .Some(acknowledged(c.write_concern)),
+    })?
+    names
+}
+
+/// Describes the collection's indexes. Empty when the collection does not exist.
+pub fn Collection.list_indexes(c: Collection) -> Vec<bson.Doc> needs { Db } fails { Error } {
+    let body = command_on(c, "listIndexes").with_field("cursor", .Document(bson.Doc.new()))
+    match move (try open_cursor(Command { database: c.database.clone(), body }, 0)) {
+        .Ok(cursor) => cursor.collect()?,
+        .Err(e) => if e.code() == .Some(NAMESPACE_NOT_FOUND) { [] } else { fail e },
+    }
+}
+
+/// Deletes the collection with its indexes. Fine when it does not exist.
+pub fn Collection.drop(c: Collection) needs { Db } fails { Error } {
+    let outcome = try Db.run(Command {
+        database: c.database.clone(),
+        body: command_on(c, "drop"),
+        kind: .Write,
+        write_concern: .Some(acknowledged(c.write_concern)),
+    })
+    if outcome is .Err(e) {
+        if e.code() != .Some(NAMESPACE_NOT_FOUND) { fail e.clone() }
+    }
+}

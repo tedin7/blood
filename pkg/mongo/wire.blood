@@ -1,0 +1,225 @@
+/// MongoDB wire protocol framing: `OP_MSG`, `OP_COMPRESSED`, and the BSON fields a client adds.
+namespace mongo
+
+priv const OP_COMPRESSED: u32 = 2012
+priv const OP_MSG: u32 = 2013
+priv const HEADER_BYTES: u64 = 16
+/// Header, flags, section kind and an empty document.
+priv const SMALLEST_MESSAGE: u64 = 26
+priv const FLAG_CHECKSUM: u32 = 1
+priv const FLAG_MORE_TO_COME: u32 = 2
+/// Low flag bits a receiver must understand or refuse.
+priv const REQUIRED_FLAGS: u32 = 0xffff
+priv const ID_SNAPPY: u8 = 1
+priv const ID_ZSTD: u8 = 3
+
+priv const KIND_BODY: u8 = 0
+priv const KIND_SEQUENCE: u8 = 1
+
+priv const TYPE_DOUBLE: u8 = 0x01
+priv const TYPE_STRING: u8 = 0x02
+priv const TYPE_DOCUMENT: u8 = 0x03
+priv const TYPE_ARRAY: u8 = 0x04
+priv const TYPE_BINARY: u8 = 0x05
+priv const TYPE_OBJECT_ID: u8 = 0x07
+priv const TYPE_BOOL: u8 = 0x08
+priv const TYPE_DATE: u8 = 0x09
+priv const TYPE_NULL: u8 = 0x0a
+priv const TYPE_INT32: u8 = 0x10
+priv const TYPE_TIMESTAMP: u8 = 0x11
+priv const TYPE_INT64: u8 = 0x12
+priv const TYPE_DECIMAL128: u8 = 0x13
+
+/// Starts a document and returns where, for [[close_doc]].
+priv fn open_doc(mut out: std.bytes.Bytes) -> u64 {
+    let start = out.len()
+    out.push_u32_le(0)
+    start
+}
+
+/// Ends the document that began at `start` and fills in its length.
+priv fn close_doc(mut out: std.bytes.Bytes, start: u64) {
+    out.push_byte(0)
+    out.put_u32_le(start, (out.len() - start).to_u32())
+}
+
+/// Removes the terminator of the document that ends `out`, so that more fields can follow.
+priv fn reopen_doc(mut out: std.bytes.Bytes) {
+    out.truncate(out.len() - 1)
+}
+
+priv fn push_key(mut out: std.bytes.Bytes, kind: u8, key: str) {
+    out.push_byte(kind)
+    out.push_str(key)
+    out.push_byte(0)
+}
+
+priv fn push_str_field(mut out: std.bytes.Bytes, key: str, value: str) {
+    push_key(mut out, TYPE_STRING, key)
+    out.push_u32_le((value.len() + 1).to_u32())
+    out.push_str(value)
+    out.push_byte(0)
+}
+
+priv fn push_bool_field(mut out: std.bytes.Bytes, key: str, value: bool) {
+    push_key(mut out, TYPE_BOOL, key)
+    out.push_byte(if value { 1 } else { 0 })
+}
+
+priv fn push_int32_field(mut out: std.bytes.Bytes, key: str, value: u32) {
+    push_key(mut out, TYPE_INT32, key)
+    out.push_u32_le(value)
+}
+
+priv fn push_int64_field(mut out: std.bytes.Bytes, key: str, value: u64) {
+    push_key(mut out, TYPE_INT64, key)
+    out.push_u64_le(value)
+}
+
+priv fn push_doc_field(mut out: std.bytes.Bytes, key: str, value: bson.Doc) fails { Error } {
+    push_key(mut out, TYPE_DOCUMENT, key)
+    push_doc(mut out, value)?
+}
+
+priv fn push_doc(mut out: std.bytes.Bytes, value: bson.Doc) fails { Error } {
+    bson.encode_into(value, mut out) catch { e => fail bson_failure(e) }
+}
+
+priv fn push_docs_field(mut out: std.bytes.Bytes, key: str, values: [bson.Doc]) fails { Error } {
+    push_key(mut out, TYPE_ARRAY, key)
+    let start = open_doc(mut out)
+    for i in 0..values.len() {
+        push_doc_field(mut out, "$i", values[i])?
+    }
+    close_doc(mut out, start)
+}
+
+/// Appends `doc` with `id` as its first field.
+priv fn push_doc_with_id(mut out: std.bytes.Bytes, doc: bson.Doc, id: bson.ObjectId) fails { Error } {
+    // The id field takes the place of the encoded length, which moves to the front of it.
+    let start = out.len()
+    for _ in 0u64..ID_FIELD_BYTES { out.push_byte(0) }
+    push_doc(mut out, doc)?
+    let total = out.len() - start
+    out.put_u32_le(start, total.to_u32())
+    out.set(start + 4, TYPE_OBJECT_ID)
+    out.copy_from_str(start + 5, "_id", 0, 3)
+    out.set(start + 8, 0)
+    out.copy_from_slice(start + 9, id.raw, 0, 12)
+}
+
+/// Type byte, `_id`, its terminator and twelve bytes.
+priv const ID_FIELD_BYTES: u64 = 17
+
+priv fn push_write_concern(mut out: std.bytes.Bytes, concern: WriteConcern) {
+    if concern is .ServerDefault { return }
+    push_key(mut out, TYPE_DOCUMENT, "writeConcern")
+    let start = open_doc(mut out)
+    match concern {
+        .Acknowledged { journal } => {
+            push_int32_field(mut out, "w", 1)
+            push_bool_field(mut out, "j", journal)
+        }
+        .Unacknowledged | .ServerDefault => push_int32_field(mut out, "w", 0),
+    }
+    close_doc(mut out, start)
+}
+
+/// What the client adds to a command before sending it.
+@derive(Copy)
+priv struct Envelope {
+    request_id: u32,
+    max_time_ms: u64,
+    concern: Option<WriteConcern>,
+}
+
+/// Replaces `out` with the `OP_MSG` for `command`.
+priv fn encode_message(command: Command, database: str, envelope: Envelope, mut out: std.bytes.Bytes) fails { Error } {
+    out.clear()
+    push_header(mut out, envelope.request_id, OP_MSG)
+    let silent = envelope.concern is .Some(.Unacknowledged)
+    out.push_u32_le(if silent { FLAG_MORE_TO_COME } else { 0 })
+    out.push_byte(KIND_BODY)
+    let start = out.len()
+    push_doc(mut out, command.body)?
+    reopen_doc(mut out)
+    if envelope.max_time_ms > 0 && command.limits_server { push_int64_field(mut out, "maxTimeMS", envelope.max_time_ms) }
+    if envelope.concern is .Some(concern) { push_write_concern(mut out, concern) }
+    push_str_field(mut out, "$$db", database)
+    close_doc(mut out, start)
+    if command.sequence is .Some(s) {
+        out.push_byte(KIND_SEQUENCE)
+        out.push_u32_le((4 + s.field.len() + 1 + s.bytes.len()).to_u32())
+        out.push_str(s.field)
+        out.push_byte(0)
+        out.push_bytes(s.bytes.view_of())
+    }
+    out.put_u32_le(0, out.len().to_u32())
+}
+
+priv fn push_header(mut out: std.bytes.Bytes, request_id: u32, opcode: u32) {
+    out.push_u32_le(0)
+    out.push_u32_le(request_id)
+    out.push_u32_le(0)
+    out.push_u32_le(opcode)
+}
+
+priv fn compressor_id(c: Compressor) -> u8 {
+    match c { .Snappy => ID_SNAPPY, .Zstd => ID_ZSTD }
+}
+
+/// Replaces `out` with `message` wrapped in `OP_COMPRESSED`.
+priv fn encode_compressed(message: std.bytes.Bytes, with: Compressor, mut out: std.bytes.Bytes) fails { Error } {
+    let plain = message.view_range(HEADER_BYTES, message.len())
+    let packed: Vec<u8> = match with {
+        .Snappy => snappy.compress(plain) catch { e => fail Error.Protocol("snappy: ${e}") },
+        .Zstd => std.compress.zstd.compress(plain),
+    }
+    out.clear()
+    push_header(mut out, std.bytes.load_u32_le(message.view_of(), 4), OP_COMPRESSED)
+    out.push_u32_le(OP_MSG)
+    out.push_u32_le(plain.len().to_u32())
+    out.push_byte(compressor_id(with))
+    out.push_bytes(packed)
+    out.put_u32_le(0, out.len().to_u32())
+}
+
+/// Turns a whole message into the reply it carries. `limit` bounds the decompressed size.
+priv fn decode_message(move message: std.bytes.Bytes, limit: u64) -> Reply fails { Error } {
+    match std.bytes.load_u32_le(message.view_of(), 12) {
+        OP_MSG => open_sections(move message, HEADER_BYTES)?,
+        OP_COMPRESSED => open_sections(decompress_message(message, limit)?, 0)?,
+        other => fail Error.Protocol("unexpected opcode $other"),
+    }
+}
+
+priv fn decompress_message(message: std.bytes.Bytes, limit: u64) -> std.bytes.Bytes fails { Error } {
+    let bytes = message.view_of()
+    // Original opcode, original size and compressor id come before the data.
+    let data: u64 = HEADER_BYTES + 9
+    if bytes.len() < data { fail Error.Protocol("truncated compressed message") }
+    if std.bytes.load_u32_le(bytes, HEADER_BYTES) != OP_MSG { fail Error.Protocol("unexpected compressed opcode") }
+    let size = std.bytes.load_u32_le(bytes, HEADER_BYTES + 4).to_u64()
+    if size > limit { fail Error.Protocol("the reply is larger than max_reply_bytes") }
+    let plain: Vec<u8> = match bytes[HEADER_BYTES + 8] {
+        ID_SNAPPY => snappy.decompress(bytes[data..], size) catch { e => fail Error.Protocol("snappy: ${e}") },
+        ID_ZSTD => std.compress.zstd.decompress(bytes[data..], size) catch { e => fail Error.Protocol("zstd: ${e}") },
+        other => fail Error.Protocol("unexpected compressor $other"),
+    }
+    if plain.len() != size { fail Error.Protocol("wrong decompressed size") }
+    std.bytes.Bytes.from_vec(move plain)
+}
+
+/// Finds the body in `flags, section...` starting at `at`. A reply has exactly one section.
+priv fn open_sections(move bytes: std.bytes.Bytes, at: u64) -> Reply fails { Error } {
+    let view_ = bytes.view_of()
+    if view_.len() < at + 10 { fail Error.Protocol("truncated reply") }
+    let flags = std.bytes.load_u32_le(view_, at)
+    if flags & REQUIRED_FLAGS & (FLAG_CHECKSUM ^ 0xffff_ffff) != 0 { fail Error.Protocol("unexpected reply flags $flags") }
+    let trailer: u64 = if flags & FLAG_CHECKSUM != 0 { 4 } else { 0 }
+    if view_[at + 4] != KIND_BODY { fail Error.Protocol("the reply does not start with a document") }
+    let start = at + 5
+    let end = start + std.bytes.load_u32_le(view_, start).to_u64()
+    if end + trailer != view_.len() { fail Error.Protocol("the reply's length does not add up") }
+    Reply { bytes: move bytes, start, end }
+}

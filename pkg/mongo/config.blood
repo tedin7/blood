@@ -1,0 +1,241 @@
+/// Connection settings and the `mongodb://` URI parser.
+namespace mongo
+
+/// SCRAM mechanism used to authenticate. `Auto` asks the server which ones the user has and
+/// prefers SHA-256.
+@derive(Copy, Eq, Show)
+pub enum Mechanism {
+    Auto,
+    ScramSha1,
+    ScramSha256,
+}
+
+/// Wire compressor offered to the server, in the caller's order of preference.
+@derive(Copy, Eq, Show)
+pub enum Compressor {
+    Snappy,
+    Zstd,
+}
+
+/// Acknowledgement requested for writes.
+@derive(Copy, Eq, Show)
+pub enum WriteConcern {
+    /// Leave it to the server's default (`w: 1` on a standalone server).
+    ServerDefault,
+    /// `w: 0`: send and do not wait. Failures are never reported.
+    Unacknowledged,
+    /// `w: 1`, waiting for the on-disk journal when `journal` is set.
+    Acknowledged { journal: bool },
+}
+
+/// Settings of one client and its connection pool. `std.Show` never prints the password.
+///
+/// Every `*_ms` field is in milliseconds, and `0` switches that limit off.
+pub struct Config {
+    pub host: str = "127.0.0.1",
+    pub port: u16 = 27017,
+    pub username: str = "",
+    pub password: str = "",
+    /// Database used by a [[Collection]] that names none.
+    pub database: str = "test",
+    pub auth_source: str = "admin",
+    pub mechanism: Mechanism = .Auto,
+    pub app_name: str = "",
+    pub compressors: Vec<Compressor> = [],
+    pub write_concern: WriteConcern = .ServerDefault,
+    /// Most connections open at once.
+    pub max_pool_size: u64 = 100,
+    /// Idle connections kept open when pruning by `max_idle_ms`.
+    pub min_pool_size: u64 = 0,
+    pub max_idle_ms: u64 = 0,
+    /// Longest wait for a free connection before [[Error.PoolTimeout]].
+    pub wait_queue_timeout_ms: u64 = 10_000,
+    /// Covers dialing, `hello` and authentication together.
+    pub connect_timeout_ms: u64 = 10_000,
+    /// Time limit of every operation that sets no `max_time_ms` of its own.
+    pub timeout_ms: u64 = 0,
+    /// Longest wait for a reply when no time limit applies. Without one a server that vanishes
+    /// without closing the connection would hold it for ever.
+    pub socket_timeout_ms: u64 = 300_000,
+    /// Run a read once more, on a fresh connection, when the network fails under it.
+    pub retry_reads: bool = true,
+    /// Largest reply accepted, before and after decompression.
+    pub max_reply_bytes: u64 = 67_108_864,
+}
+
+impl std.Show for Config {
+    fn show(x: Self, mut s: str) {
+        let secret = if x.password.is_empty() { "" } else { "<REDACTED>" }
+        s.push("Config { host: \"${x.host}\", port: ${x.port}, username: \"${x.username}\", password: \"$secret\"")
+        s.push(", database: \"${x.database}\", auth_source: \"${x.auth_source}\", max_pool_size: ${x.max_pool_size} }")
+    }
+}
+
+priv fn check_text(value: str, label: str) fails { Error } {
+    for b in std.bytes.of_str(value) {
+        if b < 0x20 || b == 0x7f { fail Error.Config("control character in ${label}") }
+    }
+}
+
+/// Checks a hand-built [[Config]]. [[Config.from_uri]] and [[Pool.open]] call it for you.
+pub fn Config.validate(config: Config) fails { Error } {
+    if config.host.is_empty() { fail Error.Config("missing host") }
+    if config.port == 0 { fail Error.Config("port must not be 0") }
+    if config.database.is_empty() { fail Error.Config("missing database") }
+    if config.max_pool_size == 0 { fail Error.Config("max_pool_size must be at least 1") }
+    if config.min_pool_size > config.max_pool_size { fail Error.Config("min_pool_size exceeds max_pool_size") }
+    if config.max_reply_bytes < 1024 { fail Error.Config("max_reply_bytes must be at least 1024") }
+    if config.username.is_empty() && !config.password.is_empty() { fail Error.Config("password without username") }
+    check_text(config.host, "host")?
+    check_text(config.username, "username")?
+    check_text(config.database, "database")?
+    check_text(config.auth_source, "auth_source")?
+    check_text(config.app_name, "app_name")?
+    if config.app_name.len() > 128 { fail Error.Config("app_name is longer than 128 bytes") }
+}
+
+priv fn percent_decoded(raw: str, label: str) -> str from {} fails { Error } {
+    let out: str = ""
+    std.enc.push_percent_decode(mut out, raw) catch {
+        std.Malformed { .. } => fail Error.Config("invalid percent escape in ${label}")
+    }
+    out
+}
+
+priv fn parse_number(value: str, option: str) -> u64 fails { Error } {
+    std.num.parse_u64(value) catch {
+        std.Malformed { .. } => fail Error.Config("$option must be a whole number"),
+        std.Overflow { .. } => fail Error.Config("$option is too large"),
+    }
+}
+
+priv fn parse_flag(value: str, option: str) -> bool fails { Error } {
+    if value == "true" { return true }
+    if value == "false" { return false }
+    fail Error.Config("$option must be true or false")
+}
+
+priv fn parse_compressors(value: str) -> Vec<Compressor> fails { Error } {
+    let out: Vec<Compressor> = []
+    for name in value.split(",") {
+        let found: Compressor = match name {
+            "snappy" => .Snappy,
+            "zstd" => .Zstd,
+            _ => fail Error.Config("unsupported compressor: $name"),
+        }
+        if !out.contains(found) { out.push(found) }
+    }
+    out
+}
+
+priv fn parse_mechanism(value: str) -> Mechanism fails { Error } {
+    match value {
+        "SCRAM-SHA-1" => .ScramSha1,
+        "SCRAM-SHA-256" => .ScramSha256,
+        _ => fail Error.Config("unsupported authMechanism: $value"),
+    }
+}
+
+/// Write-concern options arrive one by one and only make sense together.
+@derive(Copy)
+priv struct WriteOptions {
+    w: Option<u64> = .None,
+    journal: Option<bool> = .None,
+}
+
+priv fn WriteOptions.finish(o: WriteOptions) -> WriteConcern fails { Error } {
+    let journal = o.journal ?? false
+    if o.w is .Some(n) {
+        if n > 1 { fail Error.Config("w above 1 needs a replica set") }
+        if n == 0 {
+            if journal { fail Error.Config("w=0 cannot be combined with journal=true") }
+            return .Unacknowledged
+        }
+        return .Acknowledged { journal }
+    }
+    if o.journal is .Some(_) { .Acknowledged { journal } } else { .ServerDefault }
+}
+
+/// Applies one URI option. Names are matched without regard to case, as the URI format asks.
+priv fn apply_option(mut cfg: Config, mut writes: WriteOptions, name: str, value: str) fails { Error } {
+    match std.text.lower(name) {
+        "authsource" => { cfg.auth_source = value.clone() }
+        "authmechanism" => { cfg.mechanism = parse_mechanism(value)? }
+        "appname" => { cfg.app_name = value.clone() }
+        "compressors" => { cfg.compressors = parse_compressors(value)? }
+        "maxpoolsize" => { cfg.max_pool_size = parse_number(value, name)? }
+        "minpoolsize" => { cfg.min_pool_size = parse_number(value, name)? }
+        "maxidletimems" => { cfg.max_idle_ms = parse_number(value, name)? }
+        "waitqueuetimeoutms" => { cfg.wait_queue_timeout_ms = parse_number(value, name)? }
+        "connecttimeoutms" => { cfg.connect_timeout_ms = parse_number(value, name)? }
+        "timeoutms" => { cfg.timeout_ms = parse_number(value, name)? }
+        "sockettimeoutms" => { cfg.socket_timeout_ms = parse_number(value, name)? }
+        "retryreads" => { cfg.retry_reads = parse_flag(value, name)? }
+        "w" => { writes.w = .Some(parse_number(value, name)?) }
+        "journal" => { writes.journal = .Some(parse_flag(value, name)?) }
+        "tls" | "ssl" => {
+            if parse_flag(value, name)? { fail Error.Unsupported("TLS connections") }
+        }
+        "replicaset" => fail Error.Unsupported("replica sets"),
+        // Accepted because connection strings carry them; they change nothing on one server.
+        "directconnection" | "retrywrites" | "readpreference" | "serverselectiontimeoutms" | "heartbeatfrequencyms" => {}
+        _ => fail Error.Config("unknown connection option: $name"),
+    }
+}
+
+priv fn apply_query(mut cfg: Config, query: str) fails { Error } {
+    let writes = WriteOptions {}
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let bytes: [u8] = pair
+        let eq = std.bytes.find_byte(bytes, 0, bytes.len(), '=')
+        if eq == bytes.len() { fail Error.Config("connection option without a value: $pair") }
+        let name = percent_decoded(pair[0..eq], "option name")?
+        let value = percent_decoded(pair[(eq + 1)..], "option value")?
+        apply_option(mut cfg, mut writes, name, value)?
+    }
+    cfg.write_concern = writes.finish()?
+}
+
+/// The host and path of `uri`: what is left without credentials and options.
+priv fn address_part(uri: str) -> str {
+    let bytes: [u8] = uri
+    let end = std.bytes.find_byte(bytes, 0, bytes.len(), '?')
+    let at = std.bytes.find_byte(bytes, 0, end, '@')
+    if at < end { uri[(at + 1)..end].clone() } else { uri[0..end].clone() }
+}
+
+/// Parses `mongodb://[user:password@]host[:port][/database][?options]`.
+///
+/// Percent escapes are decoded in every part, and `authSource` defaults to the database in the
+/// path, then to `admin`. One host only: a host list, `mongodb+srv://`, `replicaSet` and TLS are
+/// refused. An unknown option fails instead of being ignored. No error text ever holds the URI.
+pub fn Config.from_uri(uri: str) -> Config fails { Error } {
+    if uri.starts_with("mongodb+srv://") { fail Error.Unsupported("mongodb+srv:// addresses") }
+    if address_part(uri).contains(",") { fail Error.Unsupported("more than one host") }
+    let parsed: std.url.View = std.url.parse_view(uri) catch {
+        std.Malformed { .. } => fail Error.Config("invalid MongoDB URI (is the password percent-encoded?)")
+    }
+    if parsed.scheme != "mongodb" { fail Error.Config("the URI must start with mongodb://") }
+    if parsed.host.is_empty() { fail Error.Config("missing host") }
+    let cfg = Config {}
+    let host = percent_decoded(parsed.host, "host")?
+    cfg.host = if host.starts_with("[") && host.ends_with("]") { host[1..(host.len() - 1)].clone() } else { host.clone() }
+    if parsed.port is .Some(p) { cfg.port = p }
+    if !parsed.userinfo.is_empty() {
+        let bytes: [u8] = parsed.userinfo
+        let colon = std.bytes.find_byte(bytes, 0, bytes.len(), ':')
+        cfg.username = percent_decoded(parsed.userinfo[0..colon], "username")?
+        if colon < bytes.len() { cfg.password = percent_decoded(parsed.userinfo[(colon + 1)..], "password")? }
+        if cfg.username.is_empty() { fail Error.Config("password without username") }
+    }
+    if parsed.path.len() > 1 {
+        let name = percent_decoded(parsed.path[1..], "database")?
+        if name.contains("/") { fail Error.Config("invalid database name") }
+        cfg.auth_source = name.clone()
+        cfg.database = name
+    }
+    if parsed.query is .Some(q) { apply_query(mut cfg, q)? }
+    cfg.validate()?
+    cfg
+}

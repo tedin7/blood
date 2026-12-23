@@ -1,0 +1,19 @@
+/// Blood's cryptography is EARLY PRE-ALPHA and UNAUDITED. SCRAM authentication uses `std.crypto`.
+///
+/// Pure-Blood MongoDB client (`namespace mongo`): OP_MSG over TCP, SCRAM-SHA-256 and SCRAM-SHA-1,
+/// snappy and zstd wire compression, a bounded connection pool, and a `Db` service that tests can
+/// replace. Host I/O flows through `std.sys.{Net, Dns, Poll, Clock, Random}`.
+Package {
+    name: "mongo"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bson" }
+        Dep { name: "pool" }
+        Dep { name: "snappy" }
+    ]
+    batches: [
+        Batch { name: "mongo", include: ["pkg/mongo/*.blood"], exclude: ["pkg/mongo/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/mongo/*_tests.blood"] }
+    ]
+}

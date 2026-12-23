@@ -1,0 +1,66 @@
+namespace mongo
+
+priv fn parse_failure(uri: str) -> str {
+    try { let _ = Config.from_uri(uri)?; "" } catch { e => std.text.show(e) }
+}
+
+test "a URI fills in host, credentials, database and pool options" {
+    let c = Config.from_uri("mongodb://app:p%40ss%3Aw%2Frd@db.example:27018/shop?authSource=users&maxPoolSize=20&minPoolSize=2&maxIdleTimeMS=60000&waitQueueTimeoutMS=1500&connectTimeoutMS=2000&socketTimeoutMS=30000&appName=fetcher&compressors=zstd,snappy&w=1&journal=true&retryReads=false&authMechanism=SCRAM-SHA-256")?
+    assert c.host == "db.example" && c.port == 27018
+    assert c.username == "app"
+    assert c.password == "p@ss:w/rd"
+    assert c.database == "shop"
+    assert c.auth_source == "users"
+    assert c.max_pool_size == 20 && c.min_pool_size == 2
+    assert c.max_idle_ms == 60000 && c.wait_queue_timeout_ms == 1500
+    assert c.connect_timeout_ms == 2000 && c.socket_timeout_ms == 30000
+    assert c.app_name == "fetcher"
+    assert c.compressors[0] is .Zstd && c.compressors[1] is .Snappy
+    assert c.write_concern == WriteConcern.Acknowledged { journal: true }
+    assert !c.retry_reads
+    assert c.mechanism is .ScramSha256
+}
+
+test "a bare URI uses the documented defaults" {
+    let c = Config.from_uri("mongodb://localhost")?
+    assert c.port == 27017 && c.database == "test" && c.auth_source == "admin"
+    assert c.write_concern is .ServerDefault
+}
+
+test "the database in the path is also where the user logs in" {
+    assert Config.from_uri("mongodb://u:p@h/shop")?.auth_source == "shop"
+    assert Config.from_uri("mongodb://u:p@h/?authSource=admin")?.database == "test"
+}
+
+test "an IPv6 host loses its brackets" {
+    assert Config.from_uri("mongodb://[::1]:27017/")?.host == "::1"
+}
+
+test "options are matched without regard to case" {
+    assert Config.from_uri("mongodb://h/?MAXPOOLSIZE=7")?.max_pool_size == 7
+}
+
+test "w=0 asks for unacknowledged writes" {
+    assert Config.from_uri("mongodb://h/?w=0")?.write_concern is .Unacknowledged
+}
+
+test "a URI the client cannot honour is refused" {
+    assert parse_failure("http://h/").contains("mongodb://")
+    assert parse_failure("mongodb+srv://h/").contains("mongodb+srv")
+    assert parse_failure("mongodb://a:1,b:2/").contains("more than one host")
+    assert parse_failure("mongodb://h/?tls=true").contains("TLS")
+    assert parse_failure("mongodb://h/?replicaSet=rs0").contains("replica sets")
+    assert parse_failure("mongodb://h/?maxPoolSize=0").contains("max_pool_size")
+    assert parse_failure("mongodb://h/?maxPoolSiz=5").contains("maxPoolSiz")
+    assert parse_failure("mongodb://h/?compressors=zlib").contains("zlib")
+    assert parse_failure("mongodb://h/?w=0&journal=true").contains("w=0")
+}
+
+test "the password never appears in text made from a config or a parse failure" {
+    let shown = std.text.show(Config.from_uri("mongodb://app:hunter2@h/")?)
+    assert !shown.contains("hunter2")
+    assert shown.contains("<REDACTED>")
+    assert !parse_failure("mongodb://app:hunter2@h:99999/").contains("hunter2")
+    assert !parse_failure("mongodb://app:hunter2@h/?nope=1").contains("hunter2")
+    assert !parse_failure("mongodb://app:hunter2%zz@h/").contains("hunter2")
+}

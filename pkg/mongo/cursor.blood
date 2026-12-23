@@ -1,0 +1,156 @@
+/// Walking the results of a query batch by batch.
+namespace mongo
+
+/// Results of a query, fetched as they are needed. A cursor may still be open on the server, so it
+/// must be ended with [[Cursor.close]] or [[Cursor.collect]]. One task uses it at a time.
+///
+/// ```blood
+/// let cards = cards.find_cursor(filter)?
+/// defer cards.close()
+/// while cards.advance()? { use_it(cards.current()?) }
+/// ```
+pub linear struct Cursor {
+    priv database: str,
+    priv collection: str,
+    /// `0` once the server has nothing more.
+    priv id: i64,
+    priv reply: Reply,
+    priv batch: BatchWalk,
+    priv batch_size: u64,
+    priv max_time_ms: u64,
+}
+
+/// Position inside the batch of documents a reply holds.
+@derive(Copy)
+priv struct BatchWalk {
+    /// The current document. Empty before the first one.
+    start: u64,
+    stop: u64,
+    /// Where the next array element begins, and where the array ends.
+    next: u64,
+    end: u64,
+}
+
+/// What a reply says about its cursor.
+priv struct CursorHead {
+    id: i64,
+    collection: str,
+    batch: BatchWalk,
+}
+
+priv fn cursor_head(reply: Reply, batch_name: str) -> CursorHead fails { Error } {
+    let bytes = reply_bytes(reply)
+    let .Some(part) = find_span(bytes, 0, "cursor")? else { fail Error.Protocol("the reply has no cursor") }
+    if part.kind != TYPE_DOCUMENT { fail Error.Protocol("the reply's cursor is not a document") }
+    let .Some(id) = find_span(bytes, part.start, "id")? else { fail Error.Protocol("the cursor has no id") }
+    let .Some(batch) = find_span(bytes, part.start, batch_name)? else { fail Error.Protocol("the cursor has no $batch_name") }
+    if batch.kind != TYPE_ARRAY { fail Error.Protocol("the cursor's batch is not an array") }
+    let namespace_name = if find_span(bytes, part.start, "ns")? is .Some(ns) { span_text(bytes, ns) } else { "" }
+    CursorHead {
+        id: span_int(bytes, id) ?? 0,
+        collection: after_dot(namespace_name),
+        batch: BatchWalk { start: 0, stop: 0, next: batch.start + 4, end: doc_end(bytes, batch.start)? },
+    }
+}
+
+/// The collection of `database.collection`. Only the collection may contain more dots.
+priv fn after_dot(name: str) -> str {
+    let bytes: [u8] = name
+    let dot = std.bytes.find_byte(bytes, 0, bytes.len(), '.')
+    if dot == bytes.len() { "" } else { name[(dot + 1)..].clone() }
+}
+
+/// Sends `command`, whose reply opens a cursor.
+priv fn open_cursor(command: Command, batch_size: u64) -> Cursor needs { Db } fails { Error } {
+    let reply = Db.run(command)?
+    let head = cursor_head(reply, "firstBatch")?
+    Cursor {
+        database: command.database.clone(),
+        collection: head.collection.clone(),
+        id: head.id,
+        reply,
+        batch: head.batch,
+        batch_size,
+        max_time_ms: command.max_time_ms,
+    }
+}
+
+/// The walk moved to the next document, or `None` at the end of the batch.
+priv fn next_in_batch(reply: Reply, walk: BatchWalk) -> Option<BatchWalk> fails { Error } {
+    if walk.next >= walk.end { return .None }
+    let found = span_at(reply_bytes(reply), walk.next, walk.end)?
+    if found.kind != TYPE_DOCUMENT { fail Error.Protocol("the cursor returned something other than documents") }
+    .Some(BatchWalk { start: found.start, stop: found.end, next: found.end, end: walk.end })
+}
+
+priv fn fetch_more(mut c: Cursor) needs { Db } fails { Error } {
+    let body = bson.Doc.new()
+        .with_field("getMore", .Int64(c.id))
+        .with_field("collection", .String(c.collection.clone()))
+    push_if_positive(mut body, "batchSize", c.batch_size)?
+    // Never run twice: a second getMore would skip the batch that got lost.
+    let reply = Db.run(Command {
+        database: c.database.clone(),
+        body,
+        kind: .Write,
+        max_time_ms: c.max_time_ms,
+        limits_server: false,
+    })?
+    let head = cursor_head(reply, "nextBatch")?
+    c.id = head.id
+    c.batch = head.batch
+    c.reply = reply
+}
+
+/// Moves to the next document, asking the server for more when the batch is used up. False means
+/// there are no more.
+pub fn Cursor.advance(mut c: Cursor) -> bool needs { Db } fails { Error } {
+    while true {
+        if next_in_batch(c.reply, c.batch)? is .Some(walk) {
+            c.batch = walk
+            return true
+        }
+        if c.id == 0 { return false }
+        fetch_more(mut c)?
+    }
+    false
+}
+
+/// The document [[Cursor.advance]] moved to, without copying it.
+pub fn Cursor.current(c: Cursor) -> bson.RawDoc from { c } fails { Error } {
+    if c.batch.start == 0 { fail Error.Usage("call Cursor.advance before Cursor.current") }
+    bson.RawDoc.new(reply_bytes(c.reply)[c.batch.start..c.batch.stop]) catch { e => fail bson_failure(e) }
+}
+
+/// [[Cursor.advance]] and a copy of the document in one step.
+pub fn Cursor.next(mut c: Cursor) -> Option<bson.Doc> needs { Db } fails { Error } {
+    if !c.advance()? { return .None }
+    let raw = c.current()?
+    .Some(raw.to_doc() catch { e => fail bson_failure(e) })
+}
+
+/// Ends the cursor, on the server too when it is still open there. Never fails: the server drops
+/// forgotten cursors by itself after ten minutes.
+pub fn Cursor.close(move c: Cursor) needs { Db } {
+    let Cursor { database, collection, id, max_time_ms, .. } = move c
+    if id == 0 { return }
+    let body = bson.Doc.new()
+        .with_field("killCursors", .String(collection))
+        .with_field("cursors", .Array([.Int64(id)]))
+    match move (try Db.run(Command { database, body, kind: .Write, max_time_ms, limits_server: false })) {
+        .Ok(_) | .Err(_) => {}
+    }
+}
+
+priv fn drain_into(mut c: Cursor, mut out: Vec<bson.Doc>) needs { Db } fails { Error } {
+    while c.next()? is .Some(d) { out.push(d) }
+}
+
+/// Reads everything that is left and closes the cursor.
+pub fn Cursor.collect(move c: Cursor) -> Vec<bson.Doc> needs { Db } fails { Error } {
+    let out: Vec<bson.Doc> = []
+    let outcome = try drain_into(mut c, mut out)
+    c.close()
+    outcome?
+    out
+}

@@ -1,0 +1,220 @@
+/// One connection: dialing, sending a command, and reading exactly its reply.
+namespace mongo
+
+priv const NO_DEADLINE: u64 = std.u64.MAX
+priv const NS_PER_MS: u64 = 1_000_000
+priv const FIRST_READ: u64 = 16_384
+priv const NEXT_READ: u64 = 1_048_576
+/// Buffers grown past this by one large message are let go instead of kept by an idle connection.
+priv const KEPT_BUFFER: u64 = 262_144
+/// Extra time given to the server to report that `maxTimeMS` ran out, which keeps the connection.
+priv const REPLY_GRACE_MS: u64 = 1_000
+
+/// An open connection. `healthy` is false from the first byte sent until the whole reply has been
+/// read, so a connection left half-way through an exchange can never serve another one.
+priv linear struct Link {
+    fd: std.os.Fd,
+    poller: std.sys.Poller,
+    events: Vec<std.sys.PollEvent>,
+    spare: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    packed: std.bytes.Bytes,
+    compressor: Option<Compressor>,
+    last_id: u32,
+    healthy: bool,
+}
+
+priv fn deadline_after(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    if timeout_ms == 0 { return NO_DEADLINE }
+    std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms, NS_PER_MS))
+}
+
+/// Nanoseconds left before `deadline`, or `None` when there is no deadline.
+priv fn time_left(deadline: u64, stage: Stage) -> Option<u64> needs { std.sys.Clock } fails { Error } {
+    if deadline == NO_DEADLINE { return .None }
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail Error.Timeout { stage } }
+    .Some(deadline - now)
+}
+
+priv fn network_failure(stage: Stage, e: std.sys.IoError) -> Error {
+    if e.kind is .TimedOut { return .Timeout { stage } }
+    .Network { stage, detail: std.text.show(e) }
+}
+
+priv fn would_block(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .WouldBlock => true,
+        .Other { code } => code == std.os.EAGAIN,
+        _ => false,
+    }
+}
+
+priv fn check_cancelled(stage: Stage) fails { Error } {
+    if std.tasks.scope_cancelled() { fail Error.Cancelled { stage } }
+}
+
+priv fn link_open(move fd: std.os.Fd) -> Link needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    match move (try arm_socket(fd)) {
+        .Ok(poller) => Link {
+            fd: move fd,
+            poller,
+            events: [],
+            spare: std.bytes.Bytes.new(),
+            outbox: std.bytes.Bytes.new(),
+            packed: std.bytes.Bytes.new(),
+            compressor: .None,
+            last_id: 0,
+            healthy: true,
+        },
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail network_failure(.Connect, e)
+        }
+    }
+}
+
+priv fn read_token() -> std.sys.Token { std.sys.Token { raw: 1 } }
+
+priv fn arm_socket(fd: std.os.Fd) -> std.sys.Poller needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller = std.sys.Poll.open()?
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), read_token(), std.sys.Interest.of(.Readable)) catch {
+        e => {
+            std.sys.Poll.close(mut poller) ?? ()
+            fail e
+        }
+    }
+    poller
+}
+
+priv fn link_close(move link: Link) needs { std.sys.Net, std.sys.Poll } {
+    let Link { fd, poller, .. } = move link
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Waits until the socket is ready for what it is registered for.
+priv fn wait_ready(mut link: Link, deadline: u64, stage: Stage) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    while true {
+        // The wait also ends, with nothing ready, when the enclosing task scope is cancelled.
+        check_cancelled(stage)?
+        let left = time_left(deadline, stage)?
+        let ready = std.sys.Poll.wait(mut link.poller, mut link.events, left) catch {
+            e => if e.is_interrupted() { 0 } else { fail network_failure(stage, e) }
+        }
+        if ready > 0 { return }
+    }
+}
+
+priv fn watch(mut link: Link, want: std.sys.InterestFlag, stage: Stage) needs { std.sys.Poll } fails { Error } {
+    std.sys.Poll.modify_fd(mut link.poller, link.fd.borrow(), read_token(), std.sys.Interest.of(want)) catch {
+        e => fail network_failure(stage, e)
+    }
+}
+
+/// Writes `out[from..]` as far as the socket takes it. `None` means it is full.
+priv fn send_some(fd: std.os.Fd, out: std.bytes.Bytes, from: u64) -> Option<u64> needs { std.sys.Net } fails { Error } {
+    try { .Some(std.sys.Net.send_from(fd, out, from)?) } catch {
+        e => if would_block(e) || e.is_interrupted() { .None } else { fail network_failure(.Send, e) }
+    }
+}
+
+priv fn send_all(mut link: Link, out: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let sent: u64 = 0
+    let writing = false
+    while sent < out.len() {
+        if send_some(link.fd, out, sent)? is .Some(n) {
+            sent += n
+            continue
+        }
+        if !writing {
+            watch(mut link, .Writable, .Send)?
+            writing = true
+        }
+        wait_ready(mut link, deadline, .Send)?
+    }
+    if writing { watch(mut link, .Readable, .Send)? }
+}
+
+/// Appends what the socket holds, up to `most` bytes. `None` means nothing has arrived yet.
+priv fn receive_some(fd: std.os.Fd, mut into: std.bytes.Bytes, most: u64) -> Option<u64> needs { std.sys.Net } fails { Error } {
+    let got: u64 = std.sys.Net.recv_upto(fd, mut into, most) catch {
+        e => {
+            if would_block(e) || e.is_interrupted() { return .None }
+            fail network_failure(.Receive, e)
+        }
+    }
+    if got == 0 { fail Error.Network { stage: .Receive, detail: "the server closed the connection" } }
+    .Some(got)
+}
+
+/// Reads one whole message, which must answer request `id`.
+priv fn read_message(mut link: Link, id: u32, limit: u64, deadline: u64) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let inbox = std.bytes.Bytes.with_capacity(FIRST_READ)
+    wait_ready(mut link, deadline, .Receive)?
+    while inbox.len() < HEADER_BYTES {
+        if receive_some(link.fd, mut inbox, FIRST_READ - inbox.len())? is .None { wait_ready(mut link, deadline, .Receive)? }
+    }
+    let total = std.bytes.load_u32_le(inbox.view_of(), 0).to_u64()
+    if total < SMALLEST_MESSAGE { fail Error.Protocol("impossible message length $total") }
+    if total > limit { fail Error.Protocol("the reply is larger than max_reply_bytes") }
+    if std.bytes.load_u32_le(inbox.view_of(), 8) != id { fail Error.Protocol("the reply answers another request") }
+    if inbox.len() > total { fail Error.Protocol("unexpected bytes after the reply") }
+    if total > inbox.cap() { inbox.reserve(total - inbox.len()) }
+    while inbox.len() < total {
+        let most = std.num.min<u64>(total - inbox.len(), NEXT_READ)
+        if receive_some(link.fd, mut inbox, most)? is .None { wait_ready(mut link, deadline, .Receive)? }
+    }
+    inbox
+}
+
+/// How one command is to be sent.
+@derive(Copy)
+priv struct Terms {
+    max_time_ms: u64,
+    concern: Option<WriteConcern>,
+    deadline: u64,
+    max_reply_bytes: u64,
+}
+
+/// Sends `command` and reads its reply. After any failure but [[Error.Server]] the connection is
+/// unhealthy, unless nothing had been sent yet.
+priv fn link_run(mut link: Link, command: Command, database: str, terms: Terms) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    check_cancelled(.Connect)?
+    link.last_id = if link.last_id == std.i32.MAX.to_u32() { 1 } else { link.last_id + 1 }
+    let envelope = Envelope { request_id: link.last_id, max_time_ms: terms.max_time_ms, concern: terms.concern }
+    let out = std.mem.take(mut link.outbox)
+    encode_message(command, database, envelope, mut out)?
+    if link.compressor is .Some(c) {
+        let packed = std.mem.take(mut link.packed)
+        encode_compressed(out, c, mut packed)?
+        std.mem.swap(mut out, mut packed)
+        link.packed = keep_buffer(move packed)
+    }
+    link.healthy = false
+    send_all(mut link, out, terms.deadline)?
+    link.outbox = keep_buffer(move out)
+    if terms.concern is .Some(.Unacknowledged) {
+        link.healthy = true
+        return silent_reply()
+    }
+    let message = read_message(mut link, link.last_id, terms.max_reply_bytes, terms.deadline)?
+    let reply = decode_message(move message, terms.max_reply_bytes)?
+    link.healthy = true
+    check_ok(reply)?
+    reply
+}
+
+priv fn keep_buffer(move b: std.bytes.Bytes) -> std.bytes.Bytes {
+    if b.cap() > KEPT_BUFFER { std.bytes.Bytes.new() } else { b }
+}
+
+/// False when the peer has closed an idle connection or sent something nobody asked for.
+priv fn link_is_quiet(mut link: Link) -> bool needs { std.sys.Net } {
+    link.spare.clear()
+    match (try receive_some(link.fd, mut link.spare, 1)) {
+        .Ok(got) => got is .None,
+        .Err(_) => false,
+    }
+}

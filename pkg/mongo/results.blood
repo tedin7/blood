@@ -1,0 +1,35 @@
+/// What write operations report back.
+namespace mongo
+
+/// A document that an upsert created.
+@derive(Eq)
+pub struct Upserted {
+    /// Position of the write in the caller's list.
+    pub index: u64,
+    pub id: bson.Value,
+}
+
+impl std.Show for Upserted {
+    fn show(x: Self, mut s: str) {
+        s.push("Upserted { index: ${x.index}, id: ${x.id.to_json(.Relaxed)} }")
+    }
+}
+
+/// Totals of a bulk write.
+@derive(Eq, Show)
+pub struct BulkResult {
+    pub inserted: u64 = 0,
+    /// Documents an update or replacement found, changed or not. Upserts are not counted here.
+    pub matched: u64 = 0,
+    pub modified: u64 = 0,
+    pub deleted: u64 = 0,
+    pub upserted: Vec<Upserted> = [],
+}
+
+/// Outcome of [[Collection.update_one]], [[Collection.update_many]] and [[Collection.replace_one]].
+pub struct UpdateResult {
+    pub matched: u64,
+    pub modified: u64,
+    /// Id of the document an upsert created.
+    pub upserted_id: Option<bson.Value>,
+}

@@ -1,0 +1,161 @@
+/// A collection and its read operations.
+namespace mongo
+
+/// Names a collection. It holds no connection, so make one wherever it is handy.
+pub struct Collection {
+    pub name: str,
+    /// Empty for the database of the client's [[Config]].
+    pub database: str = "",
+    /// `ServerDefault` defers to the client's [[Config]].
+    pub write_concern: WriteConcern = .ServerDefault,
+}
+
+/// The collection `name` in the client's default database.
+pub fn collection(name: str) -> Collection { Collection { name: name.clone() } }
+
+/// The same collection in another database.
+pub fn Collection.with_database(move c: Collection, database: str) -> Collection {
+    c.database = database.clone()
+    c
+}
+
+/// The same collection with its own write concern.
+pub fn Collection.with_write_concern(move c: Collection, concern: WriteConcern) -> Collection {
+    c.write_concern = concern
+    c
+}
+
+/// Starts the command `verb` on this collection.
+priv fn command_on(c: Collection, verb: str) -> bson.Doc {
+    bson.Doc.new().with_field(verb.clone(), .String(c.name.clone()))
+}
+
+priv fn find_body(c: Collection, filter: bson.Doc, options: FindOptions) -> bson.Doc fails { Error } {
+    let body = command_on(c, "find").with_field("filter", .Document(filter.clone()))
+    push_if_set(mut body, "projection", options.projection)
+    push_if_set(mut body, "sort", options.sort)
+    push_if_positive(mut body, "skip", options.skip)?
+    push_if_positive(mut body, "limit", options.limit)?
+    push_if_positive(mut body, "batchSize", options.batch_size)?
+    push_hint(mut body, options.hint)
+    if options.allow_disk_use { body.push("allowDiskUse", .Bool(true)) }
+    body
+}
+
+/// Opens a cursor over the documents that match `filter`.
+pub fn Collection.find_cursor(c: Collection, filter: bson.Doc, options: FindOptions = FindOptions {}) -> Cursor needs { Db } fails { Error } {
+    let body = find_body(c, filter, options)?
+    open_cursor(Command { database: c.database.clone(), body, max_time_ms: options.max_time_ms }, options.batch_size)?
+}
+
+/// Every document that matches `filter`, in memory at once. Use [[Collection.find_cursor]] for
+/// results that may be large.
+pub fn Collection.find(c: Collection, filter: bson.Doc, options: FindOptions = FindOptions {}) -> Vec<bson.Doc> needs { Db } fails { Error } {
+    c.find_cursor(filter, options)?.collect()?
+}
+
+/// The first document that matches `filter`. `options.limit` and `options.batch_size` are ignored.
+pub fn Collection.find_one(c: Collection, filter: bson.Doc, options: FindOptions = FindOptions {}) -> Option<bson.Doc> needs { Db } fails { Error } {
+    let body = command_on(c, "find").with_field("filter", .Document(filter.clone()))
+    push_if_set(mut body, "projection", options.projection)
+    push_if_set(mut body, "sort", options.sort)
+    push_if_positive(mut body, "skip", options.skip)?
+    push_hint(mut body, options.hint)
+    if options.allow_disk_use { body.push("allowDiskUse", .Bool(true)) }
+    body.push("limit", .Int64(1))
+    body.push("singleBatch", .Bool(true))
+    let cursor = open_cursor(Command { database: c.database.clone(), body, max_time_ms: options.max_time_ms }, 0)?
+    let first = try cursor.next()
+    cursor.close()
+    first?
+}
+
+/// True when the pipeline ends by writing to a collection.
+priv fn pipeline_writes(pipeline: [bson.Doc]) -> bool {
+    if pipeline.is_empty() { return false }
+    let last = pipeline[pipeline.len() - 1]
+    last.contains("$$out") || last.contains("$$merge")
+}
+
+/// Opens a cursor over the results of `pipeline`. A pipeline that ends in `$$out` or `$$merge`
+/// returns no documents, takes the collection's write concern, and is never run twice.
+pub fn Collection.aggregate_cursor(c: Collection, pipeline: [bson.Doc], options: AggregateOptions = AggregateOptions {}) -> Cursor needs { Db } fails { Error } {
+    let batch = bson.Doc.new()
+    push_if_positive(mut batch, "batchSize", options.batch_size)?
+    let body = command_on(c, "aggregate").with_field("pipeline", doc_array(pipeline)).with_field("cursor", .Document(batch))
+    push_hint(mut body, options.hint)
+    push_if_set(mut body, "let", options.variables)
+    if options.allow_disk_use { body.push("allowDiskUse", .Bool(true)) }
+    let writes = pipeline_writes(pipeline)
+    let command = Command {
+        database: c.database.clone(),
+        body,
+        kind: if writes { .Write } else { .Read },
+        max_time_ms: options.max_time_ms,
+        write_concern: if writes { .Some(acknowledged(c.write_concern)) } else { .None },
+    }
+    open_cursor(command, options.batch_size)?
+}
+
+/// A command that must answer cannot go out unacknowledged.
+priv fn acknowledged(concern: WriteConcern) -> WriteConcern {
+    if concern is .Unacknowledged { .Acknowledged { journal: false } } else { concern }
+}
+
+/// Every result of `pipeline`, in memory at once.
+pub fn Collection.aggregate(c: Collection, pipeline: [bson.Doc], options: AggregateOptions = AggregateOptions {}) -> Vec<bson.Doc> needs { Db } fails { Error } {
+    c.aggregate_cursor(pipeline, options)?.collect()?
+}
+
+/// Counts the documents that match `filter` by looking at them (or at an index).
+pub fn Collection.count_documents(c: Collection, filter: bson.Doc, options: CountOptions = CountOptions {}) -> u64 needs { Db } fails { Error } {
+    let pipeline: Vec<bson.Doc> = [bson.Doc.new().with_field("$$match", .Document(filter.clone()))]
+    if options.skip > 0 { pipeline.push(number_stage("$$skip", options.skip)?) }
+    if options.limit > 0 { pipeline.push(number_stage("$$limit", options.limit)?) }
+    let total = bson.Doc.new().with_field("$$sum", .Int32(1))
+    pipeline.push(bson.Doc.new().with_field("$$group", .Document(bson.Doc.new()
+        .with_field("_id", .Int32(1))
+        .with_field("n", .Document(total)))))
+    let command = command_on(c, "aggregate")
+        .with_field("pipeline", doc_array(pipeline))
+        .with_field("cursor", .Document(bson.Doc.new()))
+    push_hint(mut command, options.hint)
+    let cursor = open_cursor(Command { database: c.database.clone(), body: command, max_time_ms: options.max_time_ms }, 0)?
+    let first = try cursor.next()
+    cursor.close()
+    match first? {
+        .Some(d) => count_field(d, "n"),
+        .None => 0,
+    }
+}
+
+priv fn number_stage(stage: str, value: u64) -> bson.Doc fails { Error } {
+    let out = bson.Doc.new()
+    push_if_positive(mut out, stage, value)?
+    out
+}
+
+priv fn count_field(d: bson.Doc, key: str) -> u64 {
+    let n = d.get_i64(key) ?? 0
+    if n > 0 { n.to_u64() } else { 0 }
+}
+
+/// The number of documents according to the collection's metadata: instant, and possibly wrong
+/// after an unclean shutdown.
+pub fn Collection.estimated_document_count(c: Collection, max_time_ms: u64 = 0) -> u64 needs { Db } fails { Error } {
+    let reply = Db.run(Command { database: c.database.clone(), body: command_on(c, "count"), max_time_ms })?
+    count_field(reply.to_doc()?, "n")
+}
+
+/// The different values of `key` among the documents that match `filter`. They must fit in one
+/// 16 MiB reply.
+pub fn Collection.distinct(c: Collection, key: str, filter: bson.Doc, max_time_ms: u64 = 0) -> Vec<bson.Value> needs { Db } fails { Error } {
+    let body = command_on(c, "distinct")
+        .with_field("key", .String(key.clone()))
+        .with_field("query", .Document(filter.clone()))
+    let reply = Db.run(Command { database: c.database.clone(), body, max_time_ms })?
+    let bytes = reply_bytes(reply)
+    let .Some(values) = find_span(bytes, 0, "values")? else { fail Error.Protocol("the reply has no values") }
+    let items = bson.RawDoc.new(bytes[values.start..values.end]) catch { e => fail bson_failure(e) }
+    items.to_array() catch { e => fail bson_failure(e) }
+}

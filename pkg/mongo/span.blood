@@ -1,0 +1,75 @@
+/// Finding fields of an encoded document by offset. The reply to a query wraps its documents and can
+/// therefore exceed the size `bson.RawDoc` accepts, so its outer fields are found here.
+namespace mongo
+
+/// Where a field's value lies.
+@derive(Copy)
+priv struct FieldSpan {
+    kind: u8,
+    start: u64,
+    end: u64,
+}
+
+priv fn length_at(bytes: [u8], at: u64, end: u64) -> u64 fails { Error } {
+    if at + 4 > end { fail Error.Protocol("truncated document") }
+    std.bytes.load_u32_le(bytes, at).to_u64()
+}
+
+/// Checks the frame of the document at `at` and returns the offset of its final zero byte.
+priv fn doc_end(bytes: [u8], at: u64) -> u64 fails { Error } {
+    let length = length_at(bytes, at, bytes.len())?
+    if length < 5 || length > bytes.len() - at { fail Error.Protocol("wrong document length") }
+    at + length - 1
+}
+
+priv fn value_length(bytes: [u8], kind: u8, at: u64, end: u64) -> u64 fails { Error } {
+    match kind {
+        TYPE_DOUBLE | TYPE_DATE | TYPE_TIMESTAMP | TYPE_INT64 => 8,
+        TYPE_INT32 => 4,
+        TYPE_BOOL => 1,
+        TYPE_NULL => 0,
+        TYPE_OBJECT_ID => 12,
+        TYPE_DECIMAL128 => 16,
+        TYPE_STRING => 4 + length_at(bytes, at, end)?,
+        TYPE_BINARY => 5 + length_at(bytes, at, end)?,
+        TYPE_DOCUMENT | TYPE_ARRAY => length_at(bytes, at, end)?,
+        other => fail Error.Protocol("unexpected field type $other in a reply"),
+    }
+}
+
+/// The field at offset `at` of a document that ends at `end`, with its key left to the caller.
+priv fn span_at(bytes: [u8], at: u64, end: u64) -> FieldSpan fails { Error } {
+    let start = std.bytes.find_byte(bytes, at + 1, end, 0) + 1
+    if start > end { fail Error.Protocol("unterminated field name") }
+    let length = value_length(bytes, bytes[at], start, end)?
+    if length > end - start { fail Error.Protocol("truncated field") }
+    FieldSpan { kind: bytes[at], start, end: start + length }
+}
+
+/// The first field named `key` of the document at `doc_at`.
+priv fn find_span(bytes: [u8], doc_at: u64, key: str) -> Option<FieldSpan> fails { Error } {
+    let end = doc_end(bytes, doc_at)?
+    let at = doc_at + 4
+    while at < end {
+        let found = span_at(bytes, at, end)?
+        if std.bytes.eq(bytes[(at + 1)..(found.start - 1)], key) { return .Some(found) }
+        at = found.end
+    }
+    .None
+}
+
+/// The number in `span`, or `None` for any other type.
+priv fn span_int(bytes: [u8], span: FieldSpan) -> Option<i64> {
+    match span.kind {
+        TYPE_INT32 => .Some(std.bytes.load_i32_le(bytes, span.start).to_i64()),
+        TYPE_INT64 => .Some(std.bytes.load_i64_le(bytes, span.start)),
+        TYPE_DOUBLE => .Some(std.f64.from_bits(std.bytes.load_u64_le(bytes, span.start)).to_i64()),
+        _ => .None,
+    }
+}
+
+/// The text in `span`, or nothing for any other type.
+priv fn span_text(bytes: [u8], span: FieldSpan) -> str {
+    if span.kind != TYPE_STRING || span.end < span.start + 5 { return "" }
+    std.text.from_utf8_lossy(bytes[(span.start + 4)..(span.end - 1)])
+}

@@ -1,0 +1,177 @@
+/// Write operations on one collection.
+namespace mongo
+
+/// One write of [[Collection.bulk_write]].
+pub enum WriteModel {
+    InsertOne(bson.Doc),
+    UpdateOne { filter: bson.Doc, update: bson.Doc, options: UpdateOptions },
+    UpdateMany { filter: bson.Doc, update: bson.Doc, options: UpdateOptions },
+    ReplaceOne { filter: bson.Doc, replacement: bson.Doc, options: UpdateOptions },
+    DeleteOne { filter: bson.Doc },
+    DeleteMany { filter: bson.Doc },
+}
+
+/// An update must name operators: the server takes a document without them as a replacement for
+/// everything that is stored.
+priv fn check_update(update: bson.Doc) fails { Error } {
+    if update.is_empty() || !update.fields[0].key.starts_with("$$") {
+        fail Error.Usage("an update needs operators such as $$set")
+    }
+}
+
+priv fn check_replacement(replacement: bson.Doc) fails { Error } {
+    if !replacement.is_empty() && replacement.fields[0].key.starts_with("$$") {
+        fail Error.Usage("a replacement cannot hold update operators")
+    }
+}
+
+/// Inserts `doc` and returns its `_id`, which is generated when `doc` has none.
+pub fn Collection.insert_one(c: Collection, doc: bson.Doc) -> bson.Value needs { Db } fails { Error } {
+    let ids = c.insert_many([doc.clone()])?
+    ids[0].clone()
+}
+
+/// Inserts `docs`, in as many messages as they need, and returns their ids in the same order.
+///
+/// Refused documents end up in [[Error.Write]]. Any other error can come after some documents
+/// were stored.
+pub fn Collection.insert_many(c: Collection, docs: [bson.Doc], options: BulkOptions = BulkOptions {}) -> Vec<bson.Value> needs { Db } fails { Error } {
+    if docs.is_empty() { fail Error.Usage("nothing to insert") }
+    let ids: Vec<bson.Value> = Vec.with_capacity<bson.Value>(docs.len())
+    let fresh = Db.object_ids(docs_without_id(docs))
+    let run = bulk_start(c, options)
+    let used: u64 = 0
+    for i in 0..docs.len() {
+        if docs[i].get_view("_id") is .Some(id) {
+            ids.push(id.to_owned())
+            bulk_add(mut run, i, .Insert(docs[i], .None))?
+        } else {
+            ids.push(.ObjectId(fresh[used]))
+            bulk_add(mut run, i, .Insert(docs[i], .Some(fresh[used])))?
+            used += 1
+        }
+        if run.stopped { break }
+    }
+    let _ = bulk_finish(move run)?
+    ids
+}
+
+priv fn docs_without_id(docs: [bson.Doc]) -> u64 {
+    let n: u64 = 0
+    for i in 0..docs.len() {
+        if !docs[i].contains("_id") { n += 1 }
+    }
+    n
+}
+
+priv fn update_result(move done: BulkResult) -> UpdateResult {
+    let upserted_id: Option<bson.Value> = if done.upserted.is_empty() { .None } else { .Some(done.upserted[0].id.clone()) }
+    UpdateResult { matched: done.matched, modified: done.modified, upserted_id }
+}
+
+priv fn run_single(c: Collection, step: Step) -> BulkResult needs { Db } fails { Error } {
+    let run = bulk_start(c, BulkOptions {})
+    bulk_add(mut run, 0, step)?
+    bulk_finish(move run)?
+}
+
+/// Changes the first document that matches `filter`.
+pub fn Collection.update_one(c: Collection, filter: bson.Doc, update: bson.Doc, options: UpdateOptions = UpdateOptions {}) -> UpdateResult needs { Db } fails { Error } {
+    check_update(update)?
+    update_result(run_single(c, .Update { filter, update, options, many: false })?)
+}
+
+/// Changes every document that matches `filter`.
+pub fn Collection.update_many(c: Collection, filter: bson.Doc, update: bson.Doc, options: UpdateOptions = UpdateOptions {}) -> UpdateResult needs { Db } fails { Error } {
+    check_update(update)?
+    update_result(run_single(c, .Update { filter, update, options, many: true })?)
+}
+
+/// Puts `replacement` in the place of the first document that matches `filter`, keeping its `_id`.
+pub fn Collection.replace_one(c: Collection, filter: bson.Doc, replacement: bson.Doc, options: UpdateOptions = UpdateOptions {}) -> UpdateResult needs { Db } fails { Error } {
+    check_replacement(replacement)?
+    update_result(run_single(c, .Update { filter, update: replacement, options, many: false })?)
+}
+
+/// Deletes the first document that matches `filter` and returns how many went: 0 or 1.
+pub fn Collection.delete_one(c: Collection, filter: bson.Doc) -> u64 needs { Db } fails { Error } {
+    run_single(c, .Delete { filter, many: false })?.deleted
+}
+
+/// Deletes every document that matches `filter` (all of them for an empty filter).
+pub fn Collection.delete_many(c: Collection, filter: bson.Doc) -> u64 needs { Db } fails { Error } {
+    run_single(c, .Delete { filter, many: true })?.deleted
+}
+
+/// Changes one document and returns it, as it was before or as it is after.
+pub fn Collection.find_one_and_update(c: Collection, filter: bson.Doc, update: bson.Doc, options: FindOneAndUpdateOptions = FindOneAndUpdateOptions {}) -> Option<bson.Doc> needs { Db } fails { Error } {
+    check_update(update)?
+    let body = command_on(c, "findAndModify")
+        .with_field("query", .Document(filter.clone()))
+        .with_field("update", .Document(update.clone()))
+        .with_field("new", .Bool(options.returning is .After))
+        .with_field("upsert", .Bool(options.upsert))
+    push_if_set(mut body, "fields", options.projection)
+    push_if_set(mut body, "sort", options.sort)
+    if !options.array_filters.is_empty() { body.push("arrayFilters", doc_array(options.array_filters)) }
+    push_hint(mut body, options.hint)
+    let reply = Db.run(Command {
+        database: c.database.clone(),
+        body,
+        kind: .Write,
+        max_time_ms: options.max_time_ms,
+        write_concern: .Some(acknowledged(c.write_concern)),
+    })?.to_doc()?
+    if concern_failure(reply) is .Some(concern) {
+        fail Error.Write(WriteFailure { done: BulkResult { modified: 1 }, errors: [], concern: .Some(concern) })
+    }
+    if reply.get_doc("value") is .Some(found) { return .Some(found.to_owned()) }
+    .None
+}
+
+/// Runs a mixed list of writes in as few messages as possible.
+///
+/// Ordered (the default), the first refusal stops the list. Unordered, inserts, updates and
+/// deletes are gathered by kind, so their relative order is not kept. Refusals end up in
+/// [[Error.Write]] with their position in `writes`. Any other error can come after some writes
+/// were carried out.
+pub fn Collection.bulk_write(c: Collection, writes: [WriteModel], options: BulkOptions = BulkOptions {}) -> BulkResult needs { Db } fails { Error } {
+    if writes.is_empty() { fail Error.Usage("nothing to write") }
+    let missing: u64 = 0
+    for i in 0..writes.len() { missing += check_model(writes[i])? }
+    let fresh = Db.object_ids(missing)
+    let run = bulk_start(c, options)
+    let used: u64 = 0
+    for i in 0..writes.len() {
+        match writes[i] {
+            .InsertOne(doc) => {
+                let id: Option<bson.ObjectId> = if doc.contains("_id") { .None } else { .Some(fresh[used]) }
+                if id is .Some(_) { used += 1 }
+                bulk_add(mut run, i, .Insert(doc, id))?
+            }
+            .UpdateOne { filter, update, options: how } => bulk_add(mut run, i, .Update { filter, update, options: how, many: false })?,
+            .UpdateMany { filter, update, options: how } => bulk_add(mut run, i, .Update { filter, update, options: how, many: true })?,
+            .ReplaceOne { filter, replacement, options: how } => bulk_add(mut run, i, .Update { filter, update: replacement, options: how, many: false })?,
+            .DeleteOne { filter } => bulk_add(mut run, i, .Delete { filter, many: false })?,
+            .DeleteMany { filter } => bulk_add(mut run, i, .Delete { filter, many: true })?,
+        }
+        if run.stopped { break }
+    }
+    bulk_finish(move run)?
+}
+
+/// Refuses a write that cannot work, and counts the ids it needs.
+priv fn check_model(w: WriteModel) -> u64 fails { Error } {
+    match w {
+        .InsertOne(doc) => if doc.contains("_id") { 0 } else { 1 },
+        .UpdateOne { update, .. } | .UpdateMany { update, .. } => {
+            check_update(update)?
+            0
+        }
+        .ReplaceOne { replacement, .. } => {
+            check_replacement(replacement)?
+            0
+        }
+        .DeleteOne { .. } | .DeleteMany { .. } => 0,
+    }
+}

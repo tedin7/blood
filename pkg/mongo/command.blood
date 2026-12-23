@@ -1,0 +1,122 @@
+/// The unit of work a [[Db]] carries out: one database command and its reply.
+namespace mongo
+
+/// Whether running a command twice could change data twice.
+@derive(Copy, Eq, Show)
+pub enum Command.Kind {
+    /// Changes nothing. Run again once when the network fails under it.
+    Read,
+    /// May change data. Run again only when the first attempt cannot have reached the server.
+    Write,
+}
+
+/// A list of documents sent next to the command body instead of inside it, which lifts the
+/// 16 MiB limit from the whole list to each document.
+pub struct Sequence {
+    /// Command field the server files the documents under, such as `"documents"`.
+    pub field: str,
+    pub count: u64 = 0,
+    priv bytes: std.bytes.Bytes,
+}
+
+/// One database command. The [[Db]] layer adds `$db`, `maxTimeMS` and `writeConcern`.
+pub struct Command {
+    /// Empty for the database of the client's [[Config]].
+    pub database: str = "",
+    /// The command's name must be its first field.
+    pub body: bson.Doc,
+    pub kind: Command.Kind = .Read,
+    pub sequence: Option<Sequence> = .None,
+    /// Time limit in milliseconds, or `0` for the client's own.
+    pub max_time_ms: u64 = 0,
+    /// Sent as `maxTimeMS`. Off for `getMore`, which refuses the field on ordinary cursors.
+    pub limits_server: bool = true,
+    /// `None` for commands that take no write concern.
+    pub write_concern: Option<WriteConcern> = .None,
+}
+
+pub fn Sequence.new(field: str) -> Sequence {
+    Sequence { field: field.clone(), bytes: std.bytes.Bytes.new() }
+}
+
+/// Decodes the documents.
+pub fn Sequence.docs(s: Sequence) -> Vec<bson.Doc> fails { Error } {
+    let out: Vec<bson.Doc> = []
+    let bytes = s.bytes.view_of()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let raw = bson.RawDoc.parse_prefix(bytes[at..]) catch { e => fail bson_failure(e) }
+        out.push(raw.to_doc() catch { e => fail bson_failure(e) })
+        at += raw.as_bytes().len()
+    }
+    out
+}
+
+/// The server's answer, kept in the bytes it arrived in.
+pub struct Reply {
+    priv bytes: std.bytes.Bytes,
+    priv start: u64 = 0,
+    priv end: u64 = 0,
+}
+
+/// Wraps `body` as if a server had sent it.
+pub fn Reply.from_doc(body: bson.Doc) -> Reply fails { Error } {
+    let bytes = std.bytes.Bytes.new()
+    bson.encode_into(body, mut bytes) catch { e => fail bson_failure(e) }
+    let end = bytes.len()
+    Reply { bytes, start: 0, end }
+}
+
+/// What an unacknowledged write returns: nothing was received.
+priv fn silent_reply() -> Reply { Reply { bytes: std.bytes.Bytes.new() } }
+
+/// True when no answer was asked for (`w: 0`).
+pub fn Reply.is_silent(r: Reply) -> bool { r.end == r.start }
+
+priv fn reply_bytes(r: Reply) -> [u8] from { r } { r.bytes.view_range(r.start, r.end) }
+
+/// The reply without copying it. Fails for the rare reply above 16 MiB, a query that returns a
+/// document of nearly that size; a [[Cursor]] reads those too.
+pub fn Reply.raw(r: Reply) -> bson.RawDoc from { r } fails { Error } {
+    if r.is_silent() { fail Error.Protocol("the server was not asked for a reply") }
+    bson.RawDoc.new(reply_bytes(r)) catch { e => fail bson_failure(e) }
+}
+
+/// The reply as an owned document.
+pub fn Reply.to_doc(r: Reply) -> bson.Doc fails { Error } {
+    let raw = r.raw()?
+    raw.to_doc() catch { e => fail bson_failure(e) }
+}
+
+priv fn bson_failure(e: bson.Error) -> Error { .Bson(std.text.show(e)) }
+
+/// Fails with [[Error.Server]] when the reply reports that the command failed.
+priv fn check_ok(r: Reply) fails { Error } {
+    if r.is_silent() { return }
+    let bytes = reply_bytes(r)
+    let .Some(ok) = find_span(bytes, 0, "ok")? else { fail Error.Protocol("the reply has no ok field") }
+    if span_int(bytes, ok) == .Some(1) { return }
+    fail Error.Server(server_error(r.to_doc()?))
+}
+
+priv fn server_error(d: bson.Doc) -> ServerError {
+    let labels: Vec<str> = []
+    if d.get_array("errorLabels") is .Some(found) {
+        for i in 0..found.len() {
+            if found[i].as_str() is .Some(s) { labels.push(s.to_owned()) }
+        }
+    }
+    ServerError {
+        code: error_code(d),
+        name: text_field(d, "codeName"),
+        message: text_field(d, "errmsg"),
+        labels,
+    }
+}
+
+priv fn error_code(d: bson.Doc) -> i32 { (d.get_i64("code") ?? 0).to_i32() }
+
+priv fn text_field(d: bson.Doc, key: str) -> str {
+    if d.get_str(key) is .Some(s) { return s.to_owned() }
+    ""
+}

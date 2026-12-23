@@ -1,0 +1,93 @@
+/// Optional settings of single calls. An empty document or `0` means "not set".
+namespace mongo
+
+/// Index the server must use.
+pub enum Hint {
+    Name(str),
+    Keys(bson.Doc),
+}
+
+pub struct FindOptions {
+    pub projection: bson.Doc = bson.Doc.new(),
+    pub sort: bson.Doc = bson.Doc.new(),
+    pub skip: u64 = 0,
+    pub limit: u64 = 0,
+    /// Documents per round trip. The server's own choice is 101, then up to 16 MiB.
+    pub batch_size: u64 = 0,
+    pub hint: Option<Hint> = .None,
+    pub allow_disk_use: bool = false,
+    /// Applies to each round trip, not to the whole walk of a cursor.
+    pub max_time_ms: u64 = 0,
+}
+
+pub struct AggregateOptions {
+    pub batch_size: u64 = 0,
+    pub hint: Option<Hint> = .None,
+    pub allow_disk_use: bool = false,
+    /// Variables for `$$$$name` references in the pipeline.
+    pub variables: bson.Doc = bson.Doc.new(),
+    pub max_time_ms: u64 = 0,
+}
+
+pub struct CountOptions {
+    pub skip: u64 = 0,
+    pub limit: u64 = 0,
+    pub hint: Option<Hint> = .None,
+    pub max_time_ms: u64 = 0,
+}
+
+pub struct UpdateOptions {
+    /// Insert a document when none matches.
+    pub upsert: bool = false,
+    pub array_filters: Vec<bson.Doc> = [],
+    pub hint: Option<Hint> = .None,
+}
+
+/// Which version of the document [[Collection.find_one_and_update]] returns.
+@derive(Copy, Eq, Show)
+pub enum ReturnDocument { Before, After }
+
+pub struct FindOneAndUpdateOptions {
+    pub returning: ReturnDocument = .Before,
+    pub upsert: bool = false,
+    pub projection: bson.Doc = bson.Doc.new(),
+    pub sort: bson.Doc = bson.Doc.new(),
+    pub array_filters: Vec<bson.Doc> = [],
+    pub hint: Option<Hint> = .None,
+    pub max_time_ms: u64 = 0,
+}
+
+/// Settings of [[Collection.insert_many]] and [[Collection.bulk_write]].
+@derive(Copy)
+pub struct BulkOptions {
+    /// Stop at the first refused write. Off, every write is tried and all refusals are reported.
+    pub ordered: bool = true,
+    /// Applies to each message a long list is divided into.
+    pub max_time_ms: u64 = 0,
+}
+
+priv fn hint_value(h: Hint) -> bson.Value {
+    match h {
+        .Name(name) => .String(name.clone()),
+        .Keys(keys) => .Document(keys.clone()),
+    }
+}
+
+priv fn push_hint(mut body: bson.Doc, hint: Option<Hint>) {
+    if hint is .Some(h) { body.push("hint", hint_value(h)) }
+}
+
+priv fn push_if_set(mut body: bson.Doc, key: str, value: bson.Doc) {
+    if !value.is_empty() { body.push(key.clone(), .Document(value.clone())) }
+}
+
+priv fn push_if_positive(mut body: bson.Doc, key: str, value: u64) fails { Error } {
+    if value > std.i64.MAX.to_u64() { fail Error.Usage("$key is too large") }
+    if value > 0 { body.push(key.clone(), .Int64(value.to_i64())) }
+}
+
+priv fn doc_array(docs: [bson.Doc]) -> bson.Value {
+    let out: Vec<bson.Value> = Vec.with_capacity<bson.Value>(docs.len())
+    for i in 0..docs.len() { out.push(.Document(docs[i].clone())) }
+    .Array(out)
+}

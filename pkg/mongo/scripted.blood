@@ -1,0 +1,82 @@
+/// A [[Db]] for tests: it answers with replies prepared in advance and remembers what was sent.
+namespace mongo
+
+/// Prepares the answers of [[Db.Scripted]] and shows what the code under test sent.
+pub shareable service Script {
+    /// Queues a reply. `ok: 1` is added when it is missing.
+    fn reply(body: bson.Doc);
+    /// Queues the reply of a query that finds `docs`.
+    fn reply_docs(docs: [bson.Doc]);
+    /// Queues a failure.
+    fn fail_with(error: Error);
+    /// Every command so far. Documents sent in bulk appear under their field, as in `documents`.
+    fn sent() -> Vec<bson.Doc>;
+}
+
+priv struct ScriptState {
+    replies: std.VecDeque<Result<bson.Doc, Error>>,
+    sent: Vec<bson.Doc>,
+    next_id: u32,
+}
+
+priv fn new_script() -> std.sync.Mutex<ScriptState> {
+    std.sync.Mutex.new<ScriptState>(ScriptState { replies: std.VecDeque.new<Result<bson.Doc, Error>>(), sent: [], next_id: 1 })
+}
+
+priv fn as_sent(command: Command) -> bson.Doc fails { Error } {
+    let out = command.body.clone()
+    if command.sequence is .Some(s) { out.push(s.field.clone(), doc_array(s.docs()?)) }
+    if !command.database.is_empty() { out.push("$$db", .String(command.database.clone())) }
+    out
+}
+
+priv fn with_ok(body: bson.Doc) -> bson.Doc {
+    if body.contains("ok") { return body.clone() }
+    body.clone().with_field("ok", .Double(1.0))
+}
+
+priv fn cursor_reply(docs: [bson.Doc]) -> bson.Doc {
+    let cursor = bson.Doc.new()
+        .with_field("firstBatch", doc_array(docs))
+        .with_field("id", .Int64(0))
+        .with_field("ns", .String("test.scripted"))
+    bson.Doc.new().with_field("cursor", .Document(cursor)).with_field("ok", .Double(1.0))
+}
+
+priv fn take_reply(state: std.sync.Mutex<ScriptState>, command: Command) -> Reply fails { Error } {
+    let shown = as_sent(command)?
+    let name = if shown.is_empty() { "" } else { shown.fields[0].key.clone() }
+    let next = state.with(|mut st: ScriptState| -> Option<Result<bson.Doc, Error>> {
+        st.sent.push(shown.clone())
+        st.replies.pop_front()
+    })
+    match move next {
+        .Some(.Ok(body)) => {
+            let reply = Reply.from_doc(body)?
+            check_ok(reply)?
+            reply
+        }
+        .Some(.Err(e)) => fail e,
+        .None => fail Error.Usage("no scripted reply is left for $name"),
+    }
+}
+
+/// Answers each command with the next reply queued through [[Script]], and fails when none is
+/// left. Generated ids count up from 1.
+pub layer Db.Scripted: Db, Script {
+    let state: std.sync.Mutex<ScriptState> = new_script()
+
+    fn run(command: Command) -> Reply fails { Error } { take_reply(state, command)? }
+    fn limits() -> Limits { Limits {} }
+    fn object_ids(count: u64) -> Vec<bson.ObjectId> {
+        state.with(|mut st: ScriptState| -> Vec<bson.ObjectId> {
+            let first = st.next_id
+            st.next_id += count.to_u32()
+            [bson.ObjectId.from_parts(0, [0; 5], first + i.to_u32()) for i in 0..count]
+        })
+    }
+    fn reply(body: bson.Doc) { state.with(|mut st: ScriptState| { st.replies.push_back(.Ok(with_ok(body))) }) }
+    fn reply_docs(docs: [bson.Doc]) { state.with(|mut st: ScriptState| { st.replies.push_back(.Ok(cursor_reply(docs))) }) }
+    fn fail_with(error: Error) { state.with(|mut st: ScriptState| { st.replies.push_back(.Err(error.clone())) }) }
+    fn sent() -> Vec<bson.Doc> { state.with(|mut st: ScriptState| -> Vec<bson.Doc> { st.sent.clone() }) }
+}

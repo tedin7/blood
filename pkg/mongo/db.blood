@@ -1,0 +1,29 @@
+/// The service the rest of the package talks to, and the layers that carry it out for real.
+namespace mongo
+
+/// A MongoDB database server. Every operation in this package is a [[Command]] sent through
+/// `run`, so a test can replace the server with [[Db.Scripted]].
+pub shareable service Db {
+    /// Carries out `command`. A reply that reports a failure becomes [[Error.Server]].
+    fn run(command: Command) -> Reply fails { Error };
+    fn limits() -> Limits;
+    /// Fresh ids for documents that come without one.
+    fn object_ids(count: u64) -> Vec<bson.ObjectId>;
+}
+
+/// Opens a pool, and closes it when the `provide` block ends.
+pub layer Db.Live(config: Config): Db needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let pool: Pool = Pool.open(config)?
+    defer Pool.close(move pool)
+
+    fn run(command: Command) -> Reply fails { Error } { pool_run(pool, command)? }
+    fn limits() -> Limits { pool_limits(pool) }
+    fn object_ids(count: u64) -> Vec<bson.ObjectId> { pool_object_ids(pool, count) }
+}
+
+/// Uses a pool that someone else opens and closes.
+pub layer Db.Pooled(pool: Pool): Db needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    fn run(command: Command) -> Reply fails { Error } { pool_run(pool, command)? }
+    fn limits() -> Limits { pool_limits(pool) }
+    fn object_ids(count: u64) -> Vec<bson.ObjectId> { pool_object_ids(pool, count) }
+}
