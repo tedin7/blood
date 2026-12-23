@@ -142,12 +142,20 @@ priv fn stays_broken(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoE
     defer FileWriter.close(move w)
     let is_broken: bool = false
     for first in [10i64, 20i64, 30i64] {
-        let is_written: bool = try { w.write_row_group(group(first))?; true } catch { _ => false }
+        let is_written: bool = try { w.write_row_group(group(first))?; true } catch {
+            std.sys.IoError { .. } => false,
+            parquet.Error.WriterClosed => false,
+            _ => ?,
+        }
         if is_written && is_broken { return false }
         is_broken = !is_written
     }
     for _ in 0..2 {
-        let is_finished: bool = try { w.finish()?; true } catch { _ => false }
+        let is_finished: bool = try { w.finish()?; true } catch {
+            std.sys.IoError { .. } => false,
+            parquet.Error.WriterClosed => false,
+            _ => ?,
+        }
         if is_finished { return !is_broken }
         is_broken = true
     }

@@ -94,7 +94,7 @@ test "the value limit of a chunk counts all its pages before any of them is expa
     let col = Column.fixed(1_048_576)
     col.push_bytes(Vec.filled(1_048_576, 0u8))
     let specs: Vec<Column.Spec> = [Column.Spec { name: "k", phys_type: .FixedLenByteArray, type_length: 1_048_576, is_optional: false }]
-    let meta = read_metadata_slice(write_file(specs.clone(), Writer.Options {}, [[col.clone()]])?)?
+    let meta = read_metadata_slice(write_file(specs, Writer.Options {}, [[col.clone()]])?)?
     let sc = Writer.new(move specs, Writer.Options {})?.sc
     let _ = build_dictionary(col, MAX_PAGE_BYTES, mut sc.dict)
     let chunk: Vec<u8> = []
