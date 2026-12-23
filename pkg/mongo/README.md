@@ -131,8 +131,9 @@ characters in the user name and password.
 - **Trying again.** Reads run once more after a network failure, or for as long as
   `serverSelectionTimeoutMS` allows. `find` also starts over once when its cursor is lost, which a
   cursor you read yourself cannot do. Writes run again only when the server cannot have received
-  them. Otherwise the error is `Network` or `Timeout` with stage `Receive`, and `is_outcome_unknown`
-  is true.
+  them. When it may have carried one out without saying so, `is_outcome_unknown` is true: no answer
+  came (stage `Receive`), the answer could not be read, or the server was interrupted while it worked
+  (a `Server` or `Write` error with a code such as 50 or 11600).
 - **Bulk writes** are divided to fit the server's limits on count and size. When a failure ends the
   list after its first message, the error is `Write`: `done` counts what was carried out and
   `cut_short` says what went wrong, and whether the message that failed may have been carried out.
