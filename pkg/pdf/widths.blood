@@ -1,0 +1,227 @@
+/// Glyph widths, read only to tell a moved word from a moved glyph: writers that place every
+/// glyph with its own `Td` need the gap after the last one, not the distance moved.
+namespace pdf
+
+/// Smallest gap that reads as a space, in font sizes. `TJ` adjustments use the same limit.
+priv const SPACE_GAP: f64 = 0.18
+
+/// Most width rows kept across all fonts of a document. Later rows are dropped, which costs at
+/// most a wrong gap.
+priv const MAX_DOC_WIDTH_ROWS: u64 = 2_000_000
+
+/// Codes `first..=last` are `width` thousandths of the font size wide.
+@derive(Copy, Eq, Show)
+priv struct WidthRange {
+    pub first: u32,
+    pub last: u32,
+    pub width: f64,
+}
+
+/// Rows `first..end` of `TextFonts.widths`, sorted by code. Other codes are `default` wide.
+@derive(Copy, Eq, Show)
+priv enum FontWidths {
+    Unread,
+    Unknown,
+    Rows { first: u64, end: u64, default: f64 },
+}
+
+/// Text shown by one or more operators in one font: `stream[start..end]` holds their operands.
+@derive(Copy, Eq, Show)
+priv struct ShownText {
+    pub start: u64,
+    pub end: u64,
+    pub font: u32,
+    pub size: f64,
+    pub char_space: f64,
+    pub word_space: f64,
+}
+
+/// Where text ended on the current line, measured only when a `Td` asks.
+///
+/// Positions are along the line, from the point the last `Td` or `Tm` set.
+@derive(Eq, Show)
+priv struct LineEnd {
+    /// End of the text already measured, `.None` when its width is unknown.
+    pub at: Option<f64>,
+    /// Where `pending` starts, `.None` after text of unknown width.
+    pub pen: Option<f64>,
+    pub pending: Option<ShownText>,
+}
+
+priv const LINE_START: LineEnd = LineEnd { at: .None, pen: .Some(0.0), pending: .None }
+
+/// Records text shown at the current point. Joins it to `pending` when nothing changed between.
+priv fn note_shown(mut line: LineEnd, stream: [u8], data: [u8], mut doc: Doc, mut fonts: TextFonts, shown: ShownText) fails { Error } {
+    if line.pending is .Some(last) {
+        if last.font == shown.font && last.size == shown.size && last.char_space == shown.char_space && last.word_space == shown.word_space {
+            line.pending = .Some(ShownText { end: shown.end, ..last })
+            return
+        }
+        measure_pending(mut line, stream, data, mut doc, mut fonts)?
+    }
+    line.pending = .Some(shown)
+}
+
+/// Applies a `Td` that stays on the line: whether the point it moves to is a space away from the
+/// end of the text, or `.None` when that end is unknown.
+priv fn move_along_line(mut line: LineEnd, stream: [u8], data: [u8], mut doc: Doc, mut fonts: TextFonts, tx: f64, size: f64) -> Option<bool> fails { Error } {
+    if line.pending is .Some(_) { measure_pending(mut line, stream, data, mut doc, mut fonts)? }
+    line.pen = .Some(0.0)
+    let end = line.at?
+    line.at = .Some(end - tx)
+    .Some(tx - end >= SPACE_GAP * size)
+}
+
+priv fn measure_pending(mut line: LineEnd, stream: [u8], data: [u8], mut doc: Doc, mut fonts: TextFonts) fails { Error } {
+    let .Some(shown) = line.pending else { return }
+    line.pending = .None
+    let width = measure_shown(stream, data, mut doc, mut fonts, shown)?
+    line.pen = if line.pen is .Some(pen) && width is .Some(w) { .Some(pen + w) } else { .None }
+    line.at = line.pen
+}
+
+priv fn measure_shown(stream: [u8], data: [u8], mut doc: Doc, mut fonts: TextFonts, shown: ShownText) -> Option<f64> fails { Error } {
+    let f = shown.font.to_u64()
+    if shown.size <= 0.0 { return .None }
+    if fonts.font_widths[f] is .Unread { fonts.font_widths[f] = load_widths(data, mut doc, mut fonts, shown.font)? }
+    let .Rows { first, end, default } = fonts.font_widths[f] else { return .None }
+    let code_bytes: u64 = if fonts.fonts[f] is .Composite { .. } { 2 } else { 1 }
+    let codes = std.mem.replace(mut fonts.scratch, std.bytes.Bytes.new())
+    let lex = Lexer.new(shown.start, shown.end)
+    let total: f64 = 0.0
+    let in_array = false
+    let dict_depth: u64 = 0
+    while true {
+        let .Ok(tok) = try next_token(stream, mut lex) else { return .None }
+        codes.clear()
+        match tok.kind {
+            .Eof => break,
+            // Marked-content properties between two shows are not text.
+            .LDict => { dict_depth += 1 },
+            .RDict => { if dict_depth > 0 { dict_depth -= 1 } },
+            _ if dict_depth > 0 => {},
+            .LBracket => { in_array = true },
+            .RBracket => { in_array = false },
+            .Int(n) => { if in_array { total -= n.to_f64() / 1000.0 * shown.size } },
+            .Real => { if in_array { total -= parse_pdf_real(stream, tok.start, tok.end) / 1000.0 * shown.size } },
+            .LitStr { .. } => decode_lit_str_into(stream, tok.start, tok.end, mut codes)?,
+            .HexStr => decode_hex_str_into(stream, tok.start, tok.end, mut codes)?,
+            _ => {},
+        }
+        let at: u64 = 0
+        while at + code_bytes <= codes.len() {
+            let code = if code_bytes == 1 { codes.byte(at).to_u32() } else { codes.byte(at).to_u32() * 256 + codes.byte(at + 1).to_u32() }
+            let i = first + fonts.widths[first..end].partition_point({ r => r.last < code })
+            let width = if i < end && fonts.widths[i].first <= code { fonts.widths[i].width } else { default }
+            total += width / 1000.0 * shown.size + shown.char_space
+            if code_bytes == 1 && code == 32 { total += shown.word_space }
+            at += code_bytes
+        }
+    }
+    fonts.scratch = move codes
+    .Some(total)
+}
+
+/// Widths from `/Widths` of a simple font, or `/W` of a composite font whose 2-byte codes are
+/// CIDs. `.Unknown` when the font states none, as the standard 14 fonts may.
+priv fn load_widths(data: [u8], mut doc: Doc, mut fonts: TextFonts, font: u32) -> FontWidths fails { Error } {
+    let .Some(dict) = fonts.font_dicts[font.to_u64()] else { return .Unknown }
+    let first = fonts.widths.len()
+    match fonts.fonts[font.to_u64()] {
+        .Simple { .. } => {
+            let subtype = dict_value(data, mut doc, dict, "Subtype")?
+            // Type 3 widths are in glyph space, which `/FontMatrix` scales.
+            if is_name(data, doc, subtype, "Type3") { return .Unknown }
+            let list = dict_value(data, mut doc, dict, "Widths")?
+            let .Array { start, len } = arena_get(doc.arena, list) else { return .Unknown }
+            let first_char = dict_value(data, mut doc, dict, "FirstChar")?
+            let from = width_code(doc, first_char) ?? return .Unknown
+            read_widths(data, mut doc, mut fonts, from, start.to_u64(), len.to_u64())?
+            return .Rows { first, end: fonts.widths.len(), default: 0.0 }
+        },
+        .Composite { code_len, .. } => {
+            if code_len is .Some(_) { return .Unknown }
+            let list = dict_value(data, mut doc, dict, "DescendantFonts")?
+            let .Array { start, len } = arena_get(doc.arena, list) else { return .Unknown }
+            if len == 0 { return .Unknown }
+            let cid_font = resolve_or_null(data, mut doc, doc.arena.items[start.to_u64()])?
+            let default = number_value(data, doc, dict_value(data, mut doc, cid_font, "DW")?) ?? 1000.0
+            let rows = dict_value(data, mut doc, cid_font, "W")?
+            if arena_get(doc.arena, rows) is .Array { start, len } {
+                read_cid_widths(data, mut doc, mut fonts, start.to_u64(), len.to_u64())?
+            }
+            sort_widths(mut fonts.widths, first)
+            return .Rows { first, end: fonts.widths.len(), default }
+        },
+    }
+}
+
+/// One width per code from `code` up: items `start..start + len` of the object arena.
+priv fn read_widths(data: [u8], mut doc: Doc, mut fonts: TextFonts, code: u32, start: u64, len: u64) fails { Error } {
+    spend_font_work(mut fonts, len)?
+    let n = std.num.min(len, 0x1_0000)
+    for i in 0..n {
+        let item = resolve_or_null(data, mut doc, doc.arena.items[start + i])?
+        if number_value(data, doc, item) is .Some(width) {
+            let at = code + i.to_u32()
+            push_width(mut fonts, WidthRange { first: at, last: at, width })
+        }
+    }
+}
+
+/// Reads `/W`: `c [w1 w2 ...]` and `first last w` rows. Stops at the first malformed one.
+priv fn read_cid_widths(data: [u8], mut doc: Doc, mut fonts: TextFonts, start: u64, len: u64) fails { Error } {
+    spend_font_work(mut fonts, len)?
+    let end = start + len
+    let i = start
+    while i + 2 <= end {
+        let .Some(first) = width_code(doc, resolve_or_null(data, mut doc, doc.arena.items[i])?) else { return }
+        let second = resolve_or_null(data, mut doc, doc.arena.items[i + 1])?
+        if arena_get(doc.arena, second) is .Array { start: from, len: count } {
+            read_widths(data, mut doc, mut fonts, first, from.to_u64(), count.to_u64())?
+            i += 2
+            continue
+        }
+        let .Some(last) = width_code(doc, second) else { return }
+        if i + 3 > end || last < first { return }
+        let third = resolve_or_null(data, mut doc, doc.arena.items[i + 2])?
+        let .Some(width) = number_value(data, doc, third) else { return }
+        push_width(mut fonts, WidthRange { first, last, width })
+        i += 3
+    }
+}
+
+priv fn push_width(mut fonts: TextFonts, row: WidthRange) {
+    if fonts.widths.len() < MAX_DOC_WIDTH_ROWS { fonts.widths.push(row) }
+}
+
+/// Sorts `/W` rows by code. Overlaps are malformed, and cost at most a wrong gap.
+priv fn sort_widths(mut widths: Vec<WidthRange>, from: u64) {
+    let sorted = for i in (from + 1)..widths.len() {
+        if widths[i].first <= widths[i - 1].last { break false }
+    } else { true }
+    if sorted { return }
+    let rows: Vec<WidthRange> = widths.slice(from, widths.len())
+    rows.sort_by({ a, b => a.first.cmp(b.first) })
+    widths.truncate(from)
+    widths.append_move(move rows)
+}
+
+/// A character code or CID, which fits in 2 bytes.
+priv fn width_code(doc: Doc, id: ObjId) -> Option<u32> {
+    match arena_get(doc.arena, id) {
+        .Int(n) if n >= 0 && n <= 0xFFFF => .Some(n.to_u32()),
+        _ => .None,
+    }
+}
+
+priv fn number_value(data: [u8], doc: Doc, id: ObjId) -> Option<f64> {
+    match arena_get(doc.arena, id) {
+        .Int(n) => .Some(n.to_f64()),
+        .Real(span) => {
+            let text = span_bytes(data, doc, span)
+            .Some(parse_pdf_real(text, 0, text.len()))
+        },
+        _ => .None,
+    }
+}

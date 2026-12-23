@@ -1,0 +1,247 @@
+/// `/ToUnicode` CMap parser: `codespacerange`, `bfchar` and `bfrange` with 1- to 4-byte codes.
+namespace pdf
+
+/// Most bytes one decoded CMap may hold.
+pub const MAX_CMAP_SIZE: u64 = 16_777_216
+/// Most `bfchar` and `bfrange` rows kept across all fonts of a document.
+pub const MAX_DOC_CMAP_ROWS: u64 = 2_000_000
+
+/// UTF-8 text in a prefix buffer, followed by one `scalar`.
+@derive(Copy, Eq, Show)
+priv struct MapTarget {
+    pub scalar: u32,
+    pub prefix_start: u64,
+    pub prefix_len: u64,
+}
+
+/// Codes `first..=last`; `target` belongs to `first`, and each next code adds 1 to its scalar.
+@derive(Copy, Eq, Show)
+priv struct CodeRange {
+    pub first: u32,
+    pub last: u32,
+    pub target: MapTarget,
+}
+
+@derive(Copy, Eq, Show)
+priv struct CharCode {
+    pub value: u32,
+    pub len: u8,
+}
+
+@derive(Copy, Eq, Show)
+priv enum CMapSection {
+    Outside,
+    CodeSpace,
+    Char,
+    Range,
+}
+
+/// Appends the rows of `src` to `ranges`, sorted and disjoint, and records in `code_len` how many
+/// bytes a code takes by its first byte (0 where no codespace range says).
+///
+/// Codes match by value alone: writers often pad a 1-byte code to 2 bytes, or the reverse.
+/// A malformed row is skipped and a malformed token ends the map, so codes it should have covered
+/// stay unmapped. Fails only with `Error.LimitExceeded`.
+priv fn parse_cmap(src: [u8], mut ranges: Vec<CodeRange>, mut prefixes: std.bytes.Bytes, mut code_len: [u8]) fails { Error } {
+    let from = ranges.len()
+    let lex = Lexer.new(0, src.len())
+    let section: CMapSection = .Outside
+    while true {
+        let .Ok(tok) = try next_token(src, mut lex) else { break }
+        match tok.kind {
+            .Eof => break,
+            .Kw => {
+                section = if tok_eq(src, tok, "begincodespacerange") { .CodeSpace }
+                    else if tok_eq(src, tok, "beginbfchar") { .Char }
+                    else if tok_eq(src, tok, "beginbfrange") { .Range }
+                    else { .Outside }
+            },
+            .HexStr => {
+                match section {
+                    .Outside => {},
+                    .CodeSpace => read_codespace_row(src, tok, mut lex, mut code_len),
+                    .Char => read_char_row(src, tok, mut lex, mut ranges, mut prefixes)?,
+                    .Range => read_range_row(src, tok, mut lex, mut ranges, mut prefixes)?,
+                }
+            },
+            _ => {},
+        }
+    }
+    sort_ranges(mut ranges, from)
+}
+
+/// The next token if it can be part of a row. Leaves any other token unread, so a short row
+/// cannot swallow the keyword that ends its section.
+priv fn next_operand(src: [u8], mut lex: Lexer) -> Option<Token> {
+    let start = lex.pos
+    let .Ok(tok) = try next_token(src, mut lex) else { return .None }
+    if tok.kind is .HexStr | .LBracket | .Name { .. } { return .Some(tok) }
+    lex.pos = start
+    .None
+}
+
+priv fn read_codespace_row(src: [u8], first: Token, mut lex: Lexer, mut code_len: [u8]) {
+    let .Some(second) = next_operand(src, mut lex) else { return }
+    let .Some(lo) = read_code(src, first) else { return }
+    let .Some(hi) = read_code(src, second) else { return }
+    if lo.len != hi.len { return }
+    let shift = (lo.len.to_u32() - 1) * 8
+    let b = lo.value >> shift
+    while b <= hi.value >> shift {
+        code_len[b.to_u64()] = lo.len
+        b += 1
+    }
+}
+
+priv fn read_char_row(src: [u8], first: Token, mut lex: Lexer, mut ranges: Vec<CodeRange>, mut prefixes: std.bytes.Bytes) fails { Error } {
+    let .Some(tok) = next_operand(src, mut lex) else { return }
+    let .Some(code) = read_code(src, first) else { return }
+    if read_target(src, tok, mut prefixes) is .Some(target) {
+        push_range(mut ranges, CodeRange { first: code.value, last: code.value, target })?
+    }
+}
+
+priv fn read_range_row(src: [u8], first: Token, mut lex: Lexer, mut ranges: Vec<CodeRange>, mut prefixes: std.bytes.Bytes) fails { Error } {
+    let .Some(second) = next_operand(src, mut lex) else { return }
+    let .Some(third) = next_operand(src, mut lex) else { return }
+    let lo = read_code(src, first)
+    let hi = read_code(src, second)
+    if !(third.kind is .LBracket) {
+        let .Some(lo) = lo else { return }
+        let .Some(hi) = hi else { return }
+        if lo.value > hi.value { return }
+        if read_target(src, third, mut prefixes) is .Some(target) {
+            push_range(mut ranges, CodeRange { first: lo.value, last: hi.value, target })?
+        }
+        return
+    }
+    // One target per code. Read to the end of the array even when the codes are malformed.
+    let offset: u64 = 0
+    while next_operand(src, mut lex) is .Some(tok) {
+        if lo is .Some(lo) && hi is .Some(hi) {
+            let code = lo.value.to_u64() + offset
+            if code <= hi.value.to_u64() && read_target(src, tok, mut prefixes) is .Some(target) {
+                push_range(mut ranges, CodeRange { first: code.to_u32(), last: code.to_u32(), target })?
+            }
+        }
+        offset += 1
+    }
+}
+
+priv fn push_range(mut ranges: Vec<CodeRange>, range: CodeRange) fails { Error } {
+    if ranges.len() >= MAX_DOC_CMAP_ROWS { fail .LimitExceeded { what: "font CMap rows" } }
+    ranges.push(range)
+}
+
+/// A character code of 1 to 4 bytes. `.None` when `tok` is not a hex string of that length.
+priv fn read_code(src: [u8], tok: Token) -> Option<CharCode> {
+    if !(tok.kind is .HexStr) { return .None }
+    let value: u32 = 0
+    let nibbles: u8 = 0
+    for b in src[tok.start..tok.end] {
+        if is_pdf_ws(b) { continue }
+        let nibble = std.enc.HEX_VALUES[b.to_u64()]
+        if nibble > 15 || nibbles == 8 { return .None }
+        value = (value << 4) | nibble.to_u32()
+        nibbles += 1
+    }
+    if nibbles == 0 || nibbles % 2 == 1 { return .None }
+    .Some(CharCode { value, len: nibbles / 2 })
+}
+
+/// The UTF-16BE text of a hex string, or the text of a glyph name. Some writers give a 1-byte
+/// target, which can only be its scalar. `.None` leaves `prefixes` as it was.
+priv fn read_target(src: [u8], tok: Token, mut prefixes: std.bytes.Bytes) -> Option<MapTarget> {
+    if tok.kind is .Name { .. } { return glyph_text(src[tok.start..tok.end], mut prefixes) }
+    if !(tok.kind is .HexStr) { return .None }
+    let mark = prefixes.len()
+    let last: Option<u32> = .None
+    let high: u32 = 0
+    let unit: u32 = 0
+    let nibbles: u64 = 0
+    let valid = for b in src[tok.start..tok.end] {
+        if is_pdf_ws(b) { continue }
+        let nibble = std.enc.HEX_VALUES[b.to_u64()]
+        if nibble > 15 { break false }
+        unit = (unit << 4) | nibble.to_u32()
+        nibbles += 1
+        if nibbles % 4 != 0 { continue }
+        let is_low = unit >= 0xDC00 && unit <= 0xDFFF
+        if is_low != (high != 0) { break false }
+        if unit >= 0xD800 && unit <= 0xDBFF {
+            high = unit
+        } else {
+            if last is .Some(scalar) { prefixes.push_scalar(scalar) }
+            last = .Some(if is_low { 0x10000 + ((high - 0xD800) << 10) + (unit - 0xDC00) } else { unit })
+            high = 0
+        }
+        unit = 0
+    } else { true }
+    let whole = nibbles == 2 || (nibbles % 4 == 0 && high == 0)
+    if nibbles == 2 { last = .Some(unit) }
+    if valid && whole && last is .Some(scalar) {
+        return .Some(MapTarget { scalar, prefix_start: mark, prefix_len: prefixes.len() - mark })
+    }
+    prefixes.truncate(mark)
+    .None
+}
+
+/// Sorts `ranges[from..]` by code and cuts overlaps, so one binary search finds a code. Where two
+/// ranges overlap, the one that starts later wins; from the same start, the one written later.
+priv fn sort_ranges(mut ranges: Vec<CodeRange>, from: u64) {
+    let sorted = for i in (from + 1)..ranges.len() {
+        if ranges[i].first <= ranges[i - 1].last { break false }
+    } else { true }
+    if sorted { return }
+    let rows: Vec<CodeRange> = ranges.slice(from, ranges.len())
+    rows.sort_by({ a, b => a.first.cmp(b.first) })
+    ranges.truncate(from)
+    // Ranges still open at the current code; each one starts where the one above it interrupts.
+    let open: Vec<CodeRange> = []
+    for row in rows {
+        close_ranges_before(row.first.to_u64(), mut open, mut ranges)
+        if open.len() > 0 {
+            let top = open[open.len() - 1]
+            if top.first < row.first { ranges.push(CodeRange { last: row.first - 1, ..top }) }
+        }
+        open.push(row)
+    }
+    close_ranges_before(std.u64.MAX, mut open, mut ranges)
+}
+
+/// Moves what is left of every open range that ends before `code` to `out`.
+priv fn close_ranges_before(code: u64, mut open: Vec<CodeRange>, mut out: Vec<CodeRange>) {
+    while open.len() > 0 {
+        let top = open[open.len() - 1]
+        if top.last.to_u64() >= code { return }
+        out.push(top)
+        open.truncate(open.len() - 1)
+        // The ranges below resume after `top`; those that end inside it are gone.
+        while open.len() > 0 {
+            let i = open.len() - 1
+            if open[i].last > top.last {
+                open[i] = range_from(open[i], top.last + 1)
+                break
+            }
+            open.truncate(i)
+        }
+    }
+}
+
+/// `range` without the codes before `first`.
+priv fn range_from(range: CodeRange, first: u32) -> CodeRange {
+    let scalar = std.num.min(shifted_scalar(range, first), 0x11_0000).to_u32()
+    CodeRange { first, last: range.last, target: MapTarget { scalar, ..range.target } }
+}
+
+/// The last scalar `range` maps `code` to, or 0 when that is not text.
+@inline
+priv fn mapped_scalar(range: CodeRange, code: u32) -> u32 {
+    let scalar = shifted_scalar(range, code)
+    if scalar > 0x10FFFF { 0 } else { text_scalar(scalar.to_u32()) }
+}
+
+@inline
+priv fn shifted_scalar(range: CodeRange, code: u32) -> u64 {
+    range.target.scalar.to_u64() + (code - range.first).to_u64()
+}

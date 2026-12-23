@@ -1,10 +1,8 @@
 /// Content stream text extractor (`BT`/`ET`, `Tj`/`TJ`/`'`/`"`, `Td`/`TD`/`T*`/`Tm`).
 ///
 /// Emits content-stream-order text with `\n` line breaks and `\x0c` (form-feed) page
-/// terminators, matching `pdftotext -raw` for 7-bit ASCII single-byte fonts.
-/// Bytes `>= 0x80` are emitted verbatim (not transcoded to UTF-8), and Form XObject
-/// (`Do`) text is not extracted. Selecting a Type0, Type3, embedded or
-/// `/ToUnicode` font fails with `Error.Unsupported`.
+/// terminators, like `pdftotext -raw`. Strings are decoded to UTF-8 by the font that shows them
+/// (see `font.blood`). The text of a Form XObject comes where its `Do` draws it.
 namespace pdf
 
 @derive(Copy, Eq, Show)
@@ -28,12 +26,34 @@ priv enum TjItem {
     Kern(f64),
 }
 
-@derive(Copy)
 priv struct TextState {
     priv in_text: bool,
     priv has_on_line: bool,
     priv has_tm: bool,
     priv tm_y: f64,
+    /// Current font: an index into `TextFonts.fonts`.
+    priv font: u32,
+    /// Its size, 0 when set outside `BT..ET`, where numbers are not read.
+    priv size: f64,
+    priv char_space: f64,
+    priv word_space: f64,
+    /// Where the string or array operand being read starts.
+    priv operand_start: u64,
+    priv line: LineEnd,
+    /// Last name operand, which `Tf`, `gs` and `Do` read; `name_end` is 0 after any operator.
+    priv name_start: u64,
+    priv name_end: u64,
+    /// A Form XObject a `Do` just drew, to read before going on.
+    priv form: Option<ObjId>,
+}
+
+/// What `extract_all_text` decoded.
+@derive(Copy, Eq, Show)
+pub struct TextSummary {
+    /// Character codes shown by text operators.
+    pub codes: u64,
+    /// Codes whose font does not say what they mean. Each one is U+FFFD in the output.
+    pub undecoded: u64,
 }
 
 priv fn resolve_obj_with_num(data: [u8], mut doc: Doc, id: ObjId) -> (u32, ObjId) fails { Error } {
@@ -73,15 +93,19 @@ priv fn check_out_budget(out_len: u64, add: u64, max_out: u64) fails { Error } {
     }
 }
 
+/// Appends the text of `pages` to `out` as UTF-8. Check `TextSummary.undecoded` before trusting
+/// the text: a font without a usable `/ToUnicode` or encoding does not fail the call.
 pub fn extract_all_text(
     data: [u8],
     mut doc: Doc,
     pages: [PageInfo],
     mut out: std.bytes.Bytes,
-) fails { Error } {
+) -> TextSummary fails { Error } {
     extract_all_text_with_limits(data, mut doc, pages, mut out, MAX_DOC_TEXT_DECODE, MAX_DOC_TEXT_OUTPUT)?
 }
 
+/// `extract_all_text` with its own limits. `max_decode` bounds the content streams, and
+/// separately the font data read to decode them.
 pub fn extract_all_text_with_limits(
     data: [u8],
     mut doc: Doc,
@@ -89,10 +113,10 @@ pub fn extract_all_text_with_limits(
     mut out: std.bytes.Bytes,
     max_decode: u64,
     max_out: u64,
-) fails { Error } {
+) -> TextSummary fails { Error } {
     check_out_budget(out.len(), 0, max_out)?
     let remaining = max_decode
-    let res = TextResources {}
+    let fonts = new_text_fonts(max_decode)
     let ops: Vec<ContentOp> = Vec.with_capacity(16)
     let tj: Vec<TjItem> = Vec.with_capacity(32)
     let combined = std.bytes.Bytes.new()
@@ -106,7 +130,7 @@ pub fn extract_all_text_with_limits(
 
     for i in 0..pages.len() {
         let p = pages[i]
-        res.page = p.inh_resources
+        begin_page_fonts(mut fonts, p.inh_resources)
         let pid = get_obj(data, mut doc, p.obj_num)?
         let os = doc.objstm_pool.view_of()
         if dict_get(data, doc.arena, os, pid, "Contents") is .Some(cid) {
@@ -119,7 +143,7 @@ pub fn extract_all_text_with_limits(
                             fail .LimitExceeded { what: "cumulative decoded text stream size" }
                         }
                         remaining -= slen
-                        extract_page_text(data, mut doc, mut res, last_decoded.view_of(), mut out, mut ops, mut tj, max_out)?
+                        extract_stream_text(last_decoded.view_of(), data, mut doc, mut fonts, mut out, mut ops, mut tj, max_out)?
                     } else {
                         let cidx = cnum.to_u64()
                         if cnum != 0 && cidx < decoded_lens.len() && decoded_lens[cidx] != 0 {
@@ -140,9 +164,9 @@ pub fn extract_all_text_with_limits(
                             decoded_lens[cidx] = slen + 1
                         }
                         if is_raw {
-                            extract_page_text(data, mut doc, mut res, raw, mut out, mut ops, mut tj, max_out)?
+                            extract_stream_text(raw, data, mut doc, mut fonts, mut out, mut ops, mut tj, max_out)?
                         } else {
-                            extract_page_text(data, mut doc, mut res, dec_buf.view_of(), mut out, mut ops, mut tj, max_out)?
+                            extract_stream_text(dec_buf.view_of(), data, mut doc, mut fonts, mut out, mut ops, mut tj, max_out)?
                             if cnum != 0 {
                                 last_obj = cnum
                                 let tmp = last_decoded
@@ -231,13 +255,13 @@ pub fn extract_all_text_with_limits(
                                 }
                                 if is_raw {
                                     if m == 1u64 {
-                                        if slen > 0u64 { extract_page_text(data, mut doc, mut res, raw, mut out, mut ops, mut tj, max_out)? }
+                                        if slen > 0u64 { extract_stream_text(raw, data, mut doc, mut fonts, mut out, mut ops, mut tj, max_out)? }
                                         continue
                                     }
                                     combined.push_bytes(raw)
                                 } else {
                                     if m == 1u64 {
-                                        if slen > 0u64 { extract_page_text(data, mut doc, mut res, dec_buf.view_of(), mut out, mut ops, mut tj, max_out)? }
+                                        if slen > 0u64 { extract_stream_text(dec_buf.view_of(), data, mut doc, mut fonts, mut out, mut ops, mut tj, max_out)? }
                                     } else {
                                         combined.push_bytes(dec_buf.view_of())
                                     }
@@ -255,7 +279,7 @@ pub fn extract_all_text_with_limits(
                             }
                         }
                         if !combined.is_empty() {
-                            extract_page_text(data, mut doc, mut res, combined.view_of(), mut out, mut ops, mut tj, max_out)?
+                            extract_stream_text(combined.view_of(), data, mut doc, mut fonts, mut out, mut ops, mut tj, max_out)?
                         }
                     }
                 },
@@ -265,104 +289,14 @@ pub fn extract_all_text_with_limits(
         check_out_budget(out.len(), 1, max_out)?
         out.push_byte(12)
     }
+    TextSummary { codes: fonts.codes, undecoded: fonts.undecoded }
 }
 
-priv const MAX_TEXT_RESOURCE_LOOKUPS: u64 = 16_777_216
-priv const MAX_TEXT_RESOURCE_KEY_BYTES: u64 = 67_108_864
-priv const TEXT_RESOURCE_SEARCH_LIMIT: str = "text resource dictionary searches"
-priv const TEXT_RESOURCE_KEY_BYTES_LIMIT: str = "text resource dictionary key bytes"
-
-/// Font selection can recur for every glyph. Bound cumulative linear dictionary
-/// searches, indirect-reference hops, and equal-length compared key bytes
-/// independently of the stream byte budgets, including on shared resources.
-@derive(Copy)
-priv struct TextResources {
-    priv page: Option<ObjId> = .None,
-    priv remaining: u64 = MAX_TEXT_RESOURCE_LOOKUPS,
-    priv remaining_bytes: u64 = MAX_TEXT_RESOURCE_KEY_BYTES,
-}
-
-priv fn charge_text_searches(mut res: TextResources, cost: u64) fails { Error } {
-    if cost > res.remaining { fail .LimitExceeded { what: TEXT_RESOURCE_SEARCH_LIMIT } }
-    res.remaining -= cost
-}
-
-priv fn text_resolve(data: [u8], mut doc: Doc, mut res: TextResources, id: ObjId) -> Option<ObjId> fails { Error } {
-    resolve_existing_counted(data, mut doc, id, mut res.remaining, TEXT_RESOURCE_SEARCH_LIMIT)?
-}
-
-priv fn text_entry(data: [u8], mut doc: Doc, mut res: TextResources, dict: ObjId, key: [u8]) -> Option<ObjId> fails { Error } {
-    let .Dict { start, len } = arena_get(doc.arena, dict) else {
-        charge_text_searches(mut res, 1u64)?
-        return .None
-    }
-    let n = len.to_u64()
-    charge_text_searches(mut res, if n == 0u64 { 1u64 } else { n })?
-    let s = start.to_u64()
-    let total = doc.arena.entries.len()
-    if n == 0u64 || s > total || n > total - s { return .None }
-    let pool = doc.arena.pool.view_of()
-    let os = doc.objstm_pool.view_of()
-    let klen = key.len()
-    let found: Option<ObjId> = .None
-    for i in 0u64..n {
-        let e = doc.arena.entries[s + i]
-        if e.key.len == klen {
-            if klen > res.remaining_bytes {
-                fail .LimitExceeded { what: TEXT_RESOURCE_KEY_BYTES_LIMIT }
-            }
-            res.remaining_bytes -= klen
-            if span_eq(data, pool, os, e.key, key) {
-                found = .Some(e.val)
-                break
-            }
-        }
-    }
-    let .Some(id) = found else { return .None }
-    let .Some(value) = text_resolve(data, mut doc, mut res, id)? else { return .None }
-    if arena_get(doc.arena, value) is .Null { return .None }
-    .Some(value)
-}
-
-/// Reject at selection, before either the fast literal paths or the general
-/// string decoder can copy character codes. A font can also be set by `gs`.
-priv fn check_text_font(data: [u8], mut doc: Doc, mut res: TextResources, name: [u8], via_gs: bool) fails { Error } {
-    let .Some(page) = res.page else { return }
-    let .Some(resources) = text_resolve(data, mut doc, mut res, page)? else { return }
-    let category = if via_gs { "ExtGState" } else { "Font" }
-    let .Some(table) = text_entry(data, mut doc, mut res, resources, category)? else { return }
-    let .Some(entry) = text_entry(data, mut doc, mut res, table, name)? else { return }
-    let font = entry
-    if via_gs {
-        let .Some(arr) = text_entry(data, mut doc, mut res, font, "Font")? else { return }
-        let .Array { start, len } = arena_get(doc.arena, arr) else { fail .Unsupported { what: "graphics state /Font" } }
-        if len != 2 { fail .Unsupported { what: "graphics state /Font" } }
-        let id = doc.arena.items[start.to_u64()]
-        let .Some(selected) = text_resolve(data, mut doc, mut res, id)? else { return }
-        font = selected
-    }
-    if text_entry(data, mut doc, mut res, font, "Subtype")? is .Some(subtype) {
-        let os = doc.objstm_pool.view_of()
-        if obj_is_name(data, doc.arena, os, subtype, "Type0") || obj_is_name(data, doc.arena, os, subtype, "Type3") {
-            fail .Unsupported { what: "Type0 or Type3 font text extraction" }
-        }
-    }
-    if text_entry(data, mut doc, mut res, font, "ToUnicode")? is .Some(_) {
-        fail .Unsupported { what: "font text extraction with /ToUnicode" }
-    }
-    if text_entry(data, mut doc, mut res, font, "FontDescriptor")? is .Some(descriptor) {
-        for key in ["FontFile", "FontFile2", "FontFile3"] {
-            if text_entry(data, mut doc, mut res, descriptor, key)? is .Some(_) {
-                fail .Unsupported { what: "embedded font text extraction" }
-            }
-        }
-    }
-}
-
-/// Skip whitespace, numbers and non-`B*` operators outside `BT..ET`.
-/// Leave names for the font check: `gs` and `Tf` can precede `BT`.
+/// Skips plain whitespace, numbers, names, and non-`B*` operators outside `BT..ET`, applying the
+/// ones that change the font. Stops at `BT`/`BI`, comments, delimiters, or malformed numbers for
+/// the full lexer.
 @overflow(wrap)
-priv fn skip_non_text(stream: [u8], p0: u64, slen: u64) -> u64 {
+priv fn skip_non_text(stream: [u8], p0: u64, slen: u64, data: [u8], mut doc: Doc, mut fonts: TextFonts, mut st: TextState) -> u64 fails { Error } {
     let p = p0
     while p < slen {
         let b = stream[p]
@@ -375,18 +309,87 @@ priv fn skip_non_text(stream: [u8], p0: u64, slen: u64) -> u64 {
             if q > d0 && (q == slen || CHAR_CLASS[stream[q].to_u64()] != 0u8) && !(q == d0 + 1u64 && stream[d0] == '.') { p = q; continue }
             break
         }
-        if b != '.' && b != 'B' && CHAR_CLASS[b.to_u64()] == 0u8 {
-            p += 1u64; while p < slen && CHAR_CLASS[stream[p].to_u64()] == 0u8 { p += 1u64 }; continue
+        if b == '/' || (b != '.' && b != 'B' && CHAR_CLASS[b.to_u64()] == 0u8) {
+            let start = p
+            p += 1u64; while p < slen && CHAR_CLASS[stream[p].to_u64()] == 0u8 { p += 1u64 }
+            if b == '/' { st.name_start = start + 1u64; st.name_end = p }
+            else {
+                if p - start <= 2u64 { apply_state_op(stream, start, p - start, data, mut doc, mut fonts, mut st)? }
+                st.name_end = 0u64
+                if st.form is .Some(_) { break }
+            }
+            continue
         }
         break
     }
     p
 }
 
+/// Most Form XObjects drawn inside each other.
+priv const MAX_FORM_DEPTH: u64 = 16
+
+/// Applies `q`, `Q`, `Tf` and `gs`, which are legal both inside and outside `BT..ET`, and notes
+/// the form of a `Do`.
+@inline
+priv fn apply_state_op(stream: [u8], at: u64, n: u64, data: [u8], mut doc: Doc, mut fonts: TextFonts, mut st: TextState) fails { Error } {
+    let c0 = stream[at]
+    if n == 1 {
+        if c0 == 'q' { save_font(mut fonts, st.font, st.size) }
+        else if c0 == 'Q' && restore_font(mut fonts) is .Some(state) { st.font = state.0; st.size = state.1 }
+        // `/Contents` streams must split between tokens. Never lose a font change without an error.
+        else if (c0 == 'T' || c0 == 'g') && st.name_end != 0 { fail .Syntax { at, msg: "incomplete font or graphics state operator" } }
+        return
+    }
+    if n != 2 { return }
+    let c1 = stream[at + 1]
+    let selects = (c0 == 'T' && c1 == 'f') || (c0 == 'g' && c1 == 's')
+    if !selects && !(c0 == 'D' && c1 == 'o') { return }
+    if st.name_end == 0 {
+        if selects && st.in_text && fonts.resources.page is .Some(_) { fail .Syntax { at, msg: "missing font or graphics state name" } }
+        return
+    }
+    let name = stream[st.name_start..st.name_end]
+    if c0 == 'T' {
+        st.font = select_font(data, mut doc, mut fonts, name)?
+        st.size = 0.0
+    } else if c0 == 'g' {
+        if select_state_font(data, mut doc, mut fonts, name)? is .Some(state) { st.font = state.0; st.size = state.1 }
+    } else {
+        st.form = find_resource(data, mut doc, mut fonts, "XObject", name)?
+    }
+}
+
+/// Appends the text of XObject `id` when it is a form. Its own `/Resources` hide those of the page.
+priv fn extract_form_text(id: ObjId, data: [u8], mut doc: Doc, mut fonts: TextFonts, mut out: std.bytes.Bytes, max_out: u64) fails { Error } {
+    let .Stream { dict, data_src: .Main, data_start, data_len } = arena_get(doc.arena, id) else { return }
+    let .Some(subtype) = text_entry(data, mut doc, mut fonts.resources, dict, "Subtype")? else { return }
+    if !is_name(data, doc, subtype, "Form") { return }
+    if fonts.form_depth >= MAX_FORM_DEPTH { fail .DepthLimitExceeded }
+    let limit = std.num.min(MAX_STREAM_DECODE, fonts.form_left)
+    let stream = decode_stream_with_dict(data, doc.arena, doc.objstm_pool.view_of(), dict, data[data_start..(data_start + data_len)], limit)?
+    fonts.form_left -= std.num.min(stream.len() + 1, fonts.form_left)
+    let page = fonts.page
+    let resources = fonts.resources.page
+    let saved = std.mem.take(mut fonts.saved)
+    let unsaved = fonts.unsaved
+    if text_entry(data, mut doc, mut fonts.resources, dict, "Resources")? is .Some(own) { begin_page_fonts(mut fonts, .Some(own)) }
+    fonts.form_depth += 1
+    let ops: Vec<ContentOp> = []
+    let tj: Vec<TjItem> = []
+    extract_stream_text(stream, data, mut doc, mut fonts, mut out, mut ops, mut tj, max_out)?
+    fonts.form_depth -= 1
+    fonts.page = page
+    fonts.resources.page = resources
+    fonts.saved = move saved
+    fonts.unsaved = unsaved
+}
+
 /// Fast-paths a plain `[ (lit) int_kern ... ] TJ` array inside `BT..ET` using a 256-byte staging
-/// buffer. Leaves `out` untouched and returns `false` on escapes, floats, nesting, overflow, or non-`TJ`.
+/// buffer. Leaves `out` untouched and returns `false` on escapes, floats, nesting, overflow, non-`TJ`,
+/// or bytes the font does not show as printable ASCII.
 @overflow(wrap)
-priv fn try_emit_tj_fast(stream: [u8], p0: u64, slen: u64, mut out: std.bytes.Bytes, max_out: u64, has_on_line: bool) -> (bool, u64, bool) {
+priv fn try_emit_tj_fast(stream: [u8], p0: u64, slen: u64, mut out: std.bytes.Bytes, max_out: u64, has_on_line: bool, mut codes: u64) -> (bool, u64, bool) {
+    let spaces: u64 = 0u64
     let tbuf: [u8; 256] = [0u8; 256]; let ti: u64 = 0u64; let p = p0 + 1u64; let on_line = has_on_line
     while p < slen {
         let b = stream[p]
@@ -401,12 +404,13 @@ priv fn try_emit_tj_fast(stream: [u8], p0: u64, slen: u64, mut out: std.bytes.By
             let d0 = q; let safe = if slen - q > 18u64 { q + 18u64 } else { slen }; let acc: u64 = 0u64
             while q < safe && (stream[q] - 48u8) < 10u8 { acc = acc * 10u64 + (stream[q] - 48u8).to_u64(); q += 1u64 }
             if q == d0 || (q < slen && is_pdf_regular(stream[q])) { return (false, p0, has_on_line) }
-            if neg && acc >= 180u64 && on_line { if ti >= 256u64 { return (false, p0, has_on_line) }; tbuf[ti] = ' '; ti += 1u64 }
+            if neg && acc >= 180u64 && on_line { if ti >= 256u64 { return (false, p0, has_on_line) }; tbuf[ti] = ' '; ti += 1u64; spaces += 1u64 }
             p = q
         } else if b == ']' {
             let q = if p + 1u64 < slen && stream[p + 1u64] == ' ' { p + 2u64 } else { p + 1u64 }
-            if q + 2u64 <= slen && stream[q] == 'T' && stream[q + 1u64] == 'J' && (q + 2u64 == slen || !is_pdf_regular(stream[q + 2u64])) && ti <= max_out - out.len() {
+            if q + 2u64 <= slen && stream[q] == 'T' && stream[q + 1u64] == 'J' && (q + 2u64 == slen || !is_pdf_regular(stream[q + 2u64])) && ti <= max_out - out.len() && find_non_ascii(tbuf[..ti], 0) == ti {
                 if ti > 0u64 { out.push_bytes(tbuf[..ti]) }
+                codes += ti - spaces
                 return (true, q + 2u64, on_line)
             }
             return (false, p0, has_on_line)
@@ -415,34 +419,12 @@ priv fn try_emit_tj_fast(stream: [u8], p0: u64, slen: u64, mut out: std.bytes.By
     (false, p0, has_on_line)
 }
 
-@inline(always)
-priv fn maybe_skip_non_text(
-    stream: [u8],
-    p: u64,
-    slen: u64,
-    in_text: bool,
-    resource_name: Option<(u64, u64)>,
-) -> u64 {
-    if !in_text && resource_name is .None { skip_non_text(stream, p, slen) } else { p }
-}
-
-@inline(always)
-priv fn clear_op_state(
-    mut ops: Vec<ContentOp>,
-    mut tj: Vec<TjItem>,
-    mut in_top_arr: bool,
-    mut arr_start: u64,
-    mut resource_name: Option<(u64, u64)>,
-) {
-    ops.clear(); tj.clear(); in_top_arr = false; arr_start = 0u64; resource_name = .None
-}
-
 @overflow(wrap)
-priv fn extract_page_text(
+priv fn extract_stream_text(
+    stream: [u8],
     data: [u8],
     mut doc: Doc,
-    mut res: TextResources,
-    stream: [u8],
+    mut fonts: TextFonts,
     mut out: std.bytes.Bytes,
     mut ops: Vec<ContentOp>,
     mut tj: Vec<TjItem>,
@@ -450,14 +432,19 @@ priv fn extract_page_text(
 ) fails { Error } {
     check_out_budget(out.len(), 0, max_out)?
     ops.clear(); tj.clear()
+    fonts.saved.clear(); fonts.unsaved = 0
     let lex = Lexer.new(0, stream.len())
-    let resource_name: Option<(u64, u64)> = .None
-    let name = std.bytes.Bytes.new()
-    let st = TextState { in_text: false, has_on_line: false, has_tm: false, tm_y: 0.0 }
+    let st = TextState { in_text: false, has_on_line: false, has_tm: false, tm_y: 0.0, font: NO_FONT, size: 0.0, char_space: 0.0, word_space: 0.0, operand_start: 0, line: LINE_START, name_start: 0, name_end: 0, form: .None }
     let arr_depth: u64 = 0; let arr_start: u64 = 0; let in_top_arr: bool = false
     let dict_depth: u64 = 0; let open_kinds: [u8; 128] = [0u8; 128]; let open_len: u64 = 0
-    let slen = stream.len(); let p: u64 = maybe_skip_non_text(stream, 0u64, slen, st.in_text, resource_name)
+    let slen = stream.len(); let p: u64 = skip_non_text(stream, 0u64, slen, data, mut doc, mut fonts, mut st)?
     while true {
+        if st.form is .Some(id) {
+            st.form = .None
+            extract_form_text(id, data, mut doc, mut fonts, mut out, max_out)?
+            if !st.in_text { p = skip_non_text(stream, p, slen, data, mut doc, mut fonts, mut st)? }
+            continue
+        }
         if dict_depth == 0u64 && arr_depth <= 1u64 {
             p = skip_ws_at(stream, p, slen)
             if p >= slen { break }
@@ -471,14 +458,15 @@ priv fn extract_page_text(
                         else {
                             let q = if p < slen && stream[p] == ' ' { p + 1u64 } else { p }
                             if q + 2u64 <= slen && stream[q] == 'T' && stream[q + 1u64] == 'j' && (q + 2u64 == slen || !is_pdf_regular(stream[q + 2u64])) {
-                                check_out_budget(out.len(), e - s, max_out)?
-                                out.push_bytes(stream[s..e])
+                                push_codes(mut out, mut fonts, st.font, stream[s..e], max_out)?
+                                note_shown(mut st.line, stream, data, mut doc, mut fonts, shown_text(st, s - 1u64, q))?
                                 if e > s { st.has_on_line = true }
-                                clear_op_state(mut ops, mut tj, mut in_top_arr, mut arr_start, mut resource_name)
+                                st.name_end = 0u64
+                                ops.clear(); tj.clear(); in_top_arr = false; arr_start = 0u64
                                 p = q + 2u64
                             } else { ops.push(.Str { kind: .LitRaw, start: s, end: e }) }
                         }
-                    } else if arr_depth == 0u64 { p = maybe_skip_non_text(stream, p, slen, st.in_text, resource_name) }
+                    } else if arr_depth == 0u64 { p = skip_non_text(stream, p, slen, data, mut doc, mut fonts, mut st)? }
                     continue
                 }
                 let ltok = lex_lit_str_from(stream, p, e, slen, mut lex)?
@@ -490,26 +478,28 @@ priv fn extract_page_text(
                 }
                 continue
             } else if b == '/' {
-                let start = p + 1
-                p = start
+                p += 1u64
+                st.name_start = p
                 while p < slen && is_pdf_regular(stream[p]) { p += 1u64 }
-                if arr_depth == 0 && res.page is .Some(_) { resource_name = .Some((start, p)) }
+                st.name_end = p
                 if st.in_text && arr_depth == 0u64 { ops.push(.Other) }
                 continue
             } else if b == '[' && arr_depth == 0u64 && open_len < 128u64 {
-                if st.in_text {
-                    let (ok, np, nol) = try_emit_tj_fast(stream, p, slen, mut out, max_out, st.has_on_line)
+                if st.in_text && shows_ascii(fonts, st.font) {
+                    let (ok, np, nol) = try_emit_tj_fast(stream, p, slen, mut out, max_out, st.has_on_line, mut fonts.codes)
                     if ok {
+                        note_shown(mut st.line, stream, data, mut doc, mut fonts, shown_text(st, p, np - 2u64))?
                         st.has_on_line = nol
-                        clear_op_state(mut ops, mut tj, mut in_top_arr, mut arr_start, mut resource_name)
+                        st.name_end = 0u64
+                        ops.clear(); tj.clear(); in_top_arr = false; arr_start = 0u64
                         p = np; continue
                     }
                 }
                 arr_depth = 1u64; open_kinds[open_len] = 0u8; open_len += 1u64
-                arr_start = tj.len(); in_top_arr = true; p += 1u64; continue
+                arr_start = tj.len(); in_top_arr = true; st.operand_start = p; p += 1u64; continue
             } else if b == ']' && arr_depth == 1u64 && open_len > 0u64 && open_kinds[open_len - 1u64] == 0u8 {
                 if in_top_arr && st.in_text && tj.len() >= arr_start { ops.push(.Array { start: arr_start, len: tj.len() - arr_start }) }
-                in_top_arr = false; arr_start = 0u64; arr_depth = 0u64; open_len -= 1u64; p = maybe_skip_non_text(stream, p + 1u64, slen, st.in_text, resource_name); continue
+                in_top_arr = false; arr_start = 0u64; arr_depth = 0u64; open_len -= 1u64; p = if !st.in_text { skip_non_text(stream, p + 1u64, slen, data, mut doc, mut fonts, mut st)? } else { p + 1u64 }; continue
             } else if (b - 48u8) < 10u8 || b == '-' || b == '+' {
                 let nstart = p; let neg = b == '-'; let q = if neg || b == '+' { p + 1u64 } else { p }
                 let dstart = q; let safe = if slen - q > 18u64 { q + 18u64 } else { slen }; let acc: u64 = 0u64
@@ -537,34 +527,20 @@ priv fn extract_page_text(
                 while q < slen && is_pdf_regular(stream[q]) { q += 1u64 }
                 let kl = q - p
                 if arr_depth == 0u64 && !(kl == 2u64 && b == 'B' && stream[p + 1u64] == 'I') {
-                    if res.page is .Some(_) {
-                        // Contents streams must split at token boundaries. Don't
-                        // silently lose a font change on a broken name or Tf.
-                        if kl == 1 && (b == 'T' || b == 'g') && resource_name is .Some(_) {
-                            fail .Syntax { at: p, msg: "incomplete font or graphics state operator" }
-                        }
-                        let via_gs = kl == 2 && b == 'g' && stream[p + 1] == 's'
-                        if via_gs || (kl == 2 && b == 'T' && stream[p + 1] == 'f') {
-                            let .Some((start, end)) = resource_name else {
-                                fail .Syntax { at: p, msg: "missing font or graphics state name" }
-                            }
-                            name.clear()
-                            decode_name_into(stream, start, end, mut name)?
-                            check_text_font(data, mut doc, mut res, name.view_of(), via_gs)?
-                        }
-                    }
-                    resource_name = .None
                     if !st.in_text {
-                        if kl == 2u64 && b == 'B' && stream[p + 1u64] == 'T' { st = TextState { in_text: true, has_on_line: false, has_tm: false, tm_y: 0.0 } }
+                        if kl == 2u64 && b == 'B' && stream[p + 1u64] == 'T' { st = TextState { in_text: true, has_on_line: false, has_tm: false, tm_y: 0.0, line: LINE_START, ..st } }
+                        else if kl <= 2u64 { apply_state_op(stream, p, kl, data, mut doc, mut fonts, mut st)? }
                     } else {
                         if kl == 2u64 && b == 'T' && stream[p + 1u64] == '*' {
+                            st.line = LINE_START
                             if st.has_on_line { push_out_byte(mut out, '\n', max_out)?; st.has_on_line = false }
                         } else {
-                            dispatch_text_op(stream, p, kl, ops.view_of(), tj.view_of(), mut st, mut out, max_out)?
+                            dispatch_text_op(stream, p, kl, data, mut doc, mut fonts, ops.view_of(), tj.view_of(), mut st, mut out, max_out)?
                         }
-                        clear_op_state(mut ops, mut tj, mut in_top_arr, mut arr_start, mut resource_name)
+                        ops.clear(); tj.clear(); in_top_arr = false; arr_start = 0u64
                     }
-                    p = maybe_skip_non_text(stream, q, slen, st.in_text, resource_name); continue
+                    st.name_end = 0u64
+                    p = if !st.in_text && st.form is .None { skip_non_text(stream, q, slen, data, mut doc, mut fonts, mut st)? } else { q }; continue
                 }
                 if arr_depth == 1u64 { p = q; continue }
             }
@@ -597,6 +573,7 @@ priv fn extract_page_text(
                 if dict_depth == 0 && arr_depth == 1 {
                     arr_start = tj.len()
                     in_top_arr = true
+                    st.operand_start = tok.tok_start
                 }
             },
             .RBracket => {
@@ -651,36 +628,48 @@ priv fn extract_page_text(
                 }
             },
             .Name { .. } => {
+                if dict_depth == 0 && arr_depth == 0 { st.name_start = tok.start; st.name_end = tok.end }
                 if dict_depth == 0 && arr_depth == 0 && st.in_text {
                     ops.push(.Other)
                 }
             },
             .Kw => {
                 if dict_depth > 0 || arr_depth > 0 { continue }
-                resource_name = .None
                 let n = tok.end - tok.start
                 if n == 2 && stream[tok.start] == 'B' && stream[tok.start + 1] == 'I' {
                     skip_inline_image(stream, mut lex)?
-                    clear_op_state(mut ops, mut tj, mut in_top_arr, mut arr_start, mut resource_name)
-                    p = maybe_skip_non_text(stream, lex.pos, slen, st.in_text, resource_name)
+                    st.name_end = 0
+                    p = if !st.in_text { skip_non_text(stream, lex.pos, slen, data, mut doc, mut fonts, mut st)? } else { lex.pos }
+                    ops.clear()
+                    tj.clear()
+                    in_top_arr = false
+                    arr_start = 0
                     continue
                 }
                 if !st.in_text {
                     if n == 2 && stream[tok.start] == 'B' && stream[tok.start + 1] == 'T' {
-                        st.in_text = true; st.has_on_line = false; st.has_tm = false; st.tm_y = 0.0
+                        st.in_text = true; st.has_on_line = false; st.has_tm = false; st.tm_y = 0.0; st.line = LINE_START
+                    } else if n <= 2 {
+                        apply_state_op(stream, tok.start, n, data, mut doc, mut fonts, mut st)?
                     }
                 } else {
-                    dispatch_text_op(stream, tok.start, n, ops.view_of(), tj.view_of(), mut st, mut out, max_out)?
-                    clear_op_state(mut ops, mut tj, mut in_top_arr, mut arr_start, mut resource_name)
+                    dispatch_text_op(stream, tok.start, n, data, mut doc, mut fonts, ops.view_of(), tj.view_of(), mut st, mut out, max_out)?
+                    ops.clear(); tj.clear(); in_top_arr = false; arr_start = 0
                 }
+                st.name_end = 0
             },
         }
-        if dict_depth == 0u64 && arr_depth == 0u64 { p = maybe_skip_non_text(stream, p, slen, st.in_text, resource_name) }
+        if !st.in_text && st.form is .None && dict_depth == 0u64 && arr_depth == 0u64 { p = skip_non_text(stream, p, slen, data, mut doc, mut fonts, mut st)? }
     }
     if st.has_on_line {
         check_out_budget(out.len(), 1, max_out)?
         out.push_byte('\n')
     }
+}
+
+/// The last operand, if it is a number.
+priv fn top_number(ops: [ContentOp]) -> Option<f64> {
+    if ops.len() > 0 && ops[ops.len() - 1] is .Num(n) { .Some(n) } else { .None }
 }
 
 @inline(always)
@@ -697,39 +686,27 @@ priv fn push_out_byte(mut out: std.bytes.Bytes, b: u8, max_out: u64) fails { Err
 }
 
 @inline
-priv fn emit_str_slice(stream: [u8], kind: StrKind, start: u64, end: u64, mut out: std.bytes.Bytes, max_out: u64) fails { Error } {
-    match kind {
-        .LitRaw => {
-            check_out_budget(out.len(), end - start, max_out)?
-            out.push_bytes(stream[start..end])
-        },
-        .LitEsc => {
-            if start > end || end > stream.len() { fail .UnexpectedEof { at: end } }
-            check_out_budget(out.len(), 0, max_out)?
-            if end - start <= max_out - out.len() {
-                decode_lit_str_into(stream, start, end, mut out)?
-            } else {
-                decode_lit_into_bounded(stream, start, end, mut out, max_out)?
-            }
-        },
-        .Hex => {
-            if start > end || end > stream.len() { fail .UnexpectedEof { at: end } }
-            check_out_budget(out.len(), 0, max_out)?
-            let raw_len = end - start
-            let max_dec = raw_len / 2 + (raw_len & 1)
-            if max_dec <= max_out - out.len() {
-                decode_hex_str_into(stream, start, end, mut out)?
-            } else {
-                decode_hex_into_bounded(stream, start, end, mut out, max_out, false)?
-            }
-        },
-    }
+priv fn emit_str_slice(stream: [u8], kind: StrKind, start: u64, end: u64, mut fonts: TextFonts, font: u32, mut out: std.bytes.Bytes, max_out: u64) fails { Error } {
+    if kind is .LitRaw { push_codes(mut out, mut fonts, font, stream[start..end], max_out)?; return }
+    if start > end || end > stream.len() { fail .UnexpectedEof { at: end } }
+    let codes = std.mem.replace(mut fonts.scratch, std.bytes.Bytes.new())
+    codes.clear()
+    if kind is .LitEsc { decode_lit_str_into(stream, start, end, mut codes)? } else { decode_hex_str_into(stream, start, end, mut codes)? }
+    push_codes(mut out, mut fonts, font, codes.view_of(), max_out)?
+    fonts.scratch = move codes
 }
 
-priv fn show_top_str(stream: [u8], ops: [ContentOp], min_ops: u64, mut st: TextState, mut out: std.bytes.Bytes, max_out: u64) fails { Error } {
+/// Text in the current font whose operands are `stream[start..end]`.
+@inline
+priv fn shown_text(st: TextState, start: u64, end: u64) -> ShownText {
+    ShownText { start, end, font: st.font, size: st.size, char_space: st.char_space, word_space: st.word_space }
+}
+
+priv fn show_top_str(stream: [u8], at: u64, data: [u8], mut doc: Doc, ops: [ContentOp], min_ops: u64, mut st: TextState, mut fonts: TextFonts, mut out: std.bytes.Bytes, max_out: u64) fails { Error } {
     if ops.len() >= min_ops && ops[ops.len() - 1] is .Str { kind, start, end } {
         let before = out.len()
-        emit_str_slice(stream, kind, start, end, mut out, max_out)?
+        emit_str_slice(stream, kind, start, end, mut fonts, st.font, mut out, max_out)?
+        note_shown(mut st.line, stream, data, mut doc, mut fonts, shown_text(st, start - 1, at))?
         if out.len() > before { st.has_on_line = true }
     }
 }
@@ -739,6 +716,9 @@ priv fn dispatch_text_op(
     stream: [u8],
     at: u64,
     n: u64,
+    data: [u8],
+    mut doc: Doc,
+    mut fonts: TextFonts,
     ops: [ContentOp],
     tj: [TjItem],
     mut st: TextState,
@@ -752,7 +732,10 @@ priv fn dispatch_text_op(
                 push_out_byte(mut out, '\n', max_out)?
                 st.has_on_line = false
             }
-            show_top_str(stream, ops, if c0 == '"' { 3 } else { 1 }, mut st, mut out, max_out)?
+            st.line = LINE_START
+            show_top_str(stream, at, data, mut doc, ops, if c0 == '"' { 3 } else { 1 }, mut st, mut fonts, mut out, max_out)?
+        } else {
+            apply_state_op(stream, at, n, data, mut doc, mut fonts, mut st)?
         }
         return
     }
@@ -760,7 +743,7 @@ priv fn dispatch_text_op(
     let c1 = stream[at + 1]
     if c0 == 'T' {
         if c1 == 'j' {
-            show_top_str(stream, ops, 1, mut st, mut out, max_out)?
+            show_top_str(stream, at, data, mut doc, ops, 1, mut st, mut fonts, mut out, max_out)?
         } else if c1 == 'J' {
             if ops.len() >= 1 {
                 if ops[ops.len() - 1] is .Array { start, len } {
@@ -768,7 +751,7 @@ priv fn dispatch_text_op(
                         match tj[i] {
                             .Str { kind, start: ss, end: se } => {
                                 let before = out.len()
-                                emit_str_slice(stream, kind, ss, se, mut out, max_out)?
+                                emit_str_slice(stream, kind, ss, se, mut fonts, st.font, mut out, max_out)?
                                 if out.len() > before { st.has_on_line = true }
                             },
                             .Kern(k) => {
@@ -778,17 +761,26 @@ priv fn dispatch_text_op(
                             },
                         }
                     }
+                    note_shown(mut st.line, stream, data, mut doc, mut fonts, shown_text(st, st.operand_start, at))?
                 }
             }
+        } else if c1 == 'f' {
+            apply_state_op(stream, at, n, data, mut doc, mut fonts, mut st)?
+            st.size = top_number(ops) ?? 0.0
+        } else if c1 == 'c' {
+            st.char_space = top_number(ops) ?? 0.0
+        } else if c1 == 'w' {
+            st.word_space = top_number(ops) ?? 0.0
         } else if c1 == 'd' || c1 == 'D' {
             if ops.len() >= 2 {
                 if ops[ops.len() - 2] is .Num(tx) && ops[ops.len() - 1] is .Num(ty) {
                     if f64_abs(ty) > 0.1 {
+                        st.line = LINE_START
                         if st.has_on_line {
                             push_out_byte(mut out, '\n', max_out)?
                             st.has_on_line = false
                         }
-                    } else if tx > 0.5 && st.has_on_line && out.len() > 0 {
+                    } else if (move_along_line(mut st.line, stream, data, mut doc, mut fonts, tx, st.size)? ?? (tx > 0.5)) && st.has_on_line && out.len() > 0 {
                         let last = out.byte(out.len() - 1)
                         if last != ' ' && last != '\n' {
                             push_out_byte(mut out, ' ', max_out)?
@@ -797,6 +789,7 @@ priv fn dispatch_text_op(
                 }
             }
         } else if c1 == '*' {
+            st.line = LINE_START
             if st.has_on_line {
                 push_out_byte(mut out, '\n', max_out)?
                 st.has_on_line = false
@@ -804,6 +797,7 @@ priv fn dispatch_text_op(
         } else if c1 == 'm' {
             if ops.len() >= 6 {
                 if ops[ops.len() - 1] is .Num(f) {
+                    st.line = LINE_START
                     if st.has_tm && f64_abs(f - st.tm_y) > 0.5 && st.has_on_line {
                         push_out_byte(mut out, '\n', max_out)?
                         st.has_on_line = false

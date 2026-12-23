@@ -3,12 +3,6 @@
 /// malformed-PDF negative controls.
 namespace pdf
 
-priv fn extract_stream_text(stream: [u8], mut out: std.bytes.Bytes, mut ops: Vec<ContentOp>, mut tj: Vec<TjItem>, max_out: u64) fails { Error } {
-    let doc = empty_doc(0)
-    let res = TextResources {}
-    extract_page_text("", mut doc, mut res, stream, mut out, mut ops, mut tj, max_out)?
-}
-
 priv fn build_mini_pdf_inner(objs: [str], stream_dict_extra: str, stream_bytes: Option<[u8]>, root_num: u64) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_str("%PDF-1.4\n")
@@ -303,7 +297,7 @@ test "split replaces cross-page Link Dest to unselected page with null without p
     assert err == ""
 }
 
-test "extract_all_text rejects Type0 character codes even with a ToUnicode map" {
+test "extract_all_text decodes Type0 character codes with a ToUnicode map" {
     let cmap = "1 begincodespacerange <0000> <FFFF> endcodespacerange 3 beginbfchar <0001> <0050> <0002> <0065> <0003> <00E9> endbfchar"
     let pdf = build_mini_pdf_with_stream([
         "<< /Type /Catalog /Pages 2 0 R >>",
@@ -316,8 +310,8 @@ test "extract_all_text rejects Type0 character codes even with a ToUnicode map" 
     let doc = parse_doc(pdf)?
     let pages = collect_pages(pdf, mut doc)?
     let out = std.bytes.Bytes.new()
-    assert (try extract_all_text(pdf, mut doc, pages, mut out)) is .Err(.Unsupported { .. })
-    assert out.is_empty()
+    extract_all_text(pdf, mut doc, pages, mut out)?
+    assert std.bytes.eq(out.view_of(), "Pe\u{e9}\n\x0c")
 }
 
 test "text extraction checks selected fonts in inherited resources across content streams" {
@@ -334,8 +328,9 @@ test "text extraction checks selected fonts in inherited resources across conten
     let doc = parse_doc(pdf)?
     let pages = collect_pages(pdf, mut doc)?
     let out = std.bytes.Bytes.new()
-    assert (try extract_all_text_with_limits(pdf, mut doc, pages, mut out, 1024, 1024)) is .Err(.Unsupported { .. })
-    assert std.bytes.eq(out.view_of(), "A")
+    let text = extract_all_text_with_limits(pdf, mut doc, pages, mut out, 1024, 1024)?
+    assert text.codes == 2 && text.undecoded == 1
+    assert std.bytes.eq(out.view_of(), "A\u{fffd}\n\x0c")
 }
 
 test "text extraction ignores unused fonts and names in strings" {
@@ -356,15 +351,15 @@ test "text extraction checks embedded fonts selected by a graphics state outside
         "<< /Type /Catalog /Pages 2 0 R >>",
         "<< /Type /Pages /Count 1 /MediaBox [0 0 100 100] /Kids [3 0 R] >>",
         "<< /Type /Page /Parent 2 0 R /Resources << /ExtGState << /GS << /Font [4 0 R 12] >> >> >> /Contents 7 0 R >>",
-        "<< /Subtype /TrueType /FontDescriptor 5 0 R >>",
+        "<< /Subtype /TrueType /Encoding << /Differences [88 /eacute] >> /FontDescriptor 5 0 R >>",
         "<< /Type /FontDescriptor /FontFile2 6 0 R >>",
         "<< /Length 0 >>\nstream\n\nendstream",
     ], "", "q /GS gs BT (XX) Tj ET Q", 1)
     let doc = parse_doc(pdf)?
     let pages = collect_pages(pdf, mut doc)?
     let out = std.bytes.Bytes.new()
-    assert (try extract_all_text(pdf, mut doc, pages, mut out)) is .Err(.Unsupported { .. })
-    assert out.is_empty()
+    extract_all_text(pdf, mut doc, pages, mut out)?
+    assert std.bytes.eq(out.view_of(), "\u{e9}\u{e9}\n\x0c")
 }
 
 test "text extraction rejects malformed font selections split inside a token" {
@@ -383,23 +378,29 @@ test "text extraction rejects malformed font selections split inside a token" {
     }
 }
 
-test "null and dangling text resources are absent without allocating per selection" {
+/// Objects that one more extraction adds, with `selections` in the content stream.
+priv fn arena_growth(selections: str) -> u64 fails { Error } {
     let pdf = build_mini_pdf_with_stream([
         "<< /Type /Catalog /Pages 2 0 R >>",
         "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
         "<< /Type /Page /Parent 2 0 R /Resources << /ExtGState 999 0 R /Font << /A 4 0 R >> >> /Contents 6 0 R >>",
         "<< /Subtype /Type1 /BaseFont /Helvetica /ToUnicode null /FontDescriptor << /FontFile 5 0 R >> >>",
         "null",
-    ], "", "/G gs /G gs BT /A 12 Tf (ok) Tj ET", 1)
+    ], "", "BT $selections (ok) Tj ET", 1)
     let doc = parse_doc(pdf)?
     let pages = collect_pages(pdf, mut doc)?
     let out = std.bytes.Bytes.new()
     extract_all_text(pdf, mut doc, pages, mut out)?
-    let mark = arena_mark(doc.arena)
+    let before = doc.arena.objs.len()
     out.clear()
     extract_all_text(pdf, mut doc, pages, mut out)?
-    assert arena_mark(doc.arena) == mark
     assert std.bytes.eq(out.view_of(), "ok\n\x0c")
+    doc.arena.objs.len() - before
+}
+
+test "null and dangling text resources are absent without allocating per selection" {
+    let once = arena_growth("/G gs /A 12 Tf")?
+    assert arena_growth("/G gs /A 12 Tf /G gs /Gone gs /A 12 Tf /Gone 9 Tf /A 12 Tf")? == once
 }
 
 test "extract_all_text rejects shared Flate bomb in Contents array exceeding decode budget" {
@@ -534,7 +535,7 @@ priv fn run_text_ops_check() fails { Error } {
     let out = std.bytes.Bytes.new()
     let ops: Vec<ContentOp> = []
     let tj: Vec<TjItem> = []
-    extract_stream_text(stream, mut out, mut ops, mut tj, MAX_DOC_TEXT_OUTPUT)?
+    extract_fontless_text(stream, mut out, mut ops, mut tj, MAX_DOC_TEXT_OUTPUT)?
     assert std.bytes.eq(out.view_of(), "Hello World!\nLine2\nLine3\nLine4\nLine5\n")
 }
 
@@ -697,23 +698,23 @@ test "text extractor guards empty output before Td and mismatched bracket or dic
     let ops: Vec<ContentOp> = []
     let tj: Vec<TjItem> = []
     let out = std.bytes.Bytes.new()
-    extract_stream_text("BT () Tj 1 0 Td ET", mut out, mut ops, mut tj, 64)?
+    extract_fontless_text("BT () Tj 1 0 Td ET", mut out, mut ops, mut tj, 64)?
     assert out.len() == 0
 
     out.clear()
-    extract_stream_text("BT [()] TJ 1 0 Td ET", mut out, mut ops, mut tj, 64)?
+    extract_fontless_text("BT [()] TJ 1 0 Td ET", mut out, mut ops, mut tj, 64)?
     assert out.len() == 0
 
     out.clear()
-    extract_stream_text("BT () Tj 1 0 Td (Hi) Tj ET", mut out, mut ops, mut tj, 64)?
+    extract_fontless_text("BT () Tj 1 0 Td (Hi) Tj ET", mut out, mut ops, mut tj, 64)?
     assert std.bytes.eq(out.view_of(), "Hi\n")
 
     out.clear()
-    assert (try extract_stream_text("BT [(A)] [(B)] Tf << [ >> ] ET", mut out, mut ops, mut tj, 64)) is .Err(.Syntax { .. })
-    assert (try extract_stream_text("BT [ << ] >> ET", mut out, mut ops, mut tj, 64)) is .Err(.Syntax { .. })
+    assert (try extract_fontless_text("BT [(A)] [(B)] Tf << [ >> ] ET", mut out, mut ops, mut tj, 64)) is .Err(.Syntax { .. })
+    assert (try extract_fontless_text("BT [ << ] >> ET", mut out, mut ops, mut tj, 64)) is .Err(.Syntax { .. })
 
     out.clear()
-    extract_stream_text("BT << /K [1 2] >> (ok) Tj ET", mut out, mut ops, mut tj, 64)?
+    extract_fontless_text("BT << /K [1 2] >> (ok) Tj ET", mut out, mut ops, mut tj, 64)?
     assert std.bytes.eq(out.view_of(), "ok\n")
 }
 
@@ -722,33 +723,33 @@ test "extract_stream_text enforces max_out before decoding strings and pushing s
     let tj: Vec<TjItem> = []
     let out = std.bytes.Bytes.new()
 
-    assert (try extract_stream_text("BT (a\\nb\\nc\\nd) Tj ET", mut out, mut ops, mut tj, 3)) is .Err(.LimitExceeded { .. })
+    assert (try extract_fontless_text("BT (a\\nb\\nc\\nd) Tj ET", mut out, mut ops, mut tj, 3)) is .Err(.LimitExceeded { .. })
     assert out.len() <= 3
 
     // Line-continuation backslashes shrink decoded length to fit within max_out.
     out.clear()
-    extract_stream_text("BT (\\\n\\\n\\\nA) Tj ET", mut out, mut ops, mut tj, 2)?
+    extract_fontless_text("BT (\\\n\\\n\\\nA) Tj ET", mut out, mut ops, mut tj, 2)?
     assert std.bytes.eq(out.view_of(), "A\n")
 
     out.clear()
-    assert (try extract_stream_text("BT <414243444546> Tj ET", mut out, mut ops, mut tj, 3)) is .Err(.LimitExceeded { .. })
+    assert (try extract_fontless_text("BT <414243444546> Tj ET", mut out, mut ops, mut tj, 3)) is .Err(.LimitExceeded { .. })
     assert out.len() <= 3
 
     out.clear()
-    extract_stream_text("BT < 41   42 > Tj ET", mut out, mut ops, mut tj, 3)?
+    extract_fontless_text("BT < 41   42 > Tj ET", mut out, mut ops, mut tj, 3)?
     assert std.bytes.eq(out.view_of(), "AB\n")
 
     out.clear()
-    assert (try extract_stream_text("BT [(AB) -250 (CD)] TJ ET", mut out, mut ops, mut tj, 2)) is .Err(.LimitExceeded { .. })
+    assert (try extract_fontless_text("BT [(AB) -250 (CD)] TJ ET", mut out, mut ops, mut tj, 2)) is .Err(.LimitExceeded { .. })
     assert out.len() == 2
 
     out.clear()
-    assert (try extract_stream_text("BT (AB) Tj 5 0 Td (C) Tj ET", mut out, mut ops, mut tj, 2)) is .Err(.LimitExceeded { .. })
+    assert (try extract_fontless_text("BT (AB) Tj 5 0 Td (C) Tj ET", mut out, mut ops, mut tj, 2)) is .Err(.LimitExceeded { .. })
     assert out.len() == 2
 
     out.clear()
     out.push_str("abcd")
-    assert (try extract_stream_text("BT ET", mut out, mut ops, mut tj, 2)) is .Err(.LimitExceeded { .. })
+    assert (try extract_fontless_text("BT ET", mut out, mut ops, mut tj, 2)) is .Err(.LimitExceeded { .. })
 }
 
 test "arena bounds, byte span overflow, and out-of-range page Kids do not trap" {
@@ -1219,4 +1220,51 @@ test "extract_all_text separates multi-stream /Contents with newline after trail
     extract_all_text(pdf.view_of(), mut doc, pages.view_of(), mut out)?
     let txt = std.bytes.to_str(out.view_of())?
     assert txt.contains("Hello")
+}
+
+/// Text of a content stream that has no page resources, so every string is ASCII or undecoded.
+priv fn extract_fontless_text(stream: [u8], mut out: std.bytes.Bytes, mut ops: Vec<ContentOp>, mut tj: Vec<TjItem>, max_out: u64) fails { Error } {
+    let doc = empty_doc(0)
+    let fonts = new_text_fonts(MAX_DOC_TEXT_DECODE)
+    extract_stream_text(stream, "", mut doc, mut fonts, mut out, mut ops, mut tj, max_out)?
+}
+
+/// The text of one page whose resources are `page` and whose content is `stream`. `forms` are objects 5 and up.
+priv fn form_page_text(page: str, stream: str, forms: Vec<str>) -> str fails { Error } {
+    let objects: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Count 1 /MediaBox [0 0 100 100] /Kids [3 0 R] >>",
+        "<< /Type /Page /Parent 2 0 R /Resources << $page >> /Contents ${forms.len() + 5} 0 R >>",
+        "<< /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Differences [88 /eacute] >> >>",
+    ]
+    for form in forms { objects.push(form.clone()) }
+    let pdf = build_mini_pdf_with_stream(objects, "", stream, 1)
+    let doc = parse_doc(pdf)?
+    let pages = collect_pages(pdf, mut doc)?
+    let out = std.bytes.Bytes.new()
+    extract_all_text(pdf, mut doc, pages, mut out)?
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn form_object(entries: str, stream: str) -> str {
+    "<< /Subtype /Form $entries /Length ${stream.len()} >>\nstream\n$stream\nendstream"
+}
+
+test "Do shows the text of forms, nested and with their own or the page's resources" {
+    let inner = form_object("", "BT /A 9 Tf (X inner) Tj ET")
+    let outer = form_object("/Resources << /XObject << /In 5 0 R >> /Font << /A 4 0 R >> >>", "BT (first) Tj ET q /In Do Q BT /A 9 Tf (X last) Tj ET")
+    let image = "<< /Subtype /Image /Length 0 >>\nstream\n\nendstream"
+    let page = "/Font << /A << /Subtype /Type1 /BaseFont /Helvetica >> >> /XObject << /Out 6 0 R /In 5 0 R /Img 7 0 R >>"
+    let text = form_page_text(page, "BT /A 9 Tf (X) Tj ET /Out Do /Img Do /None Do\n/In Do BT (X) Tj ET", [inner, outer, image])?
+    assert text == "X\nfirst\n\u{e9} inner\n\u{e9} last\nX inner\nX\n\x0c"
+}
+
+test "forms that draw themselves or decode too much fail" {
+    let again = form_object("", "/F Do /F Do")
+    assert (try form_page_text("/XObject << /F 5 0 R >>", "/F Do", [again])) is .Err(_)
+    // 16 forms of 8 calls each would run for ever without a shared budget.
+    let forms: Vec<str> = []
+    for i in 0..15u64 { forms.push(form_object("/Resources << /XObject << /F ${i + 6} 0 R >> >>", "/F Do /F Do /F Do /F Do /F Do /F Do /F Do /F Do")) }
+    forms.push(form_object("", "BT (x) Tj ET"))
+    assert (try form_page_text("/XObject << /F 5 0 R >>", "/F Do", forms)) is .Err(_)
 }

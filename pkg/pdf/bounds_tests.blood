@@ -402,53 +402,6 @@ test "pdf: text resource resolution charges indirect hops including cached and d
         "99 0 R",
     ], 1u64)
     let doc = parse_doc(raw.view_of())?
-    let page3 = get_obj(raw.view_of(), mut doc, 3u32)?
-
-    let res_f = TextResources { page: .Some(page3), remaining: 100u64 }
-    check_text_font(raw.view_of(), mut doc, mut res_f, b"F", false)?
-    let spent_f = 100u64 - res_f.remaining
-    assert spent_f == 10u64
-
-    let res_cached = TextResources { page: .Some(page3), remaining: 10u64 }
-    check_text_font(raw.view_of(), mut doc, mut res_cached, b"F", false)?
-    assert res_cached.remaining == 0u64
-
-    let res_cached_short = TextResources { page: .Some(page3), remaining: 9u64 }
-    let err_cached: Option<Error> = try { check_text_font(raw.view_of(), mut doc, mut res_cached_short, b"F", false)?; .None } catch { e => .Some(e) }
-    let bad_cached = match err_cached {
-        .Some(.LimitExceeded { what }) => what == TEXT_RESOURCE_SEARCH_LIMIT,
-        _ => false,
-    }
-    assert bad_cached
-
-    let res_page = TextResources { page: .Some(page3), remaining: 1u64 }
-    let err_page: Option<Error> = try { check_text_font(raw.view_of(), mut doc, mut res_page, b"F", false)?; .None } catch { e => .Some(e) }
-    let bad_page = match err_page {
-        .Some(.LimitExceeded { what }) => what == TEXT_RESOURCE_SEARCH_LIMIT,
-        _ => false,
-    }
-    assert bad_page
-
-    let res_g = TextResources { page: .Some(page3), remaining: 12u64 }
-    check_text_font(raw.view_of(), mut doc, mut res_g, b"G", true)?
-    assert res_g.remaining == 0u64
-
-    let res_g_short = TextResources { page: .Some(page3), remaining: 11u64 }
-    let err_g: Option<Error> = try { check_text_font(raw.view_of(), mut doc, mut res_g_short, b"G", true)?; .None } catch { e => .Some(e) }
-    let bad_g = match err_g {
-        .Some(.LimitExceeded { what }) => what == TEXT_RESOURCE_SEARCH_LIMIT,
-        _ => false,
-    }
-    assert bad_g
-
-    let res_g_arr = TextResources { page: .Some(page3), remaining: 8u64 }
-    let err_g_arr: Option<Error> = try { check_text_font(raw.view_of(), mut doc, mut res_g_arr, b"G", true)?; .None } catch { e => .Some(e) }
-    let bad_g_arr = match err_g_arr {
-        .Some(.LimitExceeded { what }) => what == TEXT_RESOURCE_SEARCH_LIMIT,
-        _ => false,
-    }
-    assert bad_g_arr
-
     let dangling = get_obj(raw.view_of(), mut doc, 13u32)?
     let res_dangling = TextResources { remaining: 1u64 }
     let got_dangling = text_resolve(raw.view_of(), mut doc, mut res_dangling, dangling)?
@@ -472,7 +425,7 @@ test "pdf: text resource resolution charges indirect hops including cached and d
     assert bad_cycle
 }
 
-test "pdf: extract_page_text resets and guards resource_name across fast paths and BI" {
+test "pdf: an operator forgets the name before it across fast paths and BI" {
     for stream in ["BT /CID (ok) Tj 0 g ET", "BT /CID (ok)  Tj 0 g ET",
         "BT /CID [(ok)] TJ 0 g ET", "BT /CID [(ok)]  TJ 0 g ET",
         "/CID (x) q BT (ok) Tj 0 g ET", "/CID <78> q BT (ok) Tj 0 g ET", "/CID [] q BT (ok) Tj 0 g ET",
@@ -493,7 +446,7 @@ test "pdf: extract_page_text resets and guards resource_name across fast paths a
     }
     for stream in ["/CID (x) 12 Tf", "/CID <78> 12 Tf", "/CID (x\\)) 12 Tf", "/CID [] 12 Tf",
         "/CID BI /W 1 /H 1 /CS /G /BPC 8 ID x EI /CID 12 Tf"] {
-        let (err, _) = bounds_extract_font_stream(stream)
-        assert err is .Some(.Unsupported { .. })
+        let (err, text) = bounds_extract_font_stream("$stream BT <0001> Tj ET")
+        assert err is .None && text == "\u{fffd}\n\x0c"
     }
 }
