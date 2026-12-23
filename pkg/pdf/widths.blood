@@ -62,14 +62,20 @@ priv fn note_shown(mut line: LineEnd, stream: [u8], data: [u8], mut doc: Doc, mu
     line.pending = .Some(shown)
 }
 
-/// Applies a `Td` that stays on the line: whether the point it moves to is a space away from the
-/// end of the text, or `.None` when that end is unknown.
+/// Applies a move that stays on the line: whether it ends a space after the end of the text, or a
+/// whole font size before it, or `.None` when that end is unknown.
 priv fn move_along_line(mut line: LineEnd, stream: [u8], data: [u8], mut doc: Doc, mut fonts: TextFonts, tx: f64, size: f64) -> Option<bool> fails { Error } {
     if line.pending is .Some(_) { measure_pending(mut line, stream, data, mut doc, mut fonts)? }
     line.pen = .Some(0.0)
     let end = line.at?
     line.at = .Some(end - tx)
-    .Some(tx - end >= SPACE_GAP * size)
+    .Some(tx - end >= SPACE_GAP * size || end - tx >= size)
+}
+
+/// How far past the end of the text a move of `tx` from the start of its line lands.
+priv fn gap_after(mut line: LineEnd, stream: [u8], data: [u8], mut doc: Doc, mut fonts: TextFonts, tx: f64) -> Option<f64> fails { Error } {
+    if line.pending is .Some(_) { measure_pending(mut line, stream, data, mut doc, mut fonts)? }
+    .Some(tx - line.at?)
 }
 
 priv fn measure_pending(mut line: LineEnd, stream: [u8], data: [u8], mut doc: Doc, mut fonts: TextFonts) fails { Error } {

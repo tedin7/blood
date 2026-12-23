@@ -29,8 +29,20 @@ priv enum TjItem {
 priv struct TextState {
     priv in_text: bool,
     priv has_on_line: bool,
-    priv has_tm: bool,
-    priv tm_y: f64,
+    /// An `ET` came after the text on the line. The next text decides whether the line goes on:
+    /// many writers put every piece of a line in its own `BT..ET`.
+    priv ended: bool,
+    /// Of the text before that `ET`: where its line starts on the page, its end, and its size.
+    priv ended_at: Option<Matrix>,
+    priv ended_line: LineEnd,
+    priv ended_size: f64,
+    /// Coordinates of the page, `.None` when a `cm` is malformed.
+    priv ctm: Option<Matrix>,
+    /// Where the number operands since the last operator outside `BT..ET` start.
+    priv numbers: [u64; 6],
+    priv number_count: u64,
+    /// The matrix of the last `Tm`, moved by each `Td` since. `.None` when a move is unknown.
+    priv tm: Option<Matrix>,
     /// Current font: an index into `TextFonts.fonts`.
     priv font: u32,
     /// Its size, 0 when set outside `BT..ET`, where numbers are not read.
@@ -306,7 +318,7 @@ priv fn skip_non_text(stream: [u8], p0: u64, slen: u64, data: [u8], mut doc: Doc
             let d0 = q
             while q < slen && (stream[q] - 48u8) < 10u8 { q += 1u64 }
             if q < slen && stream[q] == '.' { q += 1u64; while q < slen && (stream[q] - 48u8) < 10u8 { q += 1u64 } }
-            if q > d0 && (q == slen || CHAR_CLASS[stream[q].to_u64()] != 0u8) && !(q == d0 + 1u64 && stream[d0] == '.') { p = q; continue }
+            if q > d0 && (q == slen || CHAR_CLASS[stream[q].to_u64()] != 0u8) && !(q == d0 + 1u64 && stream[d0] == '.') { note_number(mut st, p); p = q; continue }
             break
         }
         if b == '/' || (b != '.' && b != 'B' && CHAR_CLASS[b.to_u64()] == 0u8) {
@@ -316,6 +328,7 @@ priv fn skip_non_text(stream: [u8], p0: u64, slen: u64, data: [u8], mut doc: Doc
             else {
                 if p - start <= 2u64 { apply_state_op(stream, start, p - start, data, mut doc, mut fonts, mut st)? }
                 st.name_end = 0u64
+                st.number_count = 0u64
                 if st.form is .Some(_) { break }
             }
             continue
@@ -334,14 +347,19 @@ priv const MAX_FORM_DEPTH: u64 = 16
 priv fn apply_state_op(stream: [u8], at: u64, n: u64, data: [u8], mut doc: Doc, mut fonts: TextFonts, mut st: TextState) fails { Error } {
     let c0 = stream[at]
     if n == 1 {
-        if c0 == 'q' { save_font(mut fonts, st.font, st.size) }
-        else if c0 == 'Q' && restore_font(mut fonts) is .Some(state) { st.font = state.0; st.size = state.1 }
+        if c0 == 'q' { save_state(mut fonts, SavedState { font: st.font, size: st.size, ctm: st.ctm }) }
+        else if c0 == 'Q' && restore_state(mut fonts) is .Some(state) { st.font = state.font; st.size = state.size; st.ctm = state.ctm }
         // `/Contents` streams must split between tokens. Never lose a font change without an error.
         else if (c0 == 'T' || c0 == 'g') && st.name_end != 0 { fail .Syntax { at, msg: "incomplete font or graphics state operator" } }
         return
     }
     if n != 2 { return }
     let c1 = stream[at + 1]
+    if c0 == 'c' && c1 == 'm' {
+        let by: Option<Matrix> = if st.in_text { .None } else { operand_matrix(stream, st) }
+        st.ctm = if by is .Some(m) && st.ctm is .Some(page) { .Some(m.then(page)) } else { .None }
+        return
+    }
     let selects = (c0 == 'T' && c1 == 'f') || (c0 == 'g' && c1 == 's')
     if !selects && !(c0 == 'D' && c1 == 'o') { return }
     if st.name_end == 0 {
@@ -434,13 +452,14 @@ priv fn extract_stream_text(
     ops.clear(); tj.clear()
     fonts.saved.clear(); fonts.unsaved = 0
     let lex = Lexer.new(0, stream.len())
-    let st = TextState { in_text: false, has_on_line: false, has_tm: false, tm_y: 0.0, font: NO_FONT, size: 0.0, char_space: 0.0, word_space: 0.0, operand_start: 0, line: LINE_START, name_start: 0, name_end: 0, form: .None }
+    let st = TextState { in_text: false, has_on_line: false, ended: false, ended_at: .None, ended_line: LINE_START, ended_size: 0.0, ctm: .Some(IDENTITY), numbers: [0; 6], number_count: 0, tm: .Some(IDENTITY), font: NO_FONT, size: 0.0, char_space: 0.0, word_space: 0.0, operand_start: 0, line: LINE_START, name_start: 0, name_end: 0, form: .None }
     let arr_depth: u64 = 0; let arr_start: u64 = 0; let in_top_arr: bool = false
     let dict_depth: u64 = 0; let open_kinds: [u8; 128] = [0u8; 128]; let open_len: u64 = 0
     let slen = stream.len(); let p: u64 = skip_non_text(stream, 0u64, slen, data, mut doc, mut fonts, mut st)?
     while true {
         if st.form is .Some(id) {
             st.form = .None
+            end_line(mut st, mut out, max_out)?
             extract_form_text(id, data, mut doc, mut fonts, mut out, max_out)?
             if !st.in_text { p = skip_non_text(stream, p, slen, data, mut doc, mut fonts, mut st)? }
             continue
@@ -458,6 +477,7 @@ priv fn extract_stream_text(
                         else {
                             let q = if p < slen && stream[p] == ' ' { p + 1u64 } else { p }
                             if q + 2u64 <= slen && stream[q] == 'T' && stream[q + 1u64] == 'j' && (q + 2u64 == slen || !is_pdf_regular(stream[q + 2u64])) {
+                                if st.ended { resume_line(stream, data, mut doc, mut fonts, mut st, mut out, max_out)? }
                                 push_codes(mut out, mut fonts, st.font, stream[s..e], max_out)?
                                 note_shown(mut st.line, stream, data, mut doc, mut fonts, shown_text(st, s - 1u64, q))?
                                 if e > s { st.has_on_line = true }
@@ -486,6 +506,7 @@ priv fn extract_stream_text(
                 continue
             } else if b == '[' && arr_depth == 0u64 && open_len < 128u64 {
                 if st.in_text && shows_ascii(fonts, st.font) {
+                    if st.ended { resume_line(stream, data, mut doc, mut fonts, mut st, mut out, max_out)? }
                     let (ok, np, nol) = try_emit_tj_fast(stream, p, slen, mut out, max_out, st.has_on_line, mut fonts.codes)
                     if ok {
                         note_shown(mut st.line, stream, data, mut doc, mut fonts, shown_text(st, p, np - 2u64))?
@@ -528,18 +549,20 @@ priv fn extract_stream_text(
                 let kl = q - p
                 if arr_depth == 0u64 && !(kl == 2u64 && b == 'B' && stream[p + 1u64] == 'I') {
                     if !st.in_text {
-                        if kl == 2u64 && b == 'B' && stream[p + 1u64] == 'T' { st = TextState { in_text: true, has_on_line: false, has_tm: false, tm_y: 0.0, line: LINE_START, ..st } }
+                        if kl == 2u64 && b == 'B' && stream[p + 1u64] == 'T' { st.in_text = true; st.tm = .Some(IDENTITY); st.line = LINE_START }
                         else if kl <= 2u64 { apply_state_op(stream, p, kl, data, mut doc, mut fonts, mut st)? }
                     } else {
                         if kl == 2u64 && b == 'T' && stream[p + 1u64] == '*' {
                             st.line = LINE_START
-                            if st.has_on_line { push_out_byte(mut out, '\n', max_out)?; st.has_on_line = false }
+                            st.tm = .None
+                            if !st.ended { end_line(mut st, mut out, max_out)? }
                         } else {
                             dispatch_text_op(stream, p, kl, data, mut doc, mut fonts, ops.view_of(), tj.view_of(), mut st, mut out, max_out)?
                         }
                         ops.clear(); tj.clear(); in_top_arr = false; arr_start = 0u64
                     }
                     st.name_end = 0u64
+                    st.number_count = 0u64
                     p = if !st.in_text && st.form is .None { skip_non_text(stream, q, slen, data, mut doc, mut fonts, mut st)? } else { q }; continue
                 }
                 if arr_depth == 1u64 { p = q; continue }
@@ -591,6 +614,7 @@ priv fn extract_stream_text(
                 open_len -= 1
             },
             .Int(v) => {
+                if dict_depth == 0 && arr_depth == 0 && !st.in_text { note_number(mut st, tok.start) }
                 if dict_depth == 0 && st.in_text {
                     if arr_depth == 1 {
                         tj.push(.Kern(v.to_f64()))
@@ -600,6 +624,7 @@ priv fn extract_stream_text(
                 }
             },
             .Real => {
+                if dict_depth == 0 && arr_depth == 0 && !st.in_text { note_number(mut st, tok.start) }
                 if dict_depth == 0 && st.in_text {
                     if arr_depth == 1 {
                         tj.push(.Kern(parse_pdf_real(stream, tok.start, tok.end)))
@@ -648,7 +673,7 @@ priv fn extract_stream_text(
                 }
                 if !st.in_text {
                     if n == 2 && stream[tok.start] == 'B' && stream[tok.start + 1] == 'T' {
-                        st.in_text = true; st.has_on_line = false; st.has_tm = false; st.tm_y = 0.0; st.line = LINE_START
+                        st.in_text = true; st.tm = .Some(IDENTITY); st.line = LINE_START
                     } else if n <= 2 {
                         apply_state_op(stream, tok.start, n, data, mut doc, mut fonts, mut st)?
                     }
@@ -657,13 +682,119 @@ priv fn extract_stream_text(
                     ops.clear(); tj.clear(); in_top_arr = false; arr_start = 0
                 }
                 st.name_end = 0
+                st.number_count = 0
             },
         }
         if !st.in_text && st.form is .None && dict_depth == 0u64 && arr_depth == 0u64 { p = skip_non_text(stream, p, slen, data, mut doc, mut fonts, mut st)? }
     }
-    if st.has_on_line {
-        check_out_budget(out.len(), 1, max_out)?
-        out.push_byte('\n')
+    end_line(mut st, mut out, max_out)?
+}
+
+@inline
+priv fn end_line(mut st: TextState, mut out: std.bytes.Bytes, max_out: u64) fails { Error } {
+    if st.has_on_line { push_out_byte(mut out, '\n', max_out)? }
+    st.has_on_line = false
+    st.ended = false
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn note_number(mut st: TextState, at: u64) {
+    if st.number_count < 6 { st.numbers[st.number_count] = at }
+    st.number_count += 1
+}
+
+/// The matrix that six number operands outside `BT..ET` give.
+priv fn operand_matrix(stream: [u8], st: TextState) -> Option<Matrix> {
+    if st.number_count != 6 { return .None }
+    let v: [f64; 6] = [0.0; 6]
+    for i in 0..6u64 { v[i] = parse_pdf_real(stream, st.numbers[i], stream.len()) }
+    .Some(Matrix { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] })
+}
+
+/// Largest gap between two pieces of one line, in font sizes: columns are further apart.
+priv const COLUMN_GAP: f64 = 3.0
+
+/// Shows text again after an `ET`: goes on with the line when the new text starts where the last
+/// ended, after a space if there is a gap, and starts a line anywhere else.
+priv fn resume_line(stream: [u8], data: [u8], mut doc: Doc, mut fonts: TextFonts, mut st: TextState, mut out: std.bytes.Bytes, max_out: u64) fails { Error } {
+    st.ended = false
+    let gap: Option<f64> = if st.ended_at is .Some(last) && st.tm is .Some(tm) && st.ctm is .Some(page) && tm.then(page).move_from(last) is .Some(by) && last.rise(by.1) <= 0.5 {
+        gap_after(mut st.ended_line, stream, data, mut doc, mut fonts, by.0)?
+    } else { .None }
+    let size = st.ended_size
+    if gap is .Some(g) && g > -0.5 * size && g < COLUMN_GAP * size {
+        if g >= SPACE_GAP * size { push_space(mut out, max_out)? }
+    } else { end_line(mut st, mut out, max_out)? }
+}
+
+/// Adds a space unless there is one.
+priv fn push_space(mut out: std.bytes.Bytes, max_out: u64) fails { Error } {
+    let n = out.len()
+    if n > 0 && out.byte(n - 1) != ' ' && out.byte(n - 1) != '\n' { push_out_byte(mut out, ' ', max_out)? }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Matrix { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64 }
+
+priv const IDENTITY: Matrix = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+
+/// The `Td` after `last` that leads to where `m` starts, `.None` when they write in different
+/// directions.
+priv fn Matrix.move_from(m: Matrix, last: Matrix) -> Option<(f64, f64)> {
+    let dot = m.a * last.a + m.b * last.b
+    let det = last.a * last.d - last.b * last.c
+    if dot <= 0.0 || det == 0.0 || f64_abs(m.a * last.b - m.b * last.a) > 0.01 * dot { return .None }
+    let x = m.e - last.e
+    let y = m.f - last.f
+    .Some(((x * last.d - y * last.c) / det, (y * last.a - x * last.b) / det))
+}
+
+/// `m` followed by `next`.
+priv fn Matrix.then(m: Matrix, next: Matrix) -> Matrix {
+    Matrix {
+        a: m.a * next.a + m.b * next.c,
+        b: m.a * next.b + m.b * next.d,
+        c: m.c * next.a + m.d * next.c,
+        d: m.c * next.b + m.d * next.d,
+        e: m.e * next.a + m.f * next.c + next.e,
+        f: m.e * next.b + m.f * next.d + next.f,
+    }
+}
+
+/// How far up or down `ty` moves, before `m`.
+priv fn Matrix.rise(m: Matrix, ty: f64) -> f64 { f64_abs(ty) * (f64_abs(m.c) + f64_abs(m.d)) }
+
+/// The matrix that the last six operands give.
+priv fn top_matrix(ops: [ContentOp]) -> Option<Matrix> {
+    let v: [f64; 6] = [0.0; 6]
+    for i in 0..6u64 {
+        let .Num(x) = ops[ops.len() - 6 + i] else { return .None }
+        v[i] = x
+    }
+    .Some(Matrix { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] })
+}
+
+/// Moves the text position: starts a line, or adds a space when the move leaves a gap. `spaced`
+/// answers for fonts that do not state their widths.
+priv fn move_text(
+    tx: f64,
+    ty: f64,
+    spaced: bool,
+    stream: [u8],
+    data: [u8],
+    mut doc: Doc,
+    mut fonts: TextFonts,
+    mut st: TextState,
+    mut out: std.bytes.Bytes,
+    max_out: u64,
+) fails { Error } {
+    if st.ended { return }
+    if f64_abs(ty) > 0.1 {
+        st.line = LINE_START
+        end_line(mut st, mut out, max_out)?
+    } else if (move_along_line(mut st.line, stream, data, mut doc, mut fonts, tx, st.size)? ?? spaced) && st.has_on_line {
+        push_space(mut out, max_out)?
     }
 }
 
@@ -704,6 +835,7 @@ priv fn shown_text(st: TextState, start: u64, end: u64) -> ShownText {
 
 priv fn show_top_str(stream: [u8], at: u64, data: [u8], mut doc: Doc, ops: [ContentOp], min_ops: u64, mut st: TextState, mut fonts: TextFonts, mut out: std.bytes.Bytes, max_out: u64) fails { Error } {
     if ops.len() >= min_ops && ops[ops.len() - 1] is .Str { kind, start, end } {
+        if st.ended { resume_line(stream, data, mut doc, mut fonts, mut st, mut out, max_out)? }
         let before = out.len()
         emit_str_slice(stream, kind, start, end, mut fonts, st.font, mut out, max_out)?
         note_shown(mut st.line, stream, data, mut doc, mut fonts, shown_text(st, start - 1, at))?
@@ -728,11 +860,9 @@ priv fn dispatch_text_op(
     let c0 = stream[at]
     if n == 1 {
         if c0 == '\'' || c0 == '"' {
-            if st.has_on_line {
-                push_out_byte(mut out, '\n', max_out)?
-                st.has_on_line = false
-            }
+            if !st.ended { end_line(mut st, mut out, max_out)? }
             st.line = LINE_START
+            st.tm = .None
             show_top_str(stream, at, data, mut doc, ops, if c0 == '"' { 3 } else { 1 }, mut st, mut fonts, mut out, max_out)?
         } else {
             apply_state_op(stream, at, n, data, mut doc, mut fonts, mut st)?
@@ -747,6 +877,7 @@ priv fn dispatch_text_op(
         } else if c1 == 'J' {
             if ops.len() >= 1 {
                 if ops[ops.len() - 1] is .Array { start, len } {
+                    if st.ended { resume_line(stream, data, mut doc, mut fonts, mut st, mut out, max_out)? }
                     for i in start..(start + len) {
                         match tj[i] {
                             .Str { kind, start: ss, end: se } => {
@@ -774,43 +905,36 @@ priv fn dispatch_text_op(
         } else if c1 == 'd' || c1 == 'D' {
             if ops.len() >= 2 {
                 if ops[ops.len() - 2] is .Num(tx) && ops[ops.len() - 1] is .Num(ty) {
-                    if f64_abs(ty) > 0.1 {
-                        st.line = LINE_START
-                        if st.has_on_line {
-                            push_out_byte(mut out, '\n', max_out)?
-                            st.has_on_line = false
-                        }
-                    } else if (move_along_line(mut st.line, stream, data, mut doc, mut fonts, tx, st.size)? ?? (tx > 0.5)) && st.has_on_line && out.len() > 0 {
-                        let last = out.byte(out.len() - 1)
-                        if last != ' ' && last != '\n' {
-                            push_out_byte(mut out, ' ', max_out)?
-                        }
-                    }
+                    if st.tm is .Some(m) { st.tm = .Some(Matrix { e: m.e + tx * m.a + ty * m.c, f: m.f + tx * m.b + ty * m.d, ..m }) }
+                    move_text(tx, ty, tx > 0.5, stream, data, mut doc, mut fonts, mut st, mut out, max_out)?
                 }
             }
         } else if c1 == '*' {
             st.line = LINE_START
-            if st.has_on_line {
-                push_out_byte(mut out, '\n', max_out)?
-                st.has_on_line = false
-            }
+            st.tm = .None
+            if !st.ended { end_line(mut st, mut out, max_out)? }
         } else if c1 == 'm' {
             if ops.len() >= 6 {
-                if ops[ops.len() - 1] is .Num(f) {
+                let to = top_matrix(ops)
+                let from = st.tm
+                st.tm = to
+                if to is .Some(m) && from is .Some(last) && m.move_from(last) is .Some(by) {
+                    let rise = if last.rise(by.1) <= 0.5 { 0.0 } else { by.1 }
+                    move_text(by.0, rise, false, stream, data, mut doc, mut fonts, mut st, mut out, max_out)?
+                } else {
+                    // Another size or slant, or an unknown line: only the height tells a new line.
                     st.line = LINE_START
-                    if st.has_tm && f64_abs(f - st.tm_y) > 0.5 && st.has_on_line {
-                        push_out_byte(mut out, '\n', max_out)?
-                        st.has_on_line = false
-                    }
-                    st.tm_y = f
-                    st.has_tm = true
+                    let same = if to is .Some(m) && from is .Some(last) { f64_abs(m.f - last.f) <= 0.5 } else { false }
+                    if !same && !st.ended { end_line(mut st, mut out, max_out)? }
                 }
             }
         }
     } else if c0 == 'E' && c1 == 'T' {
-        if st.has_on_line {
-            push_out_byte(mut out, '\n', max_out)?
-            st.has_on_line = false
+        if st.has_on_line && !st.ended {
+            st.ended = true
+            st.ended_at = if st.tm is .Some(tm) && st.ctm is .Some(page) { .Some(tm.then(page)) } else { .None }
+            st.ended_line = std.mem.replace(mut st.line, move LINE_START)
+            st.ended_size = st.size
         }
         st.in_text = false
     }

@@ -9,7 +9,7 @@ namespace pdf
 pub const MAX_DOC_FONTS: u64 = 65_536
 /// Most bytes one decoded Type 1 font program may hold.
 pub const MAX_FONT_PROGRAM_SIZE: u64 = 16_777_216
-/// Most nested `q` operators whose font is restored by `Q`.
+/// Most nested `q` operators whose state is restored by `Q`.
 priv const MAX_SAVED_FONTS: u64 = 65_536
 
 /// Used before any `Tf`, and for a font name the page does not define: ASCII only.
@@ -37,6 +37,14 @@ priv enum PageFonts {
     Dict(ObjId),
 }
 
+/// What `q` saves of a graphics state: font, size, and matrix.
+@derive(Eq, Show)
+priv struct SavedState {
+    priv font: u32,
+    priv size: f64,
+    priv ctm: Option<Matrix>,
+}
+
 /// Fonts loaded so far in one extraction, and the counts for its `TextSummary`.
 priv struct TextFonts {
     priv fonts: Vec<Font>,
@@ -56,8 +64,8 @@ priv struct TextFonts {
     priv font_dicts: Vec<Option<ObjId>>,
     priv font_widths: Vec<FontWidths>,
     priv widths: Vec<WidthRange>,
-    /// Fonts and sizes saved by `q` in the current content stream.
-    priv saved: Vec<(u32, f64)>,
+    /// Graphics states saved by `q` in the current content stream.
+    priv saved: Vec<SavedState>,
     priv unsaved: u64,
     /// Decoded bytes and entries that font lookups may still read.
     priv work_left: u64,
@@ -97,18 +105,14 @@ priv fn begin_page_fonts(mut fonts: TextFonts, resources: Option<ObjId>) {
     fonts.resources.page = resources
 }
 
-priv fn save_font(mut fonts: TextFonts, font: u32, size: f64) {
-    if fonts.saved.len() < MAX_SAVED_FONTS { fonts.saved.push((font, size)) } else { fonts.unsaved += 1 }
+priv fn save_state(mut fonts: TextFonts, move state: SavedState) {
+    if fonts.saved.len() < MAX_SAVED_FONTS { fonts.saved.push(move state) } else { fonts.unsaved += 1 }
 }
 
-/// The font and size to restore at `Q`, `.None` when no saved `q` matches.
-priv fn restore_font(mut fonts: TextFonts) -> Option<(u32, f64)> {
+/// The state to restore at `Q`, `.None` when no saved `q` matches.
+priv fn restore_state(mut fonts: TextFonts) -> Option<SavedState> {
     if fonts.unsaved > 0 { fonts.unsaved -= 1; return .None }
-    let n = fonts.saved.len()
-    if n == 0 { return .None }
-    let state = fonts.saved[n - 1]
-    fonts.saved.truncate(n - 1)
-    .Some(state)
+    (try fonts.saved.pop()).ok()
 }
 
 priv fn spend_font_work(mut fonts: TextFonts, amount: u64) fails { Error } {

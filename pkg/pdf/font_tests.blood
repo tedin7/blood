@@ -273,3 +273,26 @@ test "find_non_ascii stops at the first byte outside printable ASCII at every of
     }
     assert find_non_ascii(" ~", 0) == 2 && find_non_ascii("", 0) == 0
 }
+
+/// Each capital is half the font size wide.
+priv const HALVES: str = "<< /Subtype /Type1 /Encoding /WinAnsiEncoding /FirstChar 65 /Widths [500 500 500 500] >>"
+
+priv fn halves_text(content: str) -> str fails { Error } {
+    let (_, text) = font_text("/F 4 0 R", [HALVES], content)?
+    text
+}
+
+test "a line in several BT..ET goes on where the last piece ended" {
+    let piece = "/F 10 Tf"
+    // The matrices put B 5 units after A, so they touch, C a space away, and D a column away.
+    assert halves_text("BT $piece 1 0 0 1 20 50 Tm (A) Tj ET q 1 0 0 1 25 50 cm BT $piece (B) Tj ET Q BT $piece 33 50 Td (C) Tj ET BT $piece 90 50 Td (D) Tj ET")? == "AB C\nD\n\x0c"
+    // Another height, and back to the left on the same one.
+    assert halves_text("BT $piece 20 50 Td (A) Tj ET BT $piece 25 38 Td (B) Tj ET BT $piece 0 38 Td (C) Tj ET")? == "A\nB\nC\n\x0c"
+    // A font size inside the matrix, and a real number with no digit before its point.
+    assert halves_text("BT /F 1 Tf 10 0 0 10 20 50 Tm (A) Tj ET q .5 0 0 .5 0 0 cm BT $piece 50 100 Td (B) Tj ET Q")? == "AB\n\x0c"
+}
+
+test "Tm along a slanted line joins glyphs and leaves spaces" {
+    let content = "BT /F 10 Tf 0 1 -1 0 50 20 Tm (A) Tj 0 1 -1 0 50 25 Tm (B) Tj 0 1 -1 0 50 33 Tm (C) Tj 0 1 -1 0 38 20 Tm (D) Tj ET"
+    assert halves_text(content)? == "AB C\nD\n\x0c"
+}
