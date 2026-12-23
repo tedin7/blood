@@ -1,0 +1,53 @@
+/// Apache Thrift TCompactProtocol encoder for page headers and the footer.
+namespace parquet
+
+@inline
+priv fn thrift_write_uvarint(mut out: Vec<u8>, value: u64) {
+    let v: u64 = value
+    while v >= 0x80 {
+        out.push_byte(((v & 0x7f) | 0x80).to_u8())
+        v >>= 7
+    }
+    out.push_byte(v.to_u8())
+}
+
+/// Write a field header; `fid` must be 1 to 15 above `last_id`, as every field written here is.
+@inline
+priv fn thrift_write_field(mut out: Vec<u8>, mut last_id: i16, fid: i16, wire_type: u8) {
+    out.push_byte(((fid - last_id).to_u8() << 4) | wire_type)
+    last_id = fid
+}
+
+priv fn thrift_write_i32_field(mut out: Vec<u8>, mut last_id: i16, fid: i16, v: i32) {
+    thrift_write_field(mut out, mut last_id, fid, CT_I32)
+    thrift_write_uvarint(mut out, bind.zigzag(v.to_i64()))
+}
+
+priv fn thrift_write_i64_field(mut out: Vec<u8>, mut last_id: i16, fid: i16, v: i64) {
+    thrift_write_field(mut out, mut last_id, fid, CT_I64)
+    thrift_write_uvarint(mut out, bind.zigzag(v))
+}
+
+priv fn thrift_write_bool_field(mut out: Vec<u8>, mut last_id: i16, fid: i16, v: bool) {
+    thrift_write_field(mut out, mut last_id, fid, if v { CT_BOOL_TRUE } else { CT_BOOL_FALSE })
+}
+
+priv fn thrift_write_binary(mut out: Vec<u8>, v: [u8]) {
+    thrift_write_uvarint(mut out, v.len())
+    out.push_bytes(v)
+}
+
+priv fn thrift_write_binary_field(mut out: Vec<u8>, mut last_id: i16, fid: i16, v: [u8]) {
+    thrift_write_field(mut out, mut last_id, fid, CT_BINARY)
+    thrift_write_binary(mut out, v)
+}
+
+priv fn thrift_write_list_field(mut out: Vec<u8>, mut last_id: i16, fid: i16, elem_type: u8, count: u64) {
+    thrift_write_field(mut out, mut last_id, fid, CT_LIST)
+    if count < 15 {
+        out.push_byte((count.to_u8() << 4) | elem_type)
+    } else {
+        out.push_byte(0xf0 | elem_type)
+        thrift_write_uvarint(mut out, count)
+    }
+}

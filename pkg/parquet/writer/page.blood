@@ -1,0 +1,175 @@
+/// Column-chunk layout: an optional dictionary page, then V2 data pages.
+namespace parquet
+
+/// Append the `PLAIN` bytes of `row` to `out`.
+@inline
+priv fn push_plain(col: Column, row: u64, mut out: Vec<u8>) {
+    match col.phys_type {
+        .Int32 => out.push_u32_le(col.i32s[row].to_u32()),
+        .Int64 => out.push_u64_le(col.i64s[row].to_u64()),
+        .Double => out.push_u64_le(col.f64s[row].to_bits()),
+        .ByteArray => {
+            let v: [u8] = col.bytes_at(row)
+            out.push_u32_le(v.len().to_u32())
+            out.push_bytes(v)
+        },
+        _ => out.push_bytes(col.bytes_at(row)),
+    }
+}
+
+/// End of the data page that starts at row `from`.
+priv fn page_end(col: Column, from: u64, encoding: Encoding, options: Writer.Options) -> u64 {
+    let end: u64 = std.num.min(col.len, from + options.page_rows)
+    if encoding != .Plain { return end }
+    if col.phys_type != .ByteArray {
+        return std.num.min(end, from + std.num.max(options.page_bytes / col.width, 1))
+    }
+    let size: u64 = 0
+    for row in from..end {
+        size += plain_len(col, row)
+        if size > options.page_bytes && row > from { return row }
+    }
+    end
+}
+
+/// Compress `raw` into `packed`.
+priv fn compress_values(raw: [u8], mut zstd: std.compress.zstd.CompressScratch, mut packed: Vec<u8>) {
+    packed.clear()
+    let _ = std.compress.zstd.compress_with_scratch_into(raw, mut zstd, mut packed)
+}
+
+/// Append the header fields every page shares.
+priv fn write_page_sizes(page_type: i32, uncompressed: u64, stored: u64, mut last_id: i16, mut out: Vec<u8>) {
+    thrift_write_i32_field(mut out, mut last_id, 1, page_type)
+    thrift_write_i32_field(mut out, mut last_id, 2, uncompressed.to_i32())
+    thrift_write_i32_field(mut out, mut last_id, 3, stored.to_i32())
+}
+
+/// Append the dictionary page for `sc.dict`, returning its uncompressed size with the header.
+priv fn write_dictionary_page(col: Column, codec: CompressionCodec, mut sc: WriterScratch, mut out: Vec<u8>) -> u64 {
+    sc.raw.clear()
+    for row in sc.dict.rows { push_plain(col, row, mut sc.raw) }
+    let is_packed: bool = codec == .Zstd
+    if is_packed { compress_values(sc.raw, mut sc.zstd, mut sc.packed) }
+    let stored: u64 = if is_packed { sc.packed.len() } else { sc.raw.len() }
+    let at: u64 = out.len()
+    let last_id: i16 = 0
+    write_page_sizes(2, sc.raw.len(), stored, mut last_id, mut out)
+    thrift_write_field(mut out, mut last_id, 7, CT_STRUCT)
+    let dict_id: i16 = 0
+    thrift_write_i32_field(mut out, mut dict_id, 1, sc.dict.rows.len().to_i32())
+    thrift_write_i32_field(mut out, mut dict_id, 2, encoding_code(.Plain))
+    out.push_byte(CT_STOP)
+    out.push_byte(CT_STOP)
+    let header: u64 = out.len() - at
+    if is_packed { out.push_bytes(sc.packed) } else { out.push_bytes(sc.raw) }
+    header + sc.raw.len()
+}
+
+/// Fill `sc.levels` with the definition levels of `[from, to)`; returns how many rows are null.
+priv fn encode_levels(col: Column, from: u64, to: u64, mut sc: WriterScratch) -> u64 {
+    sc.flags.clear()
+    let nulls: u64 = 0
+    for row in from..to {
+        let is_null: bool = col.is_null(row)
+        if is_null { nulls += 1 }
+        sc.flags.push(if is_null { 0 } else { 1 })
+    }
+    encode_rle_u32(sc.flags, 1, mut sc.levels)
+    nulls
+}
+
+/// Fill `sc.raw` with the encoded non-null values of `[from, to)`. `first_code` is the position of
+/// the page's first value in `sc.dict.codes`.
+priv fn encode_values(col: Column, from: u64, to: u64, encoding: Encoding, first_code: u64, count: u64, mut sc: WriterScratch) {
+    sc.raw.clear()
+    if encoding == .RleDictionary {
+        let bw: u64 = dictionary_bit_width(sc.dict.rows.len())
+        sc.raw.push_byte(bw.to_u8())
+        encode_rle_u32(sc.dict.codes[first_code..first_code + count], bw, mut sc.raw)
+    } else if encoding == .DeltaBinaryPacked {
+        sc.ints.clear()
+        for row in from..to {
+            if !col.is_null(row) { sc.ints.push(if col.phys_type == .Int32 { col.i32s[row].to_i64() } else { col.i64s[row] }) }
+        }
+        encode_delta_i64(sc.ints, col.phys_type == .Int32, mut sc.raw)
+    } else {
+        for row in from..to {
+            if !col.is_null(row) { push_plain(col, row, mut sc.raw) }
+        }
+    }
+}
+
+/// Append one V2 data page from `sc.levels` and `sc.raw`; returns its uncompressed size with the header.
+priv fn write_data_page(rows: u64, nulls: u64, encoding: Encoding, codec: CompressionCodec, mut sc: WriterScratch, mut out: Vec<u8>) -> u64 {
+    let is_packed: bool = codec == .Zstd && !sc.raw.is_empty()
+    if is_packed {
+        compress_values(sc.raw, mut sc.zstd, mut sc.packed)
+        is_packed = sc.packed.len() < sc.raw.len()
+    }
+    let level_bytes: u64 = sc.levels.len()
+    let stored: u64 = level_bytes + if is_packed { sc.packed.len() } else { sc.raw.len() }
+    let at: u64 = out.len()
+    let last_id: i16 = 0
+    write_page_sizes(3, level_bytes + sc.raw.len(), stored, mut last_id, mut out)
+    thrift_write_field(mut out, mut last_id, 8, CT_STRUCT)
+    let v2_id: i16 = 0
+    thrift_write_i32_field(mut out, mut v2_id, 1, rows.to_i32())
+    thrift_write_i32_field(mut out, mut v2_id, 2, nulls.to_i32())
+    thrift_write_i32_field(mut out, mut v2_id, 3, rows.to_i32())
+    thrift_write_i32_field(mut out, mut v2_id, 4, encoding_code(encoding))
+    thrift_write_i32_field(mut out, mut v2_id, 5, level_bytes.to_i32())
+    thrift_write_i32_field(mut out, mut v2_id, 6, 0)
+    thrift_write_bool_field(mut out, mut v2_id, 7, is_packed)
+    out.push_byte(CT_STOP)
+    out.push_byte(CT_STOP)
+    let header: u64 = out.len() - at
+    out.push_bytes(sc.levels)
+    if is_packed { out.push_bytes(sc.packed) } else { out.push_bytes(sc.raw) }
+    header + level_bytes + sc.raw.len()
+}
+
+/// Append one column chunk, which starts at file offset `file_at`, and describe it.
+priv fn write_column_chunk(
+    spec: Column.Spec,
+    col: Column,
+    options: Writer.Options,
+    file_at: u64,
+    mut sc: WriterScratch,
+    mut out: Vec<u8>,
+) -> ColumnMetaData {
+    let base: u64 = out.len()
+    let with_dict: bool = spec.encoding == .RleDictionary && build_dictionary(col, options.dictionary_bytes, mut sc.dict)
+    let encoding: Encoding = if spec.encoding == .RleDictionary && !with_dict { .Plain } else { spec.encoding }
+    let raw_total: u64 = 0
+    if with_dict { raw_total += write_dictionary_page(col, options.codec, mut sc, mut out) }
+    let data_at: u64 = file_at + (out.len() - base)
+    let from: u64 = 0
+    let codes_done: u64 = 0
+    loop {
+        let to: u64 = page_end(col, from, encoding, options)
+        sc.levels.clear()
+        let nulls: u64 = if spec.is_optional && to > from { encode_levels(col, from, to, mut sc) } else { 0 }
+        let count: u64 = to - from - nulls
+        encode_values(col, from, to, encoding, codes_done, count, mut sc)
+        raw_total += write_data_page(to - from, nulls, encoding, options.codec, mut sc, mut out)
+        codes_done += count
+        from = to
+        if from >= col.len { break }
+    }
+    let encodings: Vec<Encoding> = [.Rle, encoding]
+    if with_dict { encodings.push(.Plain) }
+    ColumnMetaData {
+        phys_type: spec.phys_type,
+        encodings: move encodings,
+        path_in_schema: [spec.name.clone()],
+        codec: options.codec,
+        num_values: col.len.to_i64(),
+        total_uncompressed_size: raw_total.to_i64(),
+        total_compressed_size: (out.len() - base).to_i64(),
+        data_page_offset: data_at.to_i64(),
+        index_page_offset: .None,
+        dictionary_page_offset: if with_dict { .Some(file_at.to_i64()) } else { .None },
+        statistics: .Some(column_statistics(col, spec)),
+    }
+}

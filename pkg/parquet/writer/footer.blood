@@ -1,0 +1,125 @@
+/// `FileMetaData` encoding.
+namespace parquet
+
+/// `ConvertedType` code for `logical`, for readers that predate `LogicalType`.
+priv fn converted_type(logical: LogicalType) -> Option<i32> {
+    match logical {
+        .Unannotated => .None,
+        .Utf8 => .Some(0),
+        .Int { bits, is_signed } => {
+            let first: i32 = if is_signed { 15 } else { 11 }
+            .Some(first + (if bits == 8 { 0 } else if bits == 16 { 1 } else if bits == 32 { 2 } else { 3 }))
+        },
+    }
+}
+
+priv fn encode_logical_type(logical: LogicalType, mut last_id: i16, mut out: Vec<u8>) {
+    if logical == .Unannotated { return }
+    thrift_write_field(mut out, mut last_id, 10, CT_STRUCT)
+    let union_id: i16 = 0
+    if logical is .Int { bits, is_signed } {
+        thrift_write_field(mut out, mut union_id, 10, CT_STRUCT)
+        let int_id: i16 = 0
+        thrift_write_field(mut out, mut int_id, 1, CT_BYTE)
+        out.push_byte(bits.to_u8())
+        thrift_write_bool_field(mut out, mut int_id, 2, is_signed)
+    } else {
+        thrift_write_field(mut out, mut union_id, 1, CT_STRUCT)
+    }
+    out.push_byte(CT_STOP)
+    out.push_byte(CT_STOP)
+}
+
+priv fn encode_schema(specs: [Column.Spec], mut out: Vec<u8>) {
+    let root_id: i16 = 0
+    thrift_write_binary_field(mut out, mut root_id, 4, std.bytes.of_str("schema"))
+    thrift_write_i32_field(mut out, mut root_id, 5, specs.len().to_i32())
+    out.push_byte(CT_STOP)
+    for spec in specs {
+        let last_id: i16 = 0
+        thrift_write_i32_field(mut out, mut last_id, 1, physical_type_code(spec.phys_type))
+        if spec.type_length > 0 { thrift_write_i32_field(mut out, mut last_id, 2, spec.type_length.to_i32()) }
+        thrift_write_i32_field(mut out, mut last_id, 3, if spec.is_optional { 1 } else { 0 })
+        thrift_write_binary_field(mut out, mut last_id, 4, std.bytes.of_str(spec.name))
+        if converted_type(spec.logical) is .Some(code) { thrift_write_i32_field(mut out, mut last_id, 6, code) }
+        encode_logical_type(spec.logical, mut last_id, mut out)
+        out.push_byte(CT_STOP)
+    }
+}
+
+priv fn encode_statistics(st: Statistics, mut out: Vec<u8>) {
+    let last_id: i16 = 0
+    if st.null_count is .Some(n) { thrift_write_i64_field(mut out, mut last_id, 3, n) }
+    if st.has_max_value { thrift_write_binary_field(mut out, mut last_id, 5, st.max_value) }
+    if st.has_min_value { thrift_write_binary_field(mut out, mut last_id, 6, st.min_value) }
+    out.push_byte(CT_STOP)
+}
+
+priv fn encode_column_metadata(cm: ColumnMetaData, mut out: Vec<u8>) {
+    let last_id: i16 = 0
+    thrift_write_i32_field(mut out, mut last_id, 1, physical_type_code(cm.phys_type))
+    thrift_write_list_field(mut out, mut last_id, 2, CT_I32, cm.encodings.len())
+    for e in cm.encodings { thrift_write_uvarint(mut out, bind.zigzag(encoding_code(e).to_i64())) }
+    thrift_write_list_field(mut out, mut last_id, 3, CT_BINARY, cm.path_in_schema.len())
+    for part in cm.path_in_schema { thrift_write_binary(mut out, std.bytes.of_str(part)) }
+    thrift_write_i32_field(mut out, mut last_id, 4, codec_code(cm.codec))
+    thrift_write_i64_field(mut out, mut last_id, 5, cm.num_values)
+    thrift_write_i64_field(mut out, mut last_id, 6, cm.total_uncompressed_size)
+    thrift_write_i64_field(mut out, mut last_id, 7, cm.total_compressed_size)
+    thrift_write_i64_field(mut out, mut last_id, 9, cm.data_page_offset)
+    if cm.dictionary_page_offset is .Some(at) { thrift_write_i64_field(mut out, mut last_id, 11, at) }
+    if cm.statistics is .Some(st) {
+        thrift_write_field(mut out, mut last_id, 12, CT_STRUCT)
+        encode_statistics(st, mut out)
+    }
+    out.push_byte(CT_STOP)
+}
+
+priv fn encode_row_group(rg: RowGroup, mut out: Vec<u8>) {
+    let last_id: i16 = 0
+    thrift_write_list_field(mut out, mut last_id, 1, CT_STRUCT, rg.columns.len())
+    for chunk in rg.columns {
+        let chunk_id: i16 = 0
+        thrift_write_i64_field(mut out, mut chunk_id, 2, chunk.file_offset)
+        if chunk.meta_data is .Some(cm) {
+            thrift_write_field(mut out, mut chunk_id, 3, CT_STRUCT)
+            encode_column_metadata(cm, mut out)
+        }
+        out.push_byte(CT_STOP)
+    }
+    thrift_write_i64_field(mut out, mut last_id, 2, rg.total_byte_size)
+    thrift_write_i64_field(mut out, mut last_id, 3, rg.num_rows)
+    if rg.file_offset is .Some(at) { thrift_write_i64_field(mut out, mut last_id, 5, at) }
+    if rg.total_compressed_size is .Some(n) { thrift_write_i64_field(mut out, mut last_id, 6, n) }
+    out.push_byte(CT_STOP)
+}
+
+/// Append the `FileMetaData` struct of `w` to `out`.
+priv fn encode_footer(w: Writer, mut out: Vec<u8>) {
+    let last_id: i16 = 0
+    thrift_write_i32_field(mut out, mut last_id, 1, 2)
+    thrift_write_list_field(mut out, mut last_id, 2, CT_STRUCT, w.specs.len() + 1)
+    encode_schema(w.specs, mut out)
+    thrift_write_i64_field(mut out, mut last_id, 3, w.num_rows.to_i64())
+    thrift_write_list_field(mut out, mut last_id, 4, CT_STRUCT, w.row_groups.len())
+    for rg in w.row_groups { encode_row_group(rg, mut out) }
+    if !w.metadata.is_empty() {
+        thrift_write_list_field(mut out, mut last_id, 5, CT_STRUCT, w.metadata.len())
+        for kv in w.metadata {
+            let kv_id: i16 = 0
+            thrift_write_binary_field(mut out, mut kv_id, 1, std.bytes.of_str(kv.key))
+            if kv.value is .Some(v) { thrift_write_binary_field(mut out, mut kv_id, 2, std.bytes.of_str(v)) }
+            out.push_byte(CT_STOP)
+        }
+    }
+    thrift_write_binary_field(mut out, mut last_id, 6, std.bytes.of_str(CREATED_BY))
+    // One `TYPE_ORDER` per column: the bounds follow the order each type defines.
+    thrift_write_list_field(mut out, mut last_id, 7, CT_STRUCT, w.specs.len())
+    for _ in 0..w.specs.len() {
+        let order_id: i16 = 0
+        thrift_write_field(mut out, mut order_id, 1, CT_STRUCT)
+        out.push_byte(CT_STOP)
+        out.push_byte(CT_STOP)
+    }
+    out.push_byte(CT_STOP)
+}

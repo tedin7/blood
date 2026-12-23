@@ -1,0 +1,127 @@
+/// RLE/Bit-Packed Hybrid and `DELTA_BINARY_PACKED` encoders.
+namespace parquet
+
+priv const DELTA_BLOCK: u64 = 128
+priv const DELTA_MINIBLOCKS: u64 = 4
+priv const DELTA_MINI: u64 = 32
+
+/// LSB-first bit accumulator.
+@derive(Copy)
+priv struct BitPacker {
+    priv acc: u64,
+    priv used: u64,
+}
+
+/// Append the low `bw` bits of `v` (`1 <= bw <= 64`, higher bits already clear).
+@inline(always)
+@overflow(wrap)
+priv fn BitPacker.push(mut p: BitPacker, v: u64, bw: u64, mut out: Vec<u8>) {
+    p.acc |= v << p.used
+    let total: u64 = p.used + bw
+    if total < 64 {
+        p.used = total
+        return
+    }
+    out.push_u64_le(p.acc)
+    let rest: u64 = total - 64
+    p.acc = if rest == 0 { 0 } else { v >> (bw - rest) }
+    p.used = rest
+}
+
+/// Write the remaining bits, padded with zeros to a whole byte.
+priv fn BitPacker.flush(mut p: BitPacker, mut out: Vec<u8>) {
+    while p.used > 0 {
+        out.push_byte(p.acc.to_u8())
+        p.acc >>= 8
+        p.used -= if p.used < 8 { p.used } else { 8 }
+    }
+}
+
+/// Bits needed for `v` (`0` for `0`).
+@inline
+priv fn bit_width(v: u64) -> u64 {
+    64 - v.leading_zeros()
+}
+
+/// Write `vals` as whole bit-packed groups of 8, padding the last group with zeros.
+priv fn write_packed_groups(vals: [u32], bw: u64, mut out: Vec<u8>) {
+    if vals.is_empty() { return }
+    let groups: u64 = (vals.len() + 7) / 8
+    thrift_write_uvarint(mut out, (groups << 1) | 1)
+    let p = BitPacker { acc: 0, used: 0 }
+    for v in vals { BitPacker.push(mut p, v.to_u64(), bw, mut out) }
+    for _ in vals.len()..groups * 8 { BitPacker.push(mut p, 0, bw, mut out) }
+    BitPacker.flush(mut p, mut out)
+}
+
+/// Append `vals` (each below `2^bw`, `1 <= bw <= 32`) as an RLE/Bit-Packed Hybrid stream without
+/// a length prefix: runs of 8 or more equal values become RLE, the rest is bit-packed.
+priv fn encode_rle_u32(vals: [u32], bw: u64, mut out: Vec<u8>) {
+    let n: u64 = vals.len()
+    let packed_from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let v: u32 = vals[i]
+        let end: u64 = i + 1
+        while end < n && vals[end] == v { end += 1 }
+        let run: u64 = end - i
+        if run < 8 {
+            // Bit-packed groups hold 8 values, so the next run can only start at a group boundary.
+            i += 8
+            continue
+        }
+        write_packed_groups(vals[packed_from..i], bw, mut out)
+        thrift_write_uvarint(mut out, run << 1)
+        for b in 0..(bw + 7) / 8 { out.push_byte((v.to_u64() >> (b * 8)).to_u8()) }
+        i = end
+        packed_from = end
+    }
+    if packed_from < n { write_packed_groups(vals[packed_from..n], bw, mut out) }
+}
+
+/// Append `vals` as `DELTA_BINARY_PACKED`. `INT32` columns pass `is_i32` so deltas wrap at 32 bits
+/// and never need more than 32 bits each.
+@overflow(wrap)
+priv fn encode_delta_i64(vals: [i64], is_i32: bool, mut out: Vec<u8>) {
+    let n: u64 = vals.len()
+    thrift_write_uvarint(mut out, DELTA_BLOCK)
+    thrift_write_uvarint(mut out, DELTA_MINIBLOCKS)
+    thrift_write_uvarint(mut out, n)
+    thrift_write_uvarint(mut out, bind.zigzag(if n == 0 { 0 } else { vals[0] }))
+    let deltas: [i64; 128] = [0i64; 128]
+    let at: u64 = 1
+    while at < n {
+        let take: u64 = std.num.min(n - at, DELTA_BLOCK)
+        let lowest: i64 = std.i64.MAX
+        for k in 0..take {
+            let wide: i64 = vals[at + k] - vals[at + k - 1]
+            let d: i64 = if is_i32 { wide.to_i32().to_i64() } else { wide }
+            deltas[k] = d
+            if d < lowest { lowest = d }
+        }
+        thrift_write_uvarint(mut out, bind.zigzag(lowest))
+        write_miniblocks(deltas[0..take], lowest, mut out)
+        at += take
+    }
+}
+
+/// Write the four bit widths of a block, then each miniblock that holds at least one delta.
+@overflow(wrap)
+priv fn write_miniblocks(deltas: [i64], lowest: i64, mut out: Vec<u8>) {
+    let widths: [u64; 4] = [0u64; 4]
+    for k in 0..deltas.len() {
+        let bw: u64 = bit_width((deltas[k] - lowest).to_u64())
+        if bw > widths[k / DELTA_MINI] { widths[k / DELTA_MINI] = bw }
+    }
+    for w in widths { out.push_byte(w.to_u8()) }
+    for m in 0..DELTA_MINIBLOCKS {
+        let from: u64 = m * DELTA_MINI
+        if from >= deltas.len() || widths[m] == 0 { continue }
+        let p = BitPacker { acc: 0, used: 0 }
+        for k in from..from + DELTA_MINI {
+            let v: u64 = if k < deltas.len() { (deltas[k] - lowest).to_u64() } else { 0 }
+            BitPacker.push(mut p, v, widths[m], mut out)
+        }
+        BitPacker.flush(mut p, mut out)
+    }
+}

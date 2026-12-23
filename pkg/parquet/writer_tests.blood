@@ -1,0 +1,262 @@
+/// Writer and row-group column reads: round trips, layout choices and damaged input.
+namespace parquet
+
+priv fn spec(name: str, pt: PhysicalType, encoding: Encoding) -> Column.Spec {
+    Column.Spec { name: name.clone(), phys_type: pt, type_length: if pt == .FixedLenByteArray { 3 } else { 0 }, encoding }
+}
+
+/// One file with `groups` as its row groups.
+priv fn write_file(specs: Vec<Column.Spec>, options: Writer.Options, groups: Vec<Vec<Column>>) -> Vec<u8> fails { Error } {
+    let w = Writer.new(specs.clone(), options)?
+    let out: Vec<u8> = []
+    for group in groups { w.write_row_group(group, mut out)? }
+    w.finish(mut out)?
+    out
+}
+
+/// Whether `got` holds the same rows as `want`, compared through the public accessors.
+priv fn same_rows(got: Column, want: Column) -> bool {
+    if got.len() != want.len() || got.null_count() != want.null_count() { return false }
+    for row in 0..want.len() {
+        if got.is_null(row) != want.is_null(row) { return false }
+        let same: bool = match want.phys_type() {
+            .Int32 => got.i32s()[row] == want.i32s()[row],
+            .Int64 => got.i64s()[row] == want.i64s()[row],
+            .Double => got.f64s()[row].to_bits() == want.f64s()[row].to_bits(),
+            _ => std.bytes.eq(got.bytes_at(row), want.bytes_at(row)),
+        }
+        if !same { return false }
+    }
+    true
+}
+
+/// Write `col` alone with each codec and small and large pages, and read every variant back.
+priv fn survives(col: Column, encoding: Encoding) -> bool fails { Error } {
+    for codec in [CompressionCodec.Uncompressed, CompressionCodec.Zstd] {
+        for page_rows in [7u64, 64u64, 100_000u64] {
+            let options = Writer.Options { codec, page_rows, page_bytes: page_rows * 16 }
+            let file = write_file([spec("c", col.phys_type(), encoding)], options, [[col.clone()]])?
+            let meta = read_metadata_slice(file)?
+            let sc = QueryScratch.new()
+            if !same_rows(read_column_slice(file, meta, 0, 0, mut sc)?, col) { return false }
+        }
+    }
+    true
+}
+
+/// `rows` values per type where `is_null` picks the null rows; values repeat every `distinct` rows.
+priv fn sample(pt: PhysicalType, rows: u64, distinct: u64, is_null: u64 -> bool) -> Column {
+    let c = if pt == .FixedLenByteArray { Column.fixed(3) } else { empty_column(pt, if pt == .Int32 { 4 } else { 8 }) }
+    for row in 0..rows {
+        let v: u64 = (row % distinct) * 2_654_435_761
+        if is_null(row) { c.push_null(); continue }
+        match pt {
+            .Int32 => c.push_i32(v.to_i32()),
+            .Int64 => c.push_i64((v * 1_000_003).to_i64()),
+            .Double => c.push_f64(v.to_f64() / 7.0),
+            .ByteArray => c.push_bytes(std.bytes.of_str("$v")[0..(row % distinct) % 8]),
+            _ => c.push_bytes([v.to_u8(), (v >> 8).to_u8(), 7u8]),
+        }
+    }
+    c
+}
+
+test "every type and encoding survives a round trip with and without nulls" {
+    for pt in [PhysicalType.Int32, PhysicalType.Int64, PhysicalType.Double, PhysicalType.ByteArray, PhysicalType.FixedLenByteArray] {
+        for encoding in [Encoding.RleDictionary, Encoding.Plain, Encoding.DeltaBinaryPacked] {
+            if encoding == .DeltaBinaryPacked && !(pt is .Int32 | .Int64) { continue }
+            for distinct in [1u64, 5u64, 100_000u64] {
+                assert survives(sample(pt, 333, distinct, { _ => false }), encoding)?
+                assert survives(sample(pt, 333, distinct, { row => row % 3 == 1 }), encoding)?
+                assert survives(sample(pt, 333, distinct, { row => row < 150 || row > 300 }), encoding)?
+                assert survives(sample(pt, 65, distinct, { _ => true }), encoding)?
+            }
+        }
+    }
+}
+
+test "integer extremes survive delta encoding at every bit width" {
+    let wide: Vec<i64> = [std.i64.MIN, std.i64.MAX, 0, -1, std.i64.MIN, std.i64.MIN, 1]
+    let narrow: Vec<i32> = [std.i32.MIN, std.i32.MAX, 0, -1, std.i32.MIN, std.i32.MIN, 1]
+    for bits in 0..63 {
+        wide.push((1u64 << bits).to_i64())
+        wide.push(0)
+        narrow.push((1u32 << (bits % 31).to_u32()).to_i32())
+        narrow.push(0)
+    }
+    assert survives(Column.from_i64s(move wide), .DeltaBinaryPacked)?
+    assert survives(Column.from_i32s(move narrow), .DeltaBinaryPacked)?
+}
+
+test "doubles keep NaN, infinities and the sign of zero" {
+    let c = Column.double()
+    for v in [std.f64.from_bits(0x7ff8_0000_0000_0001), 1.0 / 0.0, -1.0 / 0.0, 0.0, -0.0, 5e-324] { c.push_f64(v) }
+    assert survives(c, .RleDictionary)?
+    assert survives(c, .Plain)?
+}
+
+test "one row group and one column can be read without touching the others" {
+    let a = sample(.Int64, 100, 100, { _ => false })
+    let b = sample(.FixedLenByteArray, 100, 9, { row => row % 2 == 0 })
+    let c = sample(.Int64, 40, 3, { _ => false })
+    let d = sample(.FixedLenByteArray, 40, 40, { _ => false })
+    let specs: Vec<Column.Spec> = [spec("n", .Int64, .Plain), spec("k", .FixedLenByteArray, .RleDictionary)]
+    let file = write_file(specs, Writer.Options {}, [[a.clone(), b.clone()], [c.clone(), d.clone()]])?
+    let meta = read_metadata_slice(file)?
+    assert meta.num_rows == 140
+    let range = column_chunk_range(meta, 1, 1, file.len())?
+    // Only the named range is handed over, so nothing else can have been read.
+    let chunk: Vec<u8> = []
+    chunk.push_bytes(file[range.at..range.at + range.len])
+    let sc = QueryScratch.new()
+    assert same_rows(read_column_chunk(chunk, meta, 1, 1, mut sc)?, d)
+    assert same_rows(read_column_slice(file, meta, 0, 1, mut sc)?, b)
+    assert same_rows(read_column_slice(file, meta, 1, 0, mut sc)?, c)
+}
+
+test "files without rows stay readable" {
+    let none = write_file([spec("n", .Int64, .Plain)], Writer.Options {}, [])?
+    assert read_metadata_slice(none)?.row_groups.is_empty()
+    let empty = write_file([spec("n", .Int64, .RleDictionary)], Writer.Options {}, [[Column.int64()]])?
+    let sc = QueryScratch.new()
+    assert read_column_slice(empty, read_metadata_slice(empty)?, 0, 0, mut sc)?.is_empty()
+}
+
+test "a dictionary is used only when it saves space" {
+    let repeated = sample(.Int64, 1000, 4, { _ => false })
+    let distinct = sample(.Int64, 1000, 1000, { _ => false })
+    let options = Writer.Options { codec: .Uncompressed }
+    let small = write_file([spec("n", .Int64, .RleDictionary)], options, [[move repeated]])?
+    let large = write_file([spec("n", .Int64, .RleDictionary)], options, [[move distinct]])?
+    assert small.len() < 1000
+    assert large.len() > 8000 && large.len() < 8300
+}
+
+test "statistics hold the exact bounds and prune row groups" {
+    let n = Column.from_i64s([5, -3, 9])
+    let s = Column.byte_array()
+    s.push_bytes(std.bytes.of_str("b"))
+    s.push_null()
+    s.push_bytes(std.bytes.of_str("abc"))
+    let file = write_file([spec("n", .Int64, .Plain), spec("s", .ByteArray, .Plain)], Writer.Options {}, [[move n, move s]])?
+    let meta = read_metadata_slice(file)?
+    let at = find_column(meta, "s")?
+    let .Some(cm) = meta.row_groups[0].columns[at].meta_data else { assert false; return }
+    let .Some(st) = cm.statistics else { assert false; return }
+    assert st.min_value.to_str()? == "abc" && st.max_value.to_str()? == "b"
+    assert st.null_count == .Some(1)
+    assert !row_group_can_match(meta, 0, [Predicate { col_index: 0, op: .Gt, value: .Int { v: 9 } }])?
+    assert row_group_can_match(meta, 0, [Predicate { col_index: 0, op: .Ge, value: .Int { v: 9 } }])?
+}
+
+test "fixed-width bounds prune row groups" {
+    let k = Column.fixed(3)
+    k.push_bytes([1u8, 200u8, 0u8])
+    k.push_bytes([2u8, 0u8, 0u8])
+    let file = write_file([spec("k", .FixedLenByteArray, .Plain)], Writer.Options {}, [[move k]])?
+    let meta = read_metadata_slice(file)?
+    let above: Vec<u8> = [2u8, 0u8, 1u8]
+    let inside: Vec<u8> = [1u8, 255u8, 0u8]
+    assert !row_group_can_match(meta, 0, [Predicate { col_index: 0, op: .Eq, value: .Bytes { v: move above } }])?
+    assert row_group_can_match(meta, 0, [Predicate { col_index: 0, op: .Eq, value: .Bytes { v: move inside } }])?
+}
+
+test "unsigned columns order their bounds as unsigned" {
+    let specs: Vec<Column.Spec> = [Column.Spec { name: "u", phys_type: .Int64, logical: .Int { bits: 64, is_signed: false } }]
+    let file = write_file(specs, Writer.Options {}, [[Column.from_i64s([-1, 2, 7])]])?
+    let .Some(cm) = read_metadata_slice(file)?.row_groups[0].columns[0].meta_data else { assert false; return }
+    let .Some(st) = cm.statistics else { assert false; return }
+    assert std.bytes.load_i64_le(st.min_value, 0) == 2
+    assert std.bytes.load_i64_le(st.max_value, 0) == -1
+}
+
+test "footer metadata comes back" {
+    let w = Writer.new([spec("n", .Int32, .Plain)], Writer.Options {})?
+    w.push_metadata("origin", "sensor \u{e9}")
+    let out: Vec<u8> = []
+    w.finish(mut out)?
+    let meta = read_metadata_slice(out)?
+    assert meta.key_value_metadata[0].key == "origin"
+    assert meta.key_value_metadata[0].value == .Some("sensor \u{e9}")
+}
+
+priv fn refused(columns: Vec<Column>) -> bool fails { Error } {
+    let w = Writer.new([Column.Spec { name: "n", phys_type: .Int64, is_optional: false }, spec("k", .FixedLenByteArray, .Plain)], Writer.Options {})?
+    let out: Vec<u8> = []
+    let got: Result<(), Error> = try w.write_row_group(columns, mut out)
+    got.is_err() && out.is_empty() && w.num_rows() == 0
+}
+
+test "a row group that breaks the schema is refused before any byte is written" {
+    let k = sample(.FixedLenByteArray, 2, 2, { _ => false })
+    let nulls = Column.int64()
+    nulls.push_i64(1)
+    nulls.push_null()
+    assert refused([Column.from_i64s([1, 2])])?
+    assert refused([Column.from_i32s([1, 2]), k.clone()])?
+    assert refused([Column.from_i64s([1]), k.clone()])?
+    assert refused([move nulls, k.clone()])?
+    let wide = Column.fixed(4)
+    wide.push_null()
+    wide.push_null()
+    assert refused([Column.from_i64s([1, 2]), move wide])?
+}
+
+test "schemas the writer cannot store are refused" {
+    for bad in [
+        Column.Spec { name: "a", phys_type: .Int96 },
+        Column.Spec { name: "a", phys_type: .FixedLenByteArray },
+        Column.Spec { name: "a", phys_type: .Int64, type_length: 8 },
+        Column.Spec { name: "a", phys_type: .Int64, logical: .Utf8 },
+        Column.Spec { name: "a", phys_type: .Double, encoding: .DeltaBinaryPacked },
+    ] {
+        let got: Result<Writer, Error> = try Writer.new([bad.clone()], Writer.Options {})
+        assert got.is_err()
+    }
+    let gzip: Result<Writer, Error> = try Writer.new([spec("a", .Int64, .Plain)], Writer.Options { codec: .Gzip })
+    assert gzip.is_err()
+}
+
+/// Read every column of every row group; the row count, or the first failure.
+priv fn read_all(file: [u8]) -> u64 fails { Error } {
+    let meta = read_metadata_slice(file)?
+    let sc = QueryScratch.new()
+    let rows: u64 = 0
+    for g in 0..meta.row_groups.len() {
+        for c in 0..meta.leaves.len() { rows += read_column_slice(file, meta, g, c, mut sc)?.len() }
+    }
+    rows
+}
+
+priv fn damaged_sample() -> Vec<u8> fails { Error } {
+    let cols: Vec<Column> = [
+        sample(.Int64, 90, 90, { row => row % 5 == 0 }),
+        sample(.ByteArray, 90, 6, { row => row % 4 == 0 }),
+        sample(.FixedLenByteArray, 90, 11, { row => row % 7 == 0 }),
+    ]
+    let specs: Vec<Column.Spec> = [spec("d", .Int64, .DeltaBinaryPacked), spec("s", .ByteArray, .RleDictionary), spec("k", .FixedLenByteArray, .RleDictionary)]
+    write_file(specs, Writer.Options { codec: .Uncompressed, page_rows: 32 }, [move cols])?
+}
+
+test "a file cut at any byte fails instead of reading" {
+    let file = damaged_sample()?
+    assert read_all(file)? == 270
+    for n in 0..file.len() {
+        let got: Result<u64, Error> = try read_all(file[0..n])
+        assert got.is_err()
+    }
+}
+
+test "a flipped byte anywhere ends in a result or a typed failure" {
+    let file = damaged_sample()?
+    let finished: u64 = 0
+    for at in 0..file.len() {
+        for mask in [0x01u8, 0x80u8, 0xffu8] {
+            let bad = file.clone()
+            bad[at] = bad[at] ^ mask
+            let _ = try read_all(bad)
+            finished += 1
+        }
+    }
+    assert finished == file.len() * 3
+}

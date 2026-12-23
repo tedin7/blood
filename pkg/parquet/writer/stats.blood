@@ -1,0 +1,72 @@
+/// Column-chunk statistics for the footer.
+namespace parquet
+
+/// Longest `BYTE_ARRAY` bound written; chunks with a longer minimum or maximum carry only a null count.
+priv const MAX_STAT_BYTES: u64 = 4096
+
+/// Whether the value of row `a` sorts before row `b` in the column's type-defined order.
+@inline
+priv fn sorts_before(col: Column, is_unsigned: bool, a: u64, b: u64) -> bool {
+    match col.phys_type {
+        .Int32 => if is_unsigned { col.i32s[a].to_u32() < col.i32s[b].to_u32() } else { col.i32s[a] < col.i32s[b] },
+        .Int64 => if is_unsigned { col.i64s[a].to_u64() < col.i64s[b].to_u64() } else { col.i64s[a] < col.i64s[b] },
+        .Double => col.f64s[a] < col.f64s[b],
+        _ => cmp_byte_slices(col.bytes_at(a), col.bytes_at(b)) < 0,
+    }
+}
+
+/// Bytes of `row` as `Statistics.min_value`/`max_value` store them. Zero doubles take the sign that
+/// keeps the bound safe for readers that tell `-0.0` from `0.0`.
+priv fn stat_value(col: Column, row: u64, is_min: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match col.phys_type {
+        .Int32 => out.push_u32_le(col.i32s[row].to_u32()),
+        .Int64 => out.push_u64_le(col.i64s[row].to_u64()),
+        .Double => {
+            let v: f64 = col.f64s[row]
+            let bound: f64 = if v != 0.0 { v } else if is_min { -0.0 } else { 0.0 }
+            out.push_u64_le(bound.to_bits())
+        },
+        _ => out.push_bytes(col.bytes_at(row)),
+    }
+    out
+}
+
+/// Rows holding the smallest and largest value, skipping nulls and NaNs.
+priv fn find_bounds(col: Column, is_unsigned: bool) -> Option<(u64, u64)> {
+    let bounds: Option<(u64, u64)> = .None
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let found: bool = false
+    for row in 0..col.len {
+        if col.is_null(row) || (col.phys_type == .Double && std.f64.is_nan(col.f64s[row])) { continue }
+        if !found {
+            found = true
+            lo = row
+            hi = row
+        } else if sorts_before(col, is_unsigned, row, lo) {
+            lo = row
+        } else if sorts_before(col, is_unsigned, hi, row) {
+            hi = row
+        }
+    }
+    if found { bounds = .Some((lo, hi)) }
+    bounds
+}
+
+priv fn column_statistics(col: Column, spec: Column.Spec) -> Statistics {
+    let st = Statistics.empty()
+    st.null_count = .Some(col.null_count.to_i64())
+    let is_unsigned: bool = spec.logical is .Int { is_signed, .. } && !is_signed
+    if find_bounds(col, is_unsigned) is .Some(rows) {
+        let lo = stat_value(col, rows.0, true)
+        let hi = stat_value(col, rows.1, false)
+        if lo.len() <= MAX_STAT_BYTES && hi.len() <= MAX_STAT_BYTES {
+            st.has_min_value = true
+            st.has_max_value = true
+            st.min_value = move lo
+            st.max_value = move hi
+        }
+    }
+    st
+}
