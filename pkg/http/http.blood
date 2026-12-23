@@ -11,6 +11,12 @@ pub const http.MAX_HEAD: u64 = 8192;
 /// The most header lines accepted in one request; more is `431`.
 pub const http.MAX_HEADERS: u64 = 32;
 
+/// The longest request head a server's [[Config.max_head]] can allow.
+pub const http.MAX_HEAD_CEILING: u64 = 262_144;
+
+/// The most header lines a server's [[Config.max_headers]] can allow.
+pub const http.MAX_HEADERS_CEILING: u64 = 1024;
+
 /// Per-connection parser and body limits. The defaults match [[MAX_HEAD]],
 /// [[MAX_HEADERS]] and [[Config.max_body]]; raise them with
 /// [[Conn.with_limits]] for an edge that accepts large headers or uploads.

@@ -28,6 +28,13 @@ namespace http
 pub struct Config {
     /// The largest request body accepted; a longer one is refused with `413`.
     pub max_body: u64 = 1048576,
+    /// The longest request head accepted, request line through the blank line; a longer one is
+    /// refused with `431` (`414` when the target alone overflows). At most [[MAX_HEAD_CEILING]].
+    /// A connection holds this much only while such a head arrives, never while idle.
+    pub max_head: u64 = http.MAX_HEAD,
+    /// The most header lines accepted in one request; more is `431`. At most
+    /// [[MAX_HEADERS_CEILING]].
+    pub max_headers: u64 = http.MAX_HEADERS,
     /// Max wire bytes permitted for a chunked request body (`0` = `max_body * 2 + 65536`),
     /// bounding chunk-extension framing amplification (`413` past the cap).
     pub max_chunked_wire: u64 = 0,
@@ -246,7 +253,8 @@ priv fn set_state(mut c: Conn, mode: u8, until_ms: u64, aux: u32, flags: u8) {
 priv fn fresh_state(cfg: Config, now_ms: u64) -> ConnState {
     ConnState {
         until_ms: sat_add_u64(now_ms, cfg.idle_ms), aux: 0,
-        max_head: 8192, max_body: 0, max_headers: 32,
+        max_head: std.num.min<u64>(cfg.max_head, http.MAX_HEAD_CEILING).to_u32(), max_body: 0,
+        max_headers: std.num.min<u64>(cfg.max_headers, http.MAX_HEADERS_CEILING).to_u16(),
         mode: PHASE_READING, flags: 0,
     }
 }

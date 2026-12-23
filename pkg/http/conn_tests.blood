@@ -1515,3 +1515,53 @@ test "feed_raw grows a wipe-marked upgraded rx with conn_reserve_rx_wipe capacit
     assert c.rx.len() == expected.len() && c.rx.view_of().eq(expected.view_of())
 }
 
+/// A head with `Host`, a hundred other fields and a 16 KiB cookie: 102 fields, about 17 KiB.
+priv fn wide_head(target: str) -> str {
+    let head: str = "GET ${target} HTTP/1.1\r\nHost: x\r\n"
+    for i in 0..100 { head.push("X-H${i}: 1\r\n") }
+    head.push("Cookie: session=")
+    head.push(std.text.repeat("c", 16_384))
+    head.push("\r\n\r\n")
+    head
+}
+
+/// Feeds `head` in 1000-byte reads under `cfg` and returns the answer's status line.
+priv fn answer_in_pieces(mut c: Conn, mut app: Echo, head: str, cfg: Config) -> str {
+    let from: u64 = 0
+    while from < head.len() {
+        let to: u64 = std.num.min<u64>(from + 1000, head.len())
+        c.rx.push_str(head[from..to])
+        received_echo(mut c, mut app, echo_routes(), cfg, at(1))
+        from = to
+    }
+    let answer: str = unsent(c)
+    answer[0..answer.find("\r\n") ?? 0].clone()
+}
+
+test "a Config raises the head limits for many fields and a long cookie arriving in pieces" {
+    let cfg: Config = Config { max_head: 32_768, max_headers: 128 }
+    let c = Conn.open(cfg, 0)
+    let app = Echo { hits: 0 }
+    assert answer_in_pieces(mut c, mut app, wide_head("/"), cfg) == "HTTP/1.1 200 OK"
+    assert app.hits == 1
+    // An idle keep-alive gives the grown buffer back.
+    write_out(mut c, 2)
+    assert c.rx.cap() == 0
+
+    let strict = Conn.open(Config {}, 0)
+    assert answer_in_pieces(mut strict, mut app, wide_head("/"), Config {}) == "HTTP/1.1 431 Request Header Fields Too Large"
+}
+
+test "a head past the raised limits is still 431" {
+    let app = Echo { hits: 0 }
+    for cfg in [Config { max_head: 16_384, max_headers: 128 }, Config { max_head: 32_768, max_headers: 101 }] {
+        let c = Conn.open(cfg, 0)
+        assert answer_in_pieces(mut c, mut app, wide_head("/"), cfg) == "HTTP/1.1 431 Request Header Fields Too Large"
+    }
+    assert app.hits == 0
+}
+
+test "a Config cannot raise the head limits past their ceilings" {
+    let limits = Conn.open(Config { max_head: std.u64.MAX, max_headers: std.u64.MAX }, 0).limits()
+    assert limits.max_head == MAX_HEAD_CEILING && limits.max_headers == MAX_HEADERS_CEILING
+}

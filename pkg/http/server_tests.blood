@@ -190,6 +190,28 @@ test "Duplex preserves buffered prefix across reads, reports needs_recv, trims o
     }
 }
 
+test "a running server accepts a head past the default limits when its Config allows it" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, WorkerLane.None, PipeLane.None, SseHub.None } {
+        let (srv, handle): (BoundServer, ServerHandle) = BoundServer.bind(ServerConfig {
+            config: Config { max_head: 32_768, max_headers: 128 }, drain_ms: 100u64,
+        })?
+        defer handle.release()
+        let client: std.os.Fd = match (try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), srv.port()), Option.None)) {
+            .Ok(fd) => move fd,
+            .Err(err) => { srv.close(); fail err },
+        }
+        defer std.sys.Net.close_quiet(move client)
+        // About 17 KiB, which the server reads over several turns.
+        er_send_str(client, wide_head("/ok"))
+        let inner: ServerHandle = handle.share()
+        defer inner.release()
+        provide { StopAfterReplyEx(inner), Ticker.None } {
+            srv.run()?
+        }
+        assert std.text.contains(read_all_reply(client)?, "HTTP/1.1 200 OK")
+    }
+}
+
 test "BoundServer resolves ephemeral port 0, guards readiness after shutdown, and supports reload/tick stop" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, WorkerLane.None, PipeLane.None } {
         // 1. Bind port 0 and close without running; immediately rebind the same port.
