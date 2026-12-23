@@ -9,10 +9,10 @@ and is tested with MongoDB 7.0.
 ```blood
 let config = mongo.Config.from_uri("mongodb://app:secret@127.0.0.1:27017/shop?authSource=admin&maxPoolSize=50")?
 provide { mongo.Db.Live(config) } {
-    let cards = mongo.collection("cards")
-    cards.insert_one(bson.Doc.new().with_field("name", .String("Knight")).with_field("elixir", .Int32(3)))?
-    let cheap = bson.Doc.new().with_field("elixir", .Document(bson.Doc.new().with_field("$lte", .Int32(3))))
-    for card in cards.find(cheap, mongo.FindOptions { limit: 20 })? { println(card.to_json(.Simple)) }
+    let books = mongo.collection("books")
+    books.insert_one(bson.Doc.new().with_field("title", .String("Dune")).with_field("pages", .Int32(412)))?
+    let short = bson.Doc.new().with_field("pages", .Document(bson.Doc.new().with_field("$lte", .Int32(500))))
+    for book in books.find(short, mongo.FindOptions { limit: 20 })? { println(book.to_json(.Simple)) }
 }
 ```
 

@@ -5,9 +5,9 @@ priv fn one(key: str, n: i32) -> bson.Doc { bson.Doc.new().with_field(key.clone(
 test "find sends the filter and the options that are set" {
     provide { Db.Scripted } {
         Script.reply_docs([one("a", 1), one("a", 2)])
-        let found = collection("cards").find(one("a", 1), FindOptions { sort: one("b", -1), limit: 5 })?
+        let found = collection("books").find(one("a", 1), FindOptions { sort: one("b", -1), limit: 5 })?
         assert found == [one("a", 1), one("a", 2)]
-        assert Script.sent()[0].to_json(.Simple) == r#"{"find":"cards","filter":{"a":1},"sort":{"b":-1},"limit":5}"#
+        assert Script.sent()[0].to_json(.Simple) == r#"{"find":"books","filter":{"a":1},"sort":{"b":-1},"limit":5}"#
     }
 }
 

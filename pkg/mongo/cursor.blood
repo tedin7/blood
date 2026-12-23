@@ -5,9 +5,9 @@ namespace mongo
 /// must be ended with [[Cursor.close]] or [[Cursor.collect]]. One task uses it at a time.
 ///
 /// ```blood
-/// let cards = cards.find_cursor(filter)?
-/// defer cards.close()
-/// while cards.advance()? { use_it(cards.current()?) }
+/// let cursor = books.find_cursor(filter)?
+/// defer cursor.close()
+/// while cursor.advance()? { use_it(cursor.current()?) }
 /// ```
 pub linear struct Cursor {
     priv database: str,
