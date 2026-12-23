@@ -18,10 +18,20 @@ priv fn column_for_leaf(leaf: LeafColumn) -> Column fails { Error } {
     }
 }
 
-/// Append `count` `PLAIN` values from `src` as consecutive entries.
+/// Refuse `extra` more value bytes that would take `col` past `MAX_COLUMN_BYTES`. Callers ask before
+/// they allocate, so a small file cannot make a large allocation first.
+priv fn check_room(col: Column, extra: u64) fails { Error } {
+    if extra > MAX_COLUMN_BYTES - col.data.len() { fail .SizeLimit }
+}
+
+/// Append `count` `PLAIN` values, which must fill `src` exactly, as consecutive entries.
 priv fn append_plain(mut col: Column, src: [u8], count: u64) fails { Error } {
-    let min_size: u64 = if col.phys_type == .ByteArray { 4 } else { col.width }
-    if count > src.len() / min_size { fail .Truncated }
+    if col.phys_type == .ByteArray {
+        if count > src.len() / 4 { fail .Truncated }
+        check_room(col, src.len() - count * 4)?
+    } else if src.len() != count * col.width {
+        fail .InvalidPage
+    }
     match col.phys_type {
         .Int32 => {
             col.i32s.reserve(count)
@@ -47,8 +57,9 @@ priv fn append_plain(mut col: Column, src: [u8], count: u64) fails { Error } {
                 pos += len
                 col.offsets.push(col.data.len())
             }
+            if pos != src.len() { fail .InvalidPage }
         },
-        _ => col.data.push_bytes(src[0..count * col.width]),
+        _ => col.data.push_bytes(src),
     }
 }
 
@@ -75,14 +86,14 @@ priv fn append_dictionary(mut col: Column, sc: QueryScratch, count: u64, dict_le
             col.offsets.reserve(count)
             for code in codes {
                 let c: u64 = code.to_u64()
-                col.data.push_bytes(sc.dict_str_data[sc.dict_str_off[c]..sc.dict_str_off[c + 1]])
-                if col.data.len() > MAX_COLUMN_BYTES { fail .SizeLimit }
+                let v: [u8] = sc.dict_str_data[sc.dict_str_off[c]..sc.dict_str_off[c + 1]]
+                check_room(col, v.len())?
+                col.data.push_bytes(v)
                 col.offsets.push(col.data.len())
             }
         },
         _ => {
             let w: u64 = col.width
-            if count > MAX_COLUMN_BYTES / w { fail .SizeLimit }
             for code in codes {
                 let c: u64 = code.to_u64()
                 col.data.push_bytes(sc.dict_str_data[c * w..(c + 1) * w])
@@ -184,6 +195,9 @@ priv fn append_validity(mut col: Column, bits: [u64], rows: u64, all_valid: bool
 /// Decode the values of one prepared data page and append its rows to `col`.
 priv fn append_page(mut col: Column, p: PreparedPage, body: [u8], dict_len: Option<u64>, mut sc: QueryScratch) fails { Error } {
     let count: u64 = p.non_null
+    let rows: u64 = p.num_values
+    // Null rows take a slot as well, so this covers every allocation for the page.
+    if col.phys_type == .FixedLenByteArray { check_room(col, rows * col.width)? }
     let src: [u8] = if p.in_page_buf { sc.page_buf[p.val_start..p.val_start + p.val_len] } else { body[p.val_start..p.val_start + p.val_len] }
     if count > 0 {
         match p.encoding {
@@ -198,23 +212,18 @@ priv fn append_page(mut col: Column, p: PreparedPage, body: [u8], dict_len: Opti
             _ => fail .UnsupportedEncoding { code: encoding_code(p.encoding) },
         }
     }
-    let rows: u64 = p.num_values
     if !p.all_valid {
         match col.phys_type {
             .Int32 => spread_values(mut col.i32s, sc.def_bits, rows, count, 0),
             .Int64 => spread_values(mut col.i64s, sc.def_bits, rows, count, 0),
             .Double => spread_values(mut col.f64s, sc.def_bits, rows, count, 0.0),
             .ByteArray => spread_offsets(mut col.offsets, sc.def_bits, rows, count),
-            _ => {
-                if rows > MAX_COLUMN_BYTES / col.width { fail .SizeLimit }
-                spread_fixed(mut col.data, col.width, sc.def_bits, rows, count)
-            },
+            _ => spread_fixed(mut col.data, col.width, sc.def_bits, rows, count),
         }
     }
     append_validity(mut col, sc.def_bits, rows, p.all_valid)
     col.len += rows
     col.null_count += rows - count
-    if col.data.len() > MAX_COLUMN_BYTES { fail .SizeLimit }
 }
 
 /// File range holding column `col_idx` of row group `rg_idx`: the only bytes `read_column_chunk`
