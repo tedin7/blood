@@ -1825,6 +1825,7 @@ priv fn reactor_prepare_attempt(
     reactor_check_cancel(method, url, tok)?
     let _ = reactor_remaining_timeout(method, url, std.sys.Clock.now(), connect_dl, total_dl, req.timeout)?
     let proxy: Option<Proxy> = client_proxy(cfg.proxy, cfg.allow_private_proxy, req, parsed)?
+    defer proxy_zeroize(move proxy)
     let raw_addrs: Vec<str> = try {
         match proxy {
             .None => fetch_addresses(cfg.allow_private_ips, parsed)?,

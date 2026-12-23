@@ -87,7 +87,7 @@ priv fn client_request_zeroize(mut r: ClientRequest) {
     let body: ClientBody = std.mem.replace<ClientBody>(mut r.body, ClientBody.Empty)
     client_body_zeroize(move body)
     let proxy: Option<ProxyRule> = std.mem.replace<Option<ProxyRule>>(mut r.proxy, Option.None)
-    if move proxy is .Some(owned) { proxy_rule_zeroize(move owned) }
+    proxy_option_zeroize(move proxy)
 }
 
 /// Wipes an owned [[ClientResponse]]'s URL (which can hold query tokens), headers, and body in place

@@ -87,6 +87,7 @@ priv fn client_plan_redirect_from_base(
         http.FetchError.BadRedirect { why } => {
             client_headers_zeroize(mut headers)
             client_body_zeroize(move body)
+            proxy_option_zeroize(move proxy)
             fail ClientError.Request {
                 method,
                 url,
@@ -96,6 +97,7 @@ priv fn client_plan_redirect_from_base(
         err => {
             client_headers_zeroize(mut headers)
             client_body_zeroize(move body)
+            proxy_option_zeroize(move proxy)
             fail ClientError.Request {
                 method,
                 url,
@@ -107,6 +109,7 @@ priv fn client_plan_redirect_from_base(
     if !cfg.allow_https_downgrade && base.scheme is Scheme.Https && next.scheme is Scheme.Http {
         client_headers_zeroize(mut headers)
         client_body_zeroize(move body)
+        proxy_option_zeroize(move proxy)
         fail ClientError.Request {
             method,
             url,
@@ -160,9 +163,10 @@ priv fn client_plan_redirect(
         http.parse_url(req.url)?
     } catch {
         http.BadUrl { url: _ } => {
-            let ClientRequest { method, url, headers, body, timeout: _, max_response_bytes: _, proxy: _ } = move req
+            let ClientRequest { method, url, headers, body, timeout: _, max_response_bytes: _, proxy } = move req
             client_headers_zeroize(mut headers)
             client_body_zeroize(move body)
+            proxy_option_zeroize(move proxy)
             fail ClientError.Request {
                 method,
                 url,
@@ -178,7 +182,8 @@ priv fn client_plan_redirect(
 /// Once at least one redirect has been followed (`hops > 0`), the original logical request
 /// (for example `POST /orders -> 303 /orders/7`) was already accepted and processed by the
 /// server. Errors from follow-up hops therefore report `orig_method` so retry classifiers gate
-/// them by the original request. Pre-wire `Connect`, `Dns`, and
+/// them by the original request. A refused `CONNECT` with a retryable status becomes
+/// `Transport` for the same reason. Pre-wire `Connect`, `Dns`, and
 /// `Timeout { phase: TimeoutPhase.Connect }` failures are retryable for every method (including
 /// an unrewritten `POST -> 307 -> POST`), so demoting them to `Transport` /
 /// `Timeout { phase: TimeoutPhase.Total }` makes `ClientError.is_retryable()` gate them on
@@ -197,6 +202,12 @@ priv fn client_redirect_hop_error(orig_method: Method, hops: u32, move err: Clie
         ClientError.Request { method: _, url, kind } => {
             let demoted: RequestError = match move kind {
                 RequestError.Connect { detail } => RequestError.Transport { detail },
+                // Retryable statuses would replay the original request; the others stay typed.
+                RequestError.ProxyRefused { status } => if is_retryable_status(status) {
+                    RequestError.Transport { detail: "proxy refused CONNECT with HTTP ${status}" }
+                } else {
+                    RequestError.ProxyRefused { status }
+                },
                 RequestError.Dns { host, detail } => RequestError.Transport {
                     detail: if host.len() == 0u64 { detail } else { "$host: $detail" },
                 },

@@ -1797,6 +1797,13 @@ test "redirect hop errors preserve original method and demote pre-wire failures"
         ..
     }
     assert rewritten503.is_retryable()
+
+    // A refused CONNECT on a later hop: the first request was already processed, so a status that
+    // would be retried is gated by the original method, and one that never is stays typed.
+    let e3: ClientError = ClientError.Request { method: Method.Get, url: "https://example.com/orders/7", kind: RequestError.ProxyRefused { status: 503u16 } }
+    assert !client_redirect_hop_error(Method.Post, 1u32, move e3).is_retryable()
+    let e4: ClientError = ClientError.Request { method: Method.Get, url: "https://example.com/orders/7", kind: RequestError.ProxyRefused { status: 407u16 } }
+    assert client_redirect_hop_error(Method.Post, 1u32, move e4) is ClientError.Request { kind: RequestError.ProxyRefused { status: 407u16 }, .. }
 }
 
 test "redirect hop non-transport errors restore original method" {

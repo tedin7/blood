@@ -65,6 +65,18 @@ priv fn proxy_rule_zeroize(move rule: ProxyRule) {
     }
 }
 
+priv fn proxy_option_zeroize(move rule: Option<ProxyRule>) {
+    if move rule is .Some(owned) { proxy_rule_zeroize(move owned) }
+}
+
+/// Wipes the credentials of a parsed proxy.
+priv fn proxy_zeroize(move proxy: Option<Proxy>) {
+    if move proxy is .Some(owned) {
+        let Proxy { authorization, .. } = move owned
+        std.text.zeroize(mut authorization)
+    }
+}
+
 /// Why a proxy URL was refused. Carries no part of the URL, which can hold a password.
 priv struct BadProxyUrl {
     why: str,

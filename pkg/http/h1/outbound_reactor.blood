@@ -442,6 +442,7 @@ priv fn ClientReactorConfig.prepare_request_shared_inner(
         fail map_fetch_error_for(method, url, FetchError.BadUrl { url: url.clone() })
     }
     let proxy: Option<Proxy> = client_proxy(config.proxy, config.allow_private_proxy, req, parsed)?
+    defer proxy_zeroize(move proxy)
     if proxy is .Some(_) && !proxy_origin_allowed(config.allow_private_ips, parsed.host) {
         let refused: FetchError = FetchError.PrivateAddress { host: parsed.host.clone(), addr: parsed.host.clone() }
         fail map_fetch_error_for(method, url, refused)
@@ -534,6 +535,7 @@ pub fn ClientReactorConfig.resolve_request(
             fail map_fetch_error_for(method, url, FetchError.BadUrl { url: url.clone() })
         }
         let proxy: Option<Proxy> = client_proxy(config.proxy, config.allow_private_proxy, req, parsed)?
+        defer proxy_zeroize(move proxy)
         try {
             match proxy {
                 .None => fetch_addresses(config.allow_private_ips, parsed)?,

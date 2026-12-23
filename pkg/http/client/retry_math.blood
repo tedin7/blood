@@ -84,9 +84,10 @@ pub fn redirect_next_request(
         return Option.None
     }
     if origin_host.len() == 0 {
-        let ClientRequest { method, url, headers, body, timeout: _, max_response_bytes: _, proxy: _ } = move req
+        let ClientRequest { method, url, headers, body, timeout: _, max_response_bytes: _, proxy } = move req
         client_headers_zeroize(mut headers)
         client_body_zeroize(move body)
+        proxy_option_zeroize(move proxy)
         fail ClientError.Request {
             method,
             url,
@@ -97,9 +98,10 @@ pub fn redirect_next_request(
         client_origin_target(req.url)?
     } catch {
         BadUrl { .. } => {
-            let ClientRequest { method, url, headers, body, timeout: _, max_response_bytes: _, proxy: _ } = move req
+            let ClientRequest { method, url, headers, body, timeout: _, max_response_bytes: _, proxy } = move req
             client_headers_zeroize(mut headers)
             client_body_zeroize(move body)
+            proxy_option_zeroize(move proxy)
             fail ClientError.Request {
                 method,
                 url,
