@@ -215,3 +215,11 @@ test "let-else propagates explicit enum pattern hints and catch-arm join types w
     assert pv_status("$PV_HEAD${f}fn probe(k: u32) -> u32 { let Opt.Some(x) = try { .Some(step(k)?) } catch { _ => .Some(true) } else { return 0u32 }; x }").starts_with("rej:type_mismatch:")
     assert pv_status("$PV_HEAD${f}fn probe(k: u32) -> u32 { let Opt.Some(x) = try { .Nope(step(k)?) } catch { _ => .None } else { return 0u32 }; x }") == "rej:unknown_field:Nope"
 }
+
+test "a dot variant against a non-enum type names that type with one article" {
+    let bad = pv_table([
+        ("fn probe() { let _: [u32; 1] = .Empty }", "rej:type_mismatch:.Empty cannot be an array: give it an enum's expected type"),
+        ("fn probe() { let _: u32 = .Empty }", "rej:type_mismatch:.Empty cannot be u32: give it an enum's expected type"),
+    ])
+    assert bad == ""
+}
