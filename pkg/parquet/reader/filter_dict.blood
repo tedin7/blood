@@ -90,7 +90,7 @@ priv fn apply_predicate_chunk(
         let body: [u8] = chunk[body_off..body_off + comp_len]
         pos = body_off + comp_len
         if hdr.page_type == .DictionaryPage {
-            dict_len = load_dictionary_page(hdr, body, codec, pt, mut sc)?
+            dict_len = load_dictionary_page(hdr, body, codec, pt, 0, mut sc)?
             has_dict = true
             dict_eq_code = .None
             dict_eq_ready = false

@@ -108,7 +108,7 @@ priv fn sum_column_chunk(
         let body: [u8] = chunk[body_off..body_off + comp_len]
         pos = body_off + comp_len
         if hdr.page_type == .DictionaryPage {
-            dict_len = load_dictionary_page(hdr, body, codec, pt, mut sc)?
+            dict_len = load_dictionary_page(hdr, body, codec, pt, 0, mut sc)?
             has_dict = true
             continue
         }
@@ -187,7 +187,7 @@ priv fn sum_selected_chunk(
         let body: [u8] = chunk[body_off..body_off + comp_len]
         pos = body_off + comp_len
         if hdr.page_type == .DictionaryPage {
-            dict_len = load_dictionary_page(hdr, body, codec, pt, mut sc)?
+            dict_len = load_dictionary_page(hdr, body, codec, pt, 0, mut sc)?
             has_dict = true
             continue
         }

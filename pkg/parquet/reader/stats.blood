@@ -176,7 +176,7 @@ pub fn stats_can_match(st: Statistics, num_rows: i64, leaf: LeafColumn, pred: Pr
             true
         },
         .Bytes { v } => {
-            if pt == .ByteArray && !leaf.is_non_lex_bytes {
+            if pt is .ByteArray | .FixedLenByteArray && !leaf.is_non_lex_bytes {
                 let c_min: i32 = cmp_byte_slices(v, st.min_value)
                 let c_max: i32 = cmp_byte_slices(v, st.max_value)
                 return match pred.op {
@@ -342,7 +342,7 @@ priv fn stats_column_chunk(
                 flush_dict_stats(pt, sc, dict_seen.view_of(), mut st)
                 dict_seen_dirty = false
             }
-            dict_len = load_dictionary_page(hdr, body, codec, pt, mut sc)?
+            dict_len = load_dictionary_page(hdr, body, codec, pt, 0, mut sc)?
             has_dict = true
             dict_seen_ready = false
             continue

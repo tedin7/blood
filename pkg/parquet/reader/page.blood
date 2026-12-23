@@ -1,9 +1,11 @@
 /// Dictionary page loading and data page header/decompression preparation.
 namespace parquet
 
-/// Load a dictionary page payload into the typed vector inside `sc`.
+/// Load a dictionary page payload into the typed vector inside `sc`. `width` is the value size of a
+/// `FIXED_LEN_BYTE_ARRAY` column and is ignored for other types; `0` refuses such a column.
 priv fn load_dictionary_payload(
     pt: PhysicalType,
+    width: u64,
     count: u64,
     payload: [u8],
     mut sc: QueryScratch,
@@ -59,6 +61,12 @@ priv fn load_dictionary_payload(
             pos += slen
             sc.dict_str_off.push(sc.dict_str_data.len())
         }
+    } else if pt == .FixedLenByteArray && width > 0 {
+        if count > payload.len() / width {
+            fail .InvalidDictionary
+        }
+        sc.dict_str_data.clear()
+        sc.dict_str_data.push_bytes(payload[0..count * width])
     } else {
         fail .UnsupportedType { code: physical_type_code(pt) }
     }
@@ -70,6 +78,7 @@ priv fn load_dictionary_page(
     body: [u8],
     codec: CompressionCodec,
     pt: PhysicalType,
+    width: u64,
     mut sc: QueryScratch,
 ) -> u64 fails { Error } {
     let dh: DictionaryPageHeader = match hdr.dictionary {
@@ -88,11 +97,11 @@ priv fn load_dictionary_page(
         if body.len() != uncomp {
             fail .InvalidDictionary
         }
-        load_dictionary_payload(pt, cnt, body, mut sc)?
+        load_dictionary_payload(pt, width, cnt, body, mut sc)?
     } else {
         decompress_page_into(codec, body, uncomp, mut sc.zstd, mut sc.dict_buf)?
         let payload: [u8] = sc.dict_buf.view_of()
-        load_dictionary_payload(pt, cnt, payload, mut sc)?
+        load_dictionary_payload(pt, width, cnt, payload, mut sc)?
     }
     cnt
 }

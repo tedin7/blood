@@ -1,0 +1,202 @@
+/// Row-aligned, owned column values for the writer and for row-group reads.
+///
+/// Every row has a slot: a null row holds `0` or an empty value and clears its validity bit.
+/// The validity bitmap stays unallocated until the first null.
+namespace parquet
+
+/// Maximum value bytes one decoded `BYTE_ARRAY` or `FIXED_LEN_BYTE_ARRAY` chunk may hold (2 GiB),
+/// so a small dictionary page cannot expand without limit.
+pub const MAX_COLUMN_BYTES: u64 = 2147483648
+
+/// How readers should interpret a physical type (the flat subset of `LogicalType`).
+@derive(Copy, Eq, Show)
+pub enum LogicalType {
+    Unannotated,
+    Utf8,
+    Int { bits: u32, is_signed: bool },
+}
+
+/// Name, type and preferred encoding of one column to write.
+///
+/// `encoding` takes `.RleDictionary` (a chunk falls back to `PLAIN` when a dictionary would not
+/// pay off), `.Plain`, or `.DeltaBinaryPacked` for integers.
+@derive(Eq, Show)
+pub struct Column.Spec {
+    pub name: str,
+    pub phys_type: PhysicalType,
+    /// Bytes per value for `FIXED_LEN_BYTE_ARRAY`; `0` for every other type.
+    pub type_length: u64 = 0,
+    pub logical: LogicalType = .Unannotated,
+    pub is_optional: bool = true,
+    pub encoding: Encoding = .RleDictionary,
+}
+
+/// Owned values of one `INT32`, `INT64`, `DOUBLE`, `BYTE_ARRAY` or `FIXED_LEN_BYTE_ARRAY` column.
+@derive(Eq, Show)
+pub struct Column {
+    priv phys_type: PhysicalType,
+    priv width: u64,
+    priv len: u64,
+    priv null_count: u64,
+    priv valid: Vec<u64>,
+    priv i32s: Vec<i32>,
+    priv i64s: Vec<i64>,
+    priv f64s: Vec<f64>,
+    priv data: Vec<u8>,
+    priv offsets: Vec<u64>,
+}
+
+priv fn empty_column(pt: PhysicalType, width: u64) -> Column {
+    let offsets: Vec<u64> = []
+    if pt == .ByteArray { offsets.push(0) }
+    Column {
+        phys_type: pt,
+        width,
+        len: 0,
+        null_count: 0,
+        valid: [],
+        i32s: [],
+        i64s: [],
+        f64s: [],
+        data: [],
+        offsets: move offsets,
+    }
+}
+
+pub fn Column.int32() -> Column { empty_column(.Int32, 4) }
+
+pub fn Column.int64() -> Column { empty_column(.Int64, 8) }
+
+pub fn Column.double() -> Column { empty_column(.Double, 8) }
+
+pub fn Column.byte_array() -> Column { empty_column(.ByteArray, 0) }
+
+/// An empty column of `width`-byte values.
+pub fn Column.fixed(width: u64) -> Column requires width > 0 { empty_column(.FixedLenByteArray, width) }
+
+/// A column without nulls that takes over `values`.
+pub fn Column.from_i32s(move values: Vec<i32>) -> Column {
+    let c = Column.int32()
+    c.len = values.len()
+    c.i32s = move values
+    c
+}
+
+/// A column without nulls that takes over `values`.
+pub fn Column.from_i64s(move values: Vec<i64>) -> Column {
+    let c = Column.int64()
+    c.len = values.len()
+    c.i64s = move values
+    c
+}
+
+pub fn Column.phys_type(c: Column) -> PhysicalType { c.phys_type }
+
+@inline
+pub fn Column.len(c: Column) -> u64 { c.len }
+
+pub fn Column.is_empty(c: Column) -> bool { c.len == 0 }
+
+pub fn Column.null_count(c: Column) -> u64 { c.null_count }
+
+@inline
+pub fn Column.is_null(c: Column, row: u64) -> bool {
+    !c.valid.is_empty() && !bitset_test(c.valid, row)
+}
+
+/// Values of an `INT32` column, one per row (`0` at nulls).
+pub fn Column.i32s(c: Column) -> [i32] { c.i32s.view_of() }
+
+/// Values of an `INT64` column, one per row (`0` at nulls).
+pub fn Column.i64s(c: Column) -> [i64] { c.i64s.view_of() }
+
+/// Values of a `DOUBLE` column, one per row (`0.0` at nulls).
+pub fn Column.f64s(c: Column) -> [f64] { c.f64s.view_of() }
+
+/// Bytes of `row` in a `BYTE_ARRAY` (empty at nulls) or `FIXED_LEN_BYTE_ARRAY` (zeros at nulls) column.
+@inline
+pub fn Column.bytes_at(c: Column, row: u64) -> [u8] {
+    if c.phys_type == .ByteArray {
+        c.data[c.offsets[row]..c.offsets[row + 1]]
+    } else {
+        c.data[row * c.width..(row + 1) * c.width]
+    }
+}
+
+/// Drop every row and keep the allocations.
+pub fn Column.clear(mut c: Column) {
+    c.len = 0
+    c.null_count = 0
+    c.valid.clear()
+    c.i32s.clear()
+    c.i64s.clear()
+    c.f64s.clear()
+    c.data.clear()
+    if c.phys_type == .ByteArray { c.offsets.truncate(1) }
+}
+
+/// Grow `bits` with cleared words until it covers `n_bits`.
+priv fn grow_bits(mut bits: Vec<u64>, n_bits: u64) {
+    let want: u64 = bitset_words(n_bits)
+    while bits.len() < want { bits.push(0) }
+}
+
+/// Start the validity bitmap: every row so far is valid.
+priv fn start_validity(mut valid: Vec<u64>, len: u64) {
+    if !valid.is_empty() { return }
+    grow_bits(mut valid, len + 1)
+    let words: u64 = valid.len()
+    bitset_set_range(mut valid.slice_mut(0, words), 0, len)
+}
+
+/// Account for one appended non-null row.
+@inline
+priv fn note_valid(mut c: Column) {
+    if !c.valid.is_empty() {
+        grow_bits(mut c.valid, c.len + 1)
+        let w: u64 = c.len / 64
+        c.valid[w] = c.valid[w] | (1u64 << (c.len % 64))
+    }
+    c.len += 1
+}
+
+@inline
+pub fn Column.push_i32(mut c: Column, v: i32) requires c.phys_type == .Int32 {
+    c.i32s.push(v)
+    note_valid(mut c)
+}
+
+@inline
+pub fn Column.push_i64(mut c: Column, v: i64) requires c.phys_type == .Int64 {
+    c.i64s.push(v)
+    note_valid(mut c)
+}
+
+@inline
+pub fn Column.push_f64(mut c: Column, v: f64) requires c.phys_type == .Double {
+    c.f64s.push(v)
+    note_valid(mut c)
+}
+
+/// Append one `BYTE_ARRAY` value, or one `FIXED_LEN_BYTE_ARRAY` value of exactly the column's width.
+@inline
+pub fn Column.push_bytes(mut c: Column, v: [u8])
+    requires c.phys_type == .ByteArray || (c.phys_type == .FixedLenByteArray && v.len() == c.width) {
+    c.data.push_bytes(v)
+    if c.phys_type == .ByteArray { c.offsets.push(c.data.len()) }
+    note_valid(mut c)
+}
+
+pub fn Column.push_null(mut c: Column) {
+    start_validity(mut c.valid, c.len)
+    grow_bits(mut c.valid, c.len + 1)
+    match c.phys_type {
+        .Int32 => c.i32s.push(0),
+        .Int64 => c.i64s.push(0),
+        .Double => c.f64s.push(0.0),
+        .ByteArray => c.offsets.push(c.data.len()),
+        _ => c.data.resize_u8(c.data.len() + c.width, 0),
+    }
+    c.len += 1
+    c.null_count += 1
+}
