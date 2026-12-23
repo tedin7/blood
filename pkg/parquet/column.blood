@@ -138,6 +138,7 @@ pub fn Column.clear(mut c: Column) {
 /// Grow `bits` with cleared words until it covers `n_bits`.
 priv fn grow_bits(mut bits: Vec<u64>, n_bits: u64) {
     let want: u64 = bitset_words(n_bits)
+    if want > bits.len() { bits.reserve(std.num.max(want - bits.len(), bits.len())) }
     while bits.len() < want { bits.push(0) }
 }
 
