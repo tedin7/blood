@@ -175,6 +175,8 @@ test "a failed host call never publishes a partial file and breaks the writer fo
             let rows: i64 = rows_in("/t.parquet")?
             // The earlier file has 6 rows, a whole new one 9.
             if rows == 9 {
+                // Only a cut beyond the whole file may publish, so every earlier fault fired.
+                assert f is .Write { after } && after > 100
                 published += 1
                 break
             }
