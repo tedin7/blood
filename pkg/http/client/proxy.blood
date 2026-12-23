@@ -1,0 +1,216 @@
+/// Forward proxies for `ClientFetch` and `Client.Reactor`: `https://` requests are tunneled with
+/// `CONNECT` and `http://` requests are sent in absolute-form. The proxy resolves the origin's name.
+namespace http
+
+/// Which forward proxy requests go through: set on [[ClientFetchConfig]] or
+/// [[ClientReactorConfig]], or per request with [[ClientRequest.with_proxy]].
+///
+/// Proxies are plain-HTTP: `http://[user[:password]@]host[:port]` (port `80` when absent), with
+/// `@`, `:`, `/`, `?` and `#` percent-encoded inside a user name or password. `https://` and SOCKS
+/// proxies are refused. The credentials are sent to the proxy only and never appear in
+/// [[std.Show]] output or in errors.
+@derive(std.Eq)
+pub enum ProxyRule {
+    Direct,
+    Url { url: str },
+    /// The values of `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`, read by the caller. An empty value
+    /// means no proxy for that scheme and a value without `://` is taken as `http://`.
+    ///
+    /// `no_proxy` is a comma-separated list of `*`, host names (which cover their subdomains, with or
+    /// without a leading dot) and IP literals, each optionally followed by `:port`. Address ranges
+    /// are not understood.
+    Env { http: str, https: str, no_proxy: str },
+}
+
+/// Everything after the last `@` of `url`, with whatever preceded it in the authority hidden.
+priv fn proxy_show_url(url: str, mut s: str) {
+    let .Ok(at) = try url.rfind("@") else { s.push(url); return }
+    let scheme_end: u64 = url.find("://") ?? at
+    let start: u64 = if scheme_end < at { scheme_end + 3 } else { 0 }
+    s.push(url[0..start])
+    s.push("***")
+    s.push(url[at..url.len()])
+}
+
+impl std.Show for ProxyRule {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Direct => s.push("Direct"),
+            .Url { url } => {
+                s.push("Url(")
+                proxy_show_url(url, mut s)
+                s.push(")")
+            },
+            .Env { http: plain, https, no_proxy } => {
+                s.push("Env(http=")
+                proxy_show_url(plain, mut s)
+                s.push(", https=")
+                proxy_show_url(https, mut s)
+                s.push(", no_proxy=")
+                s.push(no_proxy)
+                s.push(")")
+            },
+        }
+    }
+}
+
+priv fn proxy_rule_zeroize(move rule: ProxyRule) {
+    match move rule {
+        .Direct => (),
+        .Url { url } => std.text.zeroize(mut url),
+        .Env { http: plain, https, no_proxy: _ } => {
+            std.text.zeroize(mut plain)
+            std.text.zeroize(mut https)
+        },
+    }
+}
+
+/// Why a proxy URL was refused. Carries no part of the URL, which can hold a password.
+priv struct BadProxyUrl {
+    why: str,
+}
+
+/// One proxy, parsed from a [[ProxyRule]] for one request.
+priv struct Proxy {
+    priv host: str,
+    priv port: u16,
+    /// The whole `Proxy-Authorization` value, or empty without credentials.
+    priv authorization: str,
+    /// Whether the proxy may resolve to a non-global address.
+    priv private_ip: bool,
+}
+
+priv fn proxy_bad(why: str) -> BadProxyUrl { BadProxyUrl { why: why.clone() } }
+
+priv fn proxy_decode(encoded: str, mut out: str) fails { BadProxyUrl } {
+    try { std.url.decode_segment(encoded, mut out)? } catch {
+        std.Malformed { .. } => fail proxy_bad("malformed percent-encoding in the credentials"),
+    }
+}
+
+priv fn proxy_authorization(userinfo: str) -> str fails { BadProxyUrl } {
+    if userinfo.len() == 0 { return "" }
+    let colon: u64 = userinfo.find(":") ?? userinfo.len()
+    let pair: str = ""
+    defer std.text.zeroize(mut pair)
+    proxy_decode(userinfo[0..colon], mut pair)?
+    if pair.contains(":") { fail proxy_bad("a user name cannot contain ':'") }
+    pair.push(":")
+    if colon < userinfo.len() { proxy_decode(userinfo[colon + 1..userinfo.len()], mut pair)? }
+    let encoded: str = std.enc.base64_str(pair, .Standard)
+    defer std.text.zeroize(mut encoded)
+    "Basic $encoded"
+}
+
+priv fn proxy_parse(url: str, private_ip: bool) -> Proxy fails { BadProxyUrl } {
+    let parts: std.url.View = try { std.url.parse_view(url)? } catch {
+        std.Malformed { .. } => fail proxy_bad("not a URL"),
+    }
+    if !std.text.eq_ignore_ascii_case(parts.scheme, "http") { fail proxy_bad("only http:// proxies are supported") }
+    if parts.path != "/" && parts.path != "" { fail proxy_bad("a proxy URL has no path") }
+    if parts.query is .Some(_) || parts.fragment is .Some(_) { fail proxy_bad("a proxy URL has no query or fragment") }
+    let host: str = std.text.lower(parts.host)
+    if fetch_valid_host(host) is .None { fail proxy_bad("invalid host") }
+    let port: u16 = parts.port ?? 80u16
+    if port == 0u16 { fail proxy_bad("invalid port") }
+    let authorization: str = proxy_authorization(parts.userinfo)?
+    Proxy { host, port, authorization, private_ip }
+}
+
+/// Splits a `NO_PROXY` entry into its name and optional port; a bare IPv6 literal has none.
+priv fn proxy_entry_parts(entry: str) -> (str, Option<str>) {
+    if entry.starts_with("[") {
+        let .Ok(close) = try entry.find("]") else { return (entry.clone(), Option.None) }
+        let rest: str = entry[close + 1..entry.len()].clone()
+        let port: Option<str> = if rest.starts_with(":") { Option.Some(rest[1..rest.len()].clone()) } else { Option.None }
+        return (entry[1..close].clone(), port)
+    }
+    let .Ok(colon) = try entry.find(":") else { return (entry.clone(), Option.None) }
+    if (entry.rfind(":") ?? colon) != colon { return (entry.clone(), Option.None) }
+    (entry[0..colon].clone(), Option.Some(entry[colon + 1..entry.len()].clone()))
+}
+
+priv fn proxy_entry_matches(entry: str, host: str, port: u16) -> bool {
+    if entry == "*" { return true }
+    let (name, wanted) = proxy_entry_parts(entry)
+    if wanted is .Some(text) && text != "${port}" { return false }
+    let bare: str = std.text.ascii_lower_str(name)
+    let from: u64 = if bare.starts_with("*.") { 2 } else if bare.starts_with(".") { 1 } else { 0 }
+    let suffix: str = bare[from..bare.len()].clone()
+    if suffix.len() == 0 { return false }
+    host == suffix || (http.parse_ip(host) is .None && host.ends_with(".$suffix"))
+}
+
+/// Whether `NO_PROXY` exempts `u`.
+priv fn proxy_bypassed(no_proxy: str, u: Url) -> bool {
+    let host: str = std.text.ascii_lower_str(fetch_unbracket(u.host))
+    for entry in no_proxy.split(",") {
+        if proxy_entry_matches(entry.trim(), host, fetch_port(u)) { return true }
+    }
+    false
+}
+
+/// The proxy for a request to `u` under `rule`, or `None` for a direct dial.
+priv fn proxy_for(rule: ProxyRule, private_ip: bool, u: Url) -> Option<Proxy> fails { BadProxyUrl } {
+    match rule {
+        .Direct => Option.None,
+        .Url { url } => Option.Some(proxy_parse(url, private_ip)?),
+        .Env { http: plain, https, no_proxy } => {
+            let picked: str = if u.scheme is .Https { https.clone() } else { plain.clone() }
+            defer std.text.zeroize(mut picked)
+            if picked.len() == 0 || proxy_bypassed(no_proxy, u) { return Option.None }
+            if picked.contains("://") { return Option.Some(proxy_parse(picked, private_ip)?) }
+            let assumed: str = "http://$picked"
+            defer std.text.zeroize(mut assumed)
+            Option.Some(proxy_parse(assumed, private_ip)?)
+        },
+    }
+}
+
+/// The proxy `req` travels through towards `u`: its own rule, else the client's.
+priv fn client_proxy(rule: ProxyRule, private_ip: bool, req: ClientRequest, u: Url) -> Option<Proxy> fails { ClientError } {
+    try {
+        match req.proxy {
+            .Some(own) => proxy_for(own, private_ip, u)?,
+            .None => proxy_for(rule, private_ip, u)?,
+        }
+    } catch {
+        BadProxyUrl { why } => fail ClientError.Request {
+            method: req.method,
+            url: req.url.clone(),
+            kind: RequestError.InvalidUrl { detail: "invalid proxy URL: $why" },
+        },
+    }
+}
+
+/// Where to dial and resolve for `proxy`.
+priv fn proxy_endpoint(proxy: Proxy) -> Url {
+    Url { scheme: .Http, host: proxy.host.clone(), port: proxy.port, target: "/" }
+}
+
+/// Separates pooled connections and per-host limits by proxy: a connection opened through one
+/// proxy, or with one set of credentials, never serves another.
+priv fn proxy_pool_label(proxy: Proxy) -> str {
+    let out: str = "${proxy.host}:${proxy.port}"
+    if proxy.private_ip { out.push(" private") }
+    if proxy.authorization.len() > 0 {
+        let digest: [u8; 32] = std.hash.blake3(proxy.authorization)
+        out.push(" ")
+        for i in 0..16 {
+            std.text.push_hex_u64(mut out, digest[i].to_u64(), 2)
+        }
+    }
+    out
+}
+
+/// The part of the private-address guard that survives delegating DNS: an IP literal must be
+/// global and `localhost` names are refused. What any other name resolves to is the proxy's business.
+priv fn proxy_origin_allowed(allow_private_ips: bool, host: str) -> bool {
+    if allow_private_ips { return true }
+    let bare: str = fetch_unbracket(host).clone()
+    if http.parse_ip(bare) is .Some(_) { return !http.is_private(bare) }
+    let name: str = std.text.ascii_lower_str(bare)
+    let end: u64 = if name.ends_with(".") { name.len() - 1 } else { name.len() }
+    let trimmed: str = name[0..end].clone()
+    trimmed != "localhost" && !trimmed.ends_with(".localhost")
+}

@@ -418,7 +418,7 @@ priv fn test_res_from_fetch_err(err: FetchError, saw_continue: bool, closed: boo
         .BadUrl { .. } | .Insecure { .. } | .Downgrade { .. } | .BadRedirect { .. }
             | .TooManyRedirects { .. } | .NoAddress { .. } | .BadAddress { .. }
             | .UnsupportedAddress { .. } | .PrivateAddress { .. } | .Timeout {}
-            | .Cancelled {} | .Network { .. } | .Tls { .. } => .BadResponse { at: 0 },
+            | .Cancelled {} | .Network { .. } | .Tls { .. } | .ProxyRefused { .. } | .ProxyReply {} => .BadResponse { at: 0 },
     }
     test_res_error(0, [], saw_continue, closed, move mapped)
 }

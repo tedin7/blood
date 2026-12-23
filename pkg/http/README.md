@@ -64,6 +64,25 @@ pub fn main() fails { http.ClientError, std.sys.IoError } {
 - **Redirects and retries:** `ClientFetch` is single-hop. `execute_with_redirects` (`RedirectConfig`: `301`/`302`/`303`/`307`/`308`, default `max_redirects` 10, `strip_sensitive_cross_origin: true`, `allow_https_downgrade: false` failing `RequestError.Downgrade`, rewriting `303` and `301`/`302` `POST` to `GET` without body or representation headers), `execute_with_retry` (`RetryConfig` over `pkg/schedule`: idempotent methods on `408`/`425`/`429`/`500`/`502`/`503`/`504`, `retry_non_idempotent: true` to widen, `Retry-After`) and `execute_with_retry_and_redirects`.
 - **Streaming:** `http.HttpStream` streams HTTP/1.1 bodies and WHATWG §9.2.6 SSE over `http.Tls` or plain TCP `std.os.Fd`, with per-phase deadlines, task-scope cancellation and optional `std.tasks.CancelToken` abort. `StreamConfig.max_body_bytes` defaults to `None`; close linear streams with `defer http.HttpStream.close(move s)`.
 
+### Forward proxies
+
+```blood
+let config: http.ClientReactorConfig = http.ClientReactorConfig.default()
+    .with_proxy(http.ProxyRule.Url { url: "http://user:password@proxy.example:3128" })
+    .with_max_idle_per_host(64)
+    .with_max_idle_total(64)
+
+// One request can override the client's rule.
+let req: http.ClientRequest = http.ClientRequest.get("https://example.com/api")
+    .with_proxy(http.ProxyRule.Direct)
+```
+
+- **Choosing a proxy:** `ProxyRule` is `Direct` (the default), `Url { url }`, or `Env { http, https, no_proxy }`. Set it with `with_proxy` on `ClientFetchConfig` or `ClientReactorConfig`, or on a `ClientRequest` to override the client's rule. The library reads no environment variable: `Env` takes the values the caller read. `HttpStream`, WebSocket and HTTP/2 clients have no proxy support, and `HttpStream` refuses a request that names a proxy.
+- **Proxy URLs:** `http://` only; `https://` and SOCKS proxies are refused. `Basic` credentials from the URL go to the proxy only and are never printed by `std.Show` or errors.
+- **Protocol:** `https://` opens a `CONNECT` tunnel and verifies TLS against the origin's name; `http://` sends the absolute-form target. A non-`2xx` answer to `CONNECT` fails `RequestError.ProxyRefused { status }`; the reply head is bounded by `CLIENT_PROXY_MAX_HEAD`, and `connect_ms` covers dial, tunnel and TLS.
+- **Addresses:** the proxy resolves the origin's name. Private IP literals and `localhost` names are still refused unless `allow_private_ips`; what other names resolve to is up to the proxy. A proxy on a private address is refused unless `with_allow_private_proxy(true)`.
+- **Pooling:** `Client.Reactor` pools and caps connections per (proxy, credentials, origin). A batch opens at most 64 at once per key unless `with_max_conns_per_host` says otherwise, and only 8 idle ones are kept (`with_max_idle_per_host`, `with_max_idle_total`): raise both to the concurrency you sustain.
+
 ## HTTP/1.1 server
 
 Write the API as a `service`. `@derive(http.Api)` generates its router and a typed client, and a layer answers the calls. This program keeps notes in memory:

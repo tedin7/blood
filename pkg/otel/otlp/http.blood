@@ -272,6 +272,7 @@ priv fn is_otlp_retryable_client_error(err: http.ClientError) -> bool {
                 | http.RequestError.Timeout { .. }
                 | http.RequestError.Transport { .. }
                 | http.RequestError.BodyRead { .. } => true,
+            http.RequestError.ProxyRefused { status } => is_otlp_retryable_status(status),
             http.RequestError.InvalidUrl { .. }
                 | http.RequestError.InvalidHeader { .. }
                 | http.RequestError.Insecure

@@ -1730,6 +1730,7 @@ priv fn reactor_clone_request(req: ClientRequest, timeout: ClientTimeout) -> Cli
         body: reactor_clone_body(req.body),
         timeout,
         max_response_bytes: req.max_response_bytes,
+        proxy: req.proxy.clone(),
     }
 }
 
@@ -1823,8 +1824,12 @@ priv fn reactor_prepare_attempt(
     // Synchronous HostLookup runs on the caller thread outside the mutex, bounded by cancel and timeout checks.
     reactor_check_cancel(method, url, tok)?
     let _ = reactor_remaining_timeout(method, url, std.sys.Clock.now(), connect_dl, total_dl, req.timeout)?
+    let proxy: Option<Proxy> = client_proxy(cfg.proxy, cfg.allow_private_proxy, req, parsed)?
     let raw_addrs: Vec<str> = try {
-        fetch_addresses(cfg.allow_private_ips, parsed)?
+        match proxy {
+            .None => fetch_addresses(cfg.allow_private_ips, parsed)?,
+            .Some(p) => fetch_addresses(p.private_ip, proxy_endpoint(p))?,
+        }
     } catch {
         err => {
             reactor_check_cancel(method, url, tok)?
@@ -1848,7 +1853,7 @@ priv fn reactor_prepare_attempt(
     } else {
         Option.None
     }
-    let prep_cfg: ClientReactorConfig = if force_fresh { cfg.with_max_idle_per_host(0u64) } else { cfg }
+    let prep_cfg: ClientReactorConfig = if force_fresh { cfg.with_max_idle_per_host(0u64) } else { cfg.clone() }
     let req_copy: ClientRequest = reactor_clone_request(req, rem_timeout)
     prep_cfg.prepare_request_shared(move req_copy, move roots_opt, raw_addrs)?
 }
@@ -2224,8 +2229,14 @@ priv layer PreResolvedLookup(table: std.sync.Shared<std.sync.Mutex<BatchDnsTable
 /// refused before any lookup.
 priv fn batch_dns_host(cfg: ClientReactorConfig, req: ClientRequest) -> Option<str> {
     let .Ok(parsed) = (try reactor_validate_pre_lookup(cfg, req, req.method, req.url)) else { return Option.None }
-    if http.parse_ip(fetch_unbracket(parsed.host)) is .Some(_) { return Option.None }
-    Option.Some(std.text.ascii_lower_str(parsed.host))
+    // Through a proxy the only name to resolve here is the proxy's.
+    let .Ok(proxy) = (try client_proxy(cfg.proxy, cfg.allow_private_proxy, req, parsed)) else { return Option.None }
+    let host: str = match proxy {
+        .None => parsed.host.clone(),
+        .Some(p) => p.host.clone(),
+    }
+    if http.parse_ip(fetch_unbracket(host)) is .Some(_) { return Option.None }
+    Option.Some(std.text.ascii_lower_str(host))
 }
 
 /// The later of two deadlines, where `None` never comes.
@@ -2410,21 +2421,28 @@ priv enum BatchStep {
 }
 
 /// The key the connection pool counts `req` under. Unparseable URLs share `""`; they never open.
-priv fn batch_origin(req: ClientRequest) -> str {
+priv fn batch_origin(cfg: ClientReactorConfig, req: ClientRequest) -> str {
     let parsed: Url = try {
         http.parse_url(req.url)?
     } catch {
         http.BadUrl { url: _ } => return "",
     }
-    std.text.ascii_lower_str(http.origin(parsed))
+    let origin: str = std.text.ascii_lower_str(http.origin(parsed))
+    // A bad proxy rule fails when the request is prepared.
+    let .Ok(proxy) = (try client_proxy(cfg.proxy, cfg.allow_private_proxy, req, parsed)) else { return origin }
+    if proxy is .Some(p) {
+        origin.push(" via ")
+        origin.push(proxy_pool_label(p))
+    }
+    origin
 }
 
 /// Queues `reqs` by origin, with deadlines counted from `start_ns`. The caller fills in the limits
 /// and hub identity.
-priv fn BatchRun.enqueue(mut run: BatchRun, reqs: [ClientRequest], start_ns: u64, map_key: std.crypto.SipKey) {
+priv fn BatchRun.enqueue(mut run: BatchRun, cfg: ClientReactorConfig, reqs: [ClientRequest], start_ns: u64, map_key: std.crypto.SipKey) {
     let origins: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(map_key)
     for i in 0u64..reqs.len() {
-        let origin: str = batch_origin(reqs[i])
+        let origin: str = batch_origin(cfg, reqs[i])
         let host: u64 = origins.ensure_str(origin[..], true)
         if host == run.hosts.len() {
             run.hosts.push(BatchHost { queue: [], head: 0u64, active: 0u64, listed: true })
@@ -3262,7 +3280,7 @@ priv fn reactor_execute_all_with_caps(
         ring: false,
         attached: false,
     }
-    run.enqueue(reqs, batch_start_ns, map_key)
+    run.enqueue(cfg, reqs, batch_start_ns, map_key)
     scope {
         let tok: std.tasks.CancelToken = std.tasks.scope_token()
         batch_execute(hub, cfg, reqs, mut run, tok, map_key)

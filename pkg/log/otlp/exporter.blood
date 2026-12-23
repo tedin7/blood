@@ -368,6 +368,7 @@ priv fn classify_client_error(err: http.ClientError) -> (bool, str) {
             http.RequestError.BadRedirect { .. } => (false, "OTLP redirect refused"),
             http.RequestError.TooManyRedirects { .. } => (false, "OTLP redirect refused"),
             http.RequestError.Connect { .. } => (true, "OTLP connect error"),
+            http.RequestError.ProxyRefused { status } => (http.is_retryable_status(status), "OTLP proxy refused CONNECT"),
             http.RequestError.Dns { .. } => (true, "OTLP DNS error"),
             http.RequestError.Tls { .. } => (false, "OTLP TLS error"),
             http.RequestError.Timeout { .. } => (true, "OTLP request timeout"),

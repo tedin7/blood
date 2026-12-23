@@ -1,0 +1,473 @@
+/// Tests for forward proxying (`pkg/http/client/proxy.blood`, `pkg/http/h1/tunnel.blood`) through
+/// `Client.Reactor` and `ClientFetch` against a loopback proxy.
+namespace http
+
+/// A name no resolver here knows: reaching it proves the proxy, not the client, resolved it.
+priv const PRX_ORIGIN: str = "origin.blood.test"
+priv const PRX_TUNNEL_OPEN: str = "HTTP/1.1 200 Connection established\r\n\r\n"
+priv const PRX_REPLY: str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+priv layer PrxRoots: std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let root: Vec<u8> = try { sock_test_root()? } catch {
+            _ => fail std.sys.io(std.sys.IoKind.NotFound, "test root"),
+        }
+        std.sys.RootSource.Der { certs: [root] }
+    }
+}
+
+/// A TLS server whose certificate is valid for `name` only.
+priv fn prx_tls_server(name: str) -> tls.TlsServer fails { tls.CertWriteError, tls.ServerConfigError } {
+    let root: Vec<u8> = sock_test_root()?
+    let leaf = tls.cert_leaf_p256(name, sock_test_validity(), root.view_of(), sock_test_key(1), sock_test_key(2), sock_test_serial(61))?
+    let chain = tls.cert_pem(leaf.view_of())
+    let root_pem = tls.cert_pem(root.view_of())
+    chain.push_bytes(root_pem.view_of())
+    let key_pem = tls.p256_pkcs8_pem(sock_test_key(2))?
+    defer { std.crypto.Wipe.wipe_in_place(mut key_pem) }
+    let identity = tls.ServerIdentity.from_pem(chain.view_of(), key_pem.view_of(), [name.clone()])?
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], alpn: ["http/1.1"] })?
+}
+
+priv fn prx_listen() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ER_LOOPBACK), 0u16), std.sys.ListenOptions { backlog: 8 })?
+    let port: u16 = try { std.sys.Net.local_port(listener)? } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            fail err
+        },
+    }
+    (move listener, port)
+}
+
+/// A rule for the loopback proxy on `port`, with `userinfo` (`""` or ending in `@`).
+priv fn prx_rule(port: u16, userinfo: str) -> ProxyRule {
+    ProxyRule.Url { url: "http://${userinfo}127.0.0.1:${port}" }
+}
+
+/// Client settings that accept a proxy on loopback.
+priv fn prx_reactor() -> ClientReactorConfig { ClientReactorConfig.default().with_allow_private_proxy(true) }
+
+priv fn prx_fetch() -> ClientFetchConfig { ClientFetchConfig.default().with_allow_private_proxy(true) }
+
+priv fn prx_send(peer: std.os.Fd, reply: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if reply.len() > 0 { er_send_str(peer, reply) }
+}
+
+/// Answers requests on an established tunnel until the client goes away.
+priv fn prx_serve_inside(move stream: tls.io.Stream, mut heads: Vec<str>) needs { std.sys.Net } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop (cur: tls.io.Stream = move stream) {
+        let (next, flow) = cur.read(mut rx)
+        match flow {
+            .Ended | .Failed { .. } => {
+                next.close()
+                break
+            },
+            .Moved { .. } | .Blocked => {},
+        }
+        let text: str = rx.to_str() ?? ""
+        if !text.contains("\r\n\r\n") { continue(move next) }
+        heads.push(text)
+        rx.clear()
+        let (after, _) = next.write(PRX_REPLY)
+        continue(move after)
+    }
+}
+
+/// Accepts one connection, answers its `CONNECT` with `reply` and, when `reply` opens the tunnel,
+/// plays the origin inside it. Returns every request head seen, the `CONNECT` first.
+priv fn prx_tunnel_once(listener: std.os.Fd, certificate_name: str, reply: str) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let heads: Vec<str> = []
+    let built: Result<tls.TlsServer, str> = try { Result.Ok(prx_tls_server(certificate_name)?) } catch {
+        _ => Result.Err("certificate"),
+    }
+    if move built is .Ok(server) {
+        defer server.close()
+        prx_play(listener, server, reply, mut heads)
+    }
+    heads
+}
+
+priv fn prx_play(listener: std.os.Fd, server: tls.TlsServer, reply: str, mut heads: Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(peer) = er_accept_opt(listener) else { return }
+    heads.push(er_read_req_head(peer, 5_000_000_000u64))
+    prx_send(peer, reply)
+    if !reply.starts_with("HTTP/1.1 200") {
+        // Holds the socket until the client gives up on it.
+        let _ = er_read_req_head(peer, 5_000_000_000u64)
+        std.sys.Net.close_quiet(move peer)
+        return
+    }
+    let _ = try std.sys.Net.set_nonblocking(peer, false)
+    let hs: tls.io.Handshake = tls.io.Handshake.server_manual(server, move peer, sock_test_key(62))
+    loop (cur: tls.io.Handshake = move hs) {
+        let step: Result<tls.io.Drive, tls.Error> = try { Result.Ok(cur.advance()?) } catch { e => Result.Err(e) }
+        match move step {
+            .Ok(tls.io.Drive.Waiting { hs: next }) => continue(move next),
+            .Ok(tls.io.Drive.Open { stream }) => {
+                prx_serve_inside(move stream, mut heads)
+                break
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+/// Accepts one cleartext connection and answers one forwarded request.
+priv fn prx_forward_once(listener: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(peer) = er_accept_opt(listener) else { return "" }
+    defer std.sys.Net.close_quiet(move peer)
+    let head: str = er_read_req_head(peer, 5_000_000_000u64)
+    er_send_str(peer, PRX_REPLY)
+    head
+}
+
+priv fn prx_heads(move task: std.tasks.Task<Vec<str>, std.tasks.NoError>) -> Vec<str> needs { std.tasks.Tasks } {
+    match std.tasks.Task.join<Vec<str>, std.tasks.NoError>(move task) {
+        .Ok(v) => v,
+        .Err { .. } => [],
+    }
+}
+
+priv fn prx_outcome(req: ClientRequest) -> Result<ClientResponse, ClientError> needs { Client } {
+    try { Result.Ok(Client.execute(req)?) } catch { e => Result.Err(e) }
+}
+
+priv fn prx_is_ok(r: Result<ClientResponse, ClientError>) -> bool {
+    match r {
+        .Ok(resp) => resp.status == 200u16 && er_bytes_eq_str(resp.body, "ok"),
+        .Err(_) => false,
+    }
+}
+
+/// What failed before a response: the `Connect` or `InvalidUrl` detail, or which kind of error it was.
+priv fn prx_failure(r: Result<ClientResponse, ClientError>) -> str {
+    match r {
+        .Ok(_) => "ok",
+        .Err(ClientError.Request { kind: RequestError.Connect { detail }, .. }) => detail.clone(),
+        .Err(ClientError.Request { kind: RequestError.InvalidUrl { detail }, .. }) => detail.clone(),
+        .Err(ClientError.Request { kind: RequestError.Dns { .. }, .. }) => "dns",
+        .Err(ClientError.Request { kind: RequestError.Timeout { phase }, .. }) => if phase is .Connect { "connect timeout" } else { "other timeout" },
+        .Err(_) => "other error",
+    }
+}
+
+test "https through a proxy tunnels with CONNECT, verifies the origin name and reuses the tunnel" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, PrxRoots } {
+        let (listener, port) = prx_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let rule: ProxyRule = prx_rule(port, "user:p%40ss@")
+        scope {
+            let srv = fork { prx_tunnel_once(listener, PRX_ORIGIN, PRX_TUNNEL_OPEN) }
+            provide { Client.Reactor(prx_reactor()) } {
+                for path in ["/one", "/two"] {
+                    let url: str = "https://${PRX_ORIGIN}${path}"
+                    assert prx_is_ok(prx_outcome(ClientRequest.get(url).with_proxy(rule.clone())))
+                }
+                assert ClientReactorCtrl.dials() == 1u64 && ClientReactorCtrl.reuses() == 1u64
+            }
+            let heads: Vec<str> = prx_heads(move srv)
+            assert heads.len() == 3u64
+            assert heads[0].starts_with("CONNECT origin.blood.test:443 HTTP/1.1\r\nHost: origin.blood.test:443\r\n")
+            // base64("user:p@ss")
+            assert heads[0].contains("\r\nProxy-Authorization: Basic dXNlcjpwQHNz\r\n")
+            assert heads[1].starts_with("GET /one HTTP/1.1\r\n") && !heads[1].contains("Proxy-Authorization")
+            assert heads[2].starts_with("GET /two HTTP/1.1\r\n") && !heads[2].contains("Proxy-Authorization")
+        }
+    }
+}
+
+test "ClientFetch tunnels https through a proxy without credentials" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, PrxRoots } {
+        let (listener, port) = prx_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let rule: ProxyRule = prx_rule(port, "")
+        scope {
+            let srv = fork { prx_tunnel_once(listener, PRX_ORIGIN, PRX_TUNNEL_OPEN) }
+            provide { ClientFetch(prx_fetch()) } {
+                assert prx_is_ok(prx_outcome(ClientRequest.get("https://origin.blood.test:8443/x").with_proxy(rule.clone())))
+            }
+            let heads: Vec<str> = prx_heads(move srv)
+            assert heads.len() == 2u64
+            assert heads[0].starts_with("CONNECT origin.blood.test:8443 HTTP/1.1\r\n")
+            assert !heads[0].contains("Proxy-Authorization")
+            assert heads[1].starts_with("GET /x HTTP/1.1\r\nHost: origin.blood.test:8443\r\n")
+        }
+    }
+}
+
+/// Resolves `localhost` only, so a proxy can be named without the origin resolving.
+priv layer PrxLocalhost: http.HostLookup {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == "localhost" { ["127.0.0.1"] } else { fail http.FetchError.NoAddress { host: host.clone() } }
+    }
+}
+
+test "the certificate inside a tunnel is checked against the origin, not the proxy" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, PrxLocalhost, PrxRoots } {
+        let (listener, port) = prx_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let rule: ProxyRule = ProxyRule.Url { url: "http://localhost:${port}" }
+        scope {
+            // Trusted and valid for the proxy's name, not for the origin's.
+            let srv = fork { prx_tunnel_once(listener, "localhost", PRX_TUNNEL_OPEN) }
+            provide { Client.Reactor(prx_reactor()) } {
+                let r = prx_outcome(ClientRequest.get("https://origin.blood.test/").with_proxy(rule.clone()))
+                assert r is .Err(ClientError.Request { kind: RequestError.Tls { .. }, .. })
+            }
+            assert prx_heads(move srv).len() == 1u64
+        }
+    }
+}
+
+priv fn prx_refused_with(status_line: str, want: u16, retryable: bool) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Client }
+    fails { std.sys.IoError } {
+    let (listener, port) = prx_listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let rule: ProxyRule = prx_rule(port, "u:secret@")
+    scope {
+        let srv = fork { prx_tunnel_once(listener, PRX_ORIGIN, "${status_line}\r\nContent-Length: 0\r\n\r\n") }
+        let r = prx_outcome(ClientRequest.get("https://origin.blood.test/").with_proxy(rule.clone()))
+        let ok: bool = match r {
+            .Err(err) => {
+                let text: str = std.text.show(err)
+                !text.contains("secret") && err.is_retryable() == retryable
+                    && err is ClientError.Request { kind: RequestError.ProxyRefused { status }, .. } && status == want
+            },
+            .Ok(_) => false,
+        }
+        let _ = prx_heads(move srv)
+        ok
+    }
+}
+
+test "a refused CONNECT is a typed error with the proxy's status" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, PrxRoots } {
+        provide { Client.Reactor(prx_reactor()) } {
+            assert prx_refused_with("HTTP/1.1 407 Proxy Authentication Required", 407u16, false)?
+        }
+        provide { ClientFetch(prx_fetch()) } {
+            assert prx_refused_with("HTTP/1.0 503 Service Unavailable", 503u16, true)?
+        }
+    }
+}
+
+priv fn prx_reply_failure(reply: str, connect_ms: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Client }
+    fails { std.sys.IoError } {
+    let (listener, port) = prx_listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let rule: ProxyRule = prx_rule(port, "")
+    scope {
+        // Never a 200 status line first, so the fake holds the socket instead of starting TLS.
+        let srv = fork { prx_tunnel_once(listener, PRX_ORIGIN, reply) }
+        let timeout: ClientTimeout = ClientTimeout { connect_ms, ..ClientTimeout.default() }
+        let r = prx_outcome(ClientRequest.get("https://origin.blood.test/").with_timeout(timeout).with_proxy(rule.clone()))
+        let failure: str = prx_failure(r)
+        let _ = prx_heads(move srv)
+        failure
+    }
+}
+
+priv fn prx_oversized_reply() -> str {
+    let reply: str = "HTTP/1.1 407 No\r\nX-Pad: "
+    for _ in 0u64..CLIENT_PROXY_MAX_HEAD { reply.push("a") }
+    reply.push("\r\n\r\n")
+    reply
+}
+
+test "an unusable or oversized CONNECT reply fails the request" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, PrxRoots } {
+        let want: str = "no usable CONNECT reply from the proxy"
+        provide { Client.Reactor(prx_reactor()) } {
+            assert prx_reply_failure("SSH-2.0-nope\r\n\r\n", 5_000u64)? == want
+            assert prx_reply_failure(prx_oversized_reply(), 5_000u64)? == want
+        }
+        provide { ClientFetch(prx_fetch()) } {
+            assert prx_reply_failure(prx_oversized_reply(), 5_000u64)? == want
+        }
+    }
+}
+
+test "the connect timeout covers a proxy that never answers CONNECT" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, PrxRoots } {
+        provide { Client.Reactor(prx_reactor()) } {
+            assert prx_reply_failure("", 200u64)? == "connect timeout"
+        }
+        provide { ClientFetch(prx_fetch()) } {
+            assert prx_reply_failure("", 200u64)? == "connect timeout"
+        }
+    }
+}
+
+priv fn prx_forwarded_head() -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, Client }
+    fails { std.sys.IoError } {
+    let (listener, port) = prx_listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let rule: ProxyRule = prx_rule(port, "u:pw@")
+    scope {
+        let srv = fork { prx_forward_once(listener) }
+        let req: ClientRequest = ClientRequest.get("http://origin.blood.test:8080/a?b=1")
+        let ok: bool = prx_is_ok(prx_outcome(req.with_proxy(rule.clone())))
+        match std.tasks.Task.join<str, std.tasks.NoError>(move srv) {
+            .Ok(head) => if ok { head } else { "" },
+            .Err { .. } => "",
+        }
+    }
+}
+
+test "http through a proxy uses the absolute-form target and the proxy's credentials" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, PrxRoots } {
+        let line: str = "GET http://origin.blood.test:8080/a?b=1 HTTP/1.1\r\nHost: origin.blood.test:8080\r\n"
+        let auth: str = "\r\nProxy-Authorization: Basic dTpwdw==\r\n\r\n"
+        provide { Client.Reactor(prx_reactor().with_allow_http(true)) } {
+            let head: str = prx_forwarded_head()?
+            assert head.starts_with(line) && head.ends_with(auth)
+        }
+        provide { ClientFetch(prx_fetch().with_allow_http(true)) } {
+            let head: str = prx_forwarded_head()?
+            assert head.starts_with(line) && head.ends_with(auth)
+        }
+    }
+}
+
+test "a pooled tunnel serves only the proxy, credentials and origin it was opened for" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, PrxRoots } {
+        let (listener, port) = prx_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let first: ProxyRule = prx_rule(port, "a:1@")
+        let second: ProxyRule = prx_rule(port, "b:2@")
+        scope {
+            let s1 = fork { prx_tunnel_once(listener, PRX_ORIGIN, PRX_TUNNEL_OPEN) }
+            let s2 = fork { prx_tunnel_once(listener, PRX_ORIGIN, PRX_TUNNEL_OPEN) }
+            let s3 = fork { prx_tunnel_once(listener, PRX_ORIGIN, PRX_TUNNEL_OPEN) }
+            provide { Client.Reactor(prx_reactor()) } {
+                let url: str = "https://origin.blood.test/"
+                assert prx_is_ok(prx_outcome(ClientRequest.get(url).with_proxy(first.clone())))
+                assert prx_is_ok(prx_outcome(ClientRequest.get(url).with_proxy(second.clone())))
+                // Same proxy, another origin: a new tunnel, whose certificate then fails to match.
+                let other = prx_outcome(ClientRequest.get("https://other.blood.test/").with_proxy(first.clone()))
+                assert other is .Err(ClientError.Request { kind: RequestError.Tls { .. }, .. })
+                assert prx_is_ok(prx_outcome(ClientRequest.get(url).with_proxy(first.clone())))
+                assert ClientReactorCtrl.dials() == 3u64 && ClientReactorCtrl.reuses() == 1u64
+            }
+            let seen: u64 = prx_heads(move s1).len() + prx_heads(move s2).len() + prx_heads(move s3).len()
+            // Three CONNECTs and three requests.
+            assert seen == 6u64
+        }
+    }
+}
+
+test "the client's rule covers requests that name none, and a request's rule wins" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, PrxRoots } {
+        let (listener, port) = prx_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let config: ClientReactorConfig = prx_reactor().with_allow_http(true).with_proxy(prx_rule(port, ""))
+        scope {
+            let srv = fork { prx_forward_once(listener) }
+            provide { Client.Reactor(config.clone()) } {
+                let url: str = "http://origin.blood.test/"
+                assert prx_is_ok(prx_outcome(ClientRequest.get(url)))
+                // Nothing listens on port 1.
+                let own = prx_outcome(ClientRequest.get(url).with_proxy(prx_rule(1u16, "")))
+                assert own is .Err(ClientError.Request { kind: RequestError.Connect { .. }, .. })
+                assert prx_failure(prx_outcome(ClientRequest.get(url).with_proxy(ProxyRule.Direct))) == "dns"
+            }
+            let _ = std.tasks.Task.join<str, std.tasks.NoError>(move srv)
+        }
+    }
+}
+
+/// Where a request under an `Env` rule went: its proxy (nothing listens there) or straight to the
+/// origin, whose name does not resolve here.
+priv fn prx_env_route(url: str, plain: str, secure: str, no_proxy: str) -> str needs { Client } {
+    let rule: ProxyRule = ProxyRule.Env { http: plain.clone(), https: secure.clone(), no_proxy: no_proxy.clone() }
+    match prx_outcome(ClientRequest.get(url).with_proxy(move rule)) {
+        .Err(ClientError.Request { kind: RequestError.Connect { .. }, .. }) => "proxy",
+        .Err(ClientError.Request { kind: RequestError.Dns { .. }, .. }) => "direct",
+        _ => "other",
+    }
+}
+
+test "an Env rule picks the proxy by scheme and honors NO_PROXY" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, PrxRoots } {
+        provide { Client.Reactor(prx_reactor().with_allow_http(true)) } {
+            let dead: str = "127.0.0.1:1"
+            assert prx_env_route("http://api.example.test/", dead, "", "") == "proxy"
+            assert prx_env_route("https://api.example.test/", dead, "", "") == "direct"
+            assert prx_env_route("https://api.example.test/", "", "http://127.0.0.1:1", "") == "proxy"
+            for no_proxy in ["*", "api.example.test", "example.test", ".EXAMPLE.test", "*.example.test", "a.test, example.test:443"] {
+                assert prx_env_route("https://api.example.test/", "", dead, no_proxy) == "direct"
+            }
+            for no_proxy in ["a.test", "ample.test", "other.api.example.test", "example.test:8443"] {
+                assert prx_env_route("https://api.example.test/", "", dead, no_proxy) == "proxy"
+            }
+        }
+    }
+}
+
+test "a proxy does not open private origins, and a private proxy needs opt-in" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, PrxRoots } {
+        let rule: ProxyRule = prx_rule(1u16, "")
+        provide { Client.Reactor(prx_reactor()) } {
+            for url in ["https://127.0.0.1/", "https://[::1]/", "https://LocalHost./", "https://api.localhost/", "https://169.254.169.254/"] {
+                let r = prx_outcome(ClientRequest.get(url).with_proxy(rule.clone()))
+                assert prx_failure(r).starts_with("private address")
+            }
+        }
+        // No `allow_private_proxy`: a request cannot grant it to itself.
+        provide { Client.Reactor(ClientReactorConfig.default()) } {
+            let r = prx_outcome(ClientRequest.get("https://origin.blood.test/").with_proxy(rule.clone()))
+            assert prx_failure(r).starts_with("private address")
+        }
+        provide { ClientFetch(prx_fetch()) } {
+            let r = prx_outcome(ClientRequest.get("https://10.0.0.1/").with_proxy(rule.clone()))
+            assert prx_failure(r).starts_with("private address")
+        }
+    }
+}
+
+test "a proxy URL the client cannot honor fails the request without repeating it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, PrxRoots } {
+        provide { ClientFetch(prx_fetch()) } {
+            for bad in [
+                "https://u:hunter2@proxy.example", "socks5://u:hunter2@proxy.example", "proxy.example:3128", "http://",
+                "http://u:hunter2@proxy.example:0", "http://proxy.example/path", "http://proxy.example?x=1",
+                "http://a%3Ab:hunter2@proxy.example", "http://u:hunter2%zz@proxy.example",
+            ] {
+                let rule: ProxyRule = ProxyRule.Url { url: bad.clone() }
+                let why: str = prx_failure(prx_outcome(ClientRequest.get("https://origin.blood.test/").with_proxy(move rule)))
+                assert why.starts_with("invalid proxy URL: ") && !why.contains("hunter2")
+            }
+        }
+    }
+}
+
+test "showing a proxy rule or the config holding it hides the credentials" {
+    let rule: ProxyRule = ProxyRule.Url { url: "http://user:hunter2@proxy.example:3128" }
+    assert std.text.show(rule) == "Url(http://***@proxy.example:3128)"
+    let env: ProxyRule = ProxyRule.Env { http: "u:hunter2@a.example", https: "", no_proxy: "b.example" }
+    assert std.text.show(env) == "Env(http=***@a.example, https=, no_proxy=b.example)"
+    assert !std.text.show(ClientReactorConfig.default().with_proxy(rule.clone())).contains("hunter2")
+    assert !std.text.show(ClientFetchConfig.default().with_proxy(rule.clone())).contains("hunter2")
+}
+
+test "HttpStream refuses a request that names a proxy instead of dialing direct" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks, TlsNone, LiteralLookup } {
+        let rule: ProxyRule = ProxyRule.Url { url: "http://proxy.example:3128" }
+        let req: ClientRequest = ClientRequest.get("http://93.184.216.34/").with_proxy(move rule)
+        let outcome: str = try {
+            let stream = HttpStream.open(req, StreamConfig { allow_http: true })?
+            stream.close()
+            "opened"
+        } catch {
+            e => std.text.show(e),
+        }
+        assert outcome.contains("HttpStream does not support proxies")
+    }
+}

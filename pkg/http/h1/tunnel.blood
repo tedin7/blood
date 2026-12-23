@@ -1,0 +1,70 @@
+/// The bytes a forward proxy sees: the `CONNECT` exchange that opens a TLS tunnel, and the
+/// absolute-form request head of cleartext proxying.
+namespace http
+
+/// Largest `CONNECT` reply head accepted from a proxy.
+pub const CLIENT_PROXY_MAX_HEAD: u64 = 8_192
+
+/// The `CONNECT` request for the origin `u`, with the proxy's credentials.
+priv fn proxy_connect_request(u: Url, proxy: Proxy) -> std.bytes.Bytes {
+    let authority: str = "${u.host}:${fetch_port(u)}"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2 * authority.len() + proxy.authorization.len() + 96)
+    out.push_str("CONNECT ")
+    out.push_str(authority)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(authority)
+    out.push_str("\r\nUser-Agent: blood\r\n")
+    if proxy.authorization.len() > 0 {
+        out.push_str("Proxy-Authorization: ")
+        out.push_str(proxy.authorization)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out
+}
+
+/// Rewrites an origin-form request head (`GET /x HTTP/1.1 ...`) into the absolute-form a proxy
+/// forwards (`GET http://host/x HTTP/1.1 ...`), adding the proxy's credentials.
+priv fn proxy_absolute_head(head: str, method: Method, u: Url, proxy: Proxy) -> str {
+    let at: u64 = http.method_name(method).len() + 1
+    let skip: u64 = if u.target == "*" { 1 } else { 0 }
+    let out: str = std.text.with_capacity(head.len() + u.host.len() + proxy.authorization.len() + 48)
+    out.push(head[0..at])
+    out.push(http.origin(u))
+    out.push(head[at + skip..head.len() - 2])
+    if proxy.authorization.len() > 0 {
+        out.push("Proxy-Authorization: ")
+        out.push(proxy.authorization)
+        out.push("\r\n")
+    }
+    out.push("\r\n")
+    out
+}
+
+/// Where a `CONNECT` exchange stands after the bytes received so far.
+@derive(Copy)
+priv enum ProxyReply {
+    Incomplete,
+    Open,
+    Refused { status: u16 },
+    Unusable,
+}
+
+/// Reads the proxy's answer out of `rx`. Bytes after a `2xx` head are `Unusable`: the tunnel is
+/// silent until the TLS client speaks.
+priv fn proxy_reply(mut rx: std.bytes.Bytes, mut scan: u64, mut interim: u8) -> ProxyReply {
+    let continued: bool = false
+    let head: Option<ReplyHead> = try {
+        take_final_head(mut rx, mut scan, mut interim, mut continued, true, CLIENT_PROXY_MAX_HEAD)?
+    } catch {
+        BadReply { .. } => return .Unusable,
+    }
+    match head {
+        .None => .Incomplete,
+        .Some(h) => {
+            if h.status < 200 || h.status >= 300 { .Refused { status: h.status } }
+            else if rx.len() > h.body_start { .Unusable }
+            else { .Open }
+        },
+    }
+}

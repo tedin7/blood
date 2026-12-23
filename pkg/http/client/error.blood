@@ -35,6 +35,8 @@ pub enum RequestError {
     BadRedirect { detail: str },
     TooManyRedirects { max: u8 },
     Connect { detail: str },
+    /// The forward proxy answered `CONNECT` with a non-`2xx` status (`407`: bad credentials).
+    ProxyRefused { status: u16 },
     Dns { host: str, detail: str },
     Tls { kind: TlsErrorKind, detail: str },
     Timeout { phase: TimeoutPhase },
@@ -92,6 +94,8 @@ priv fn client_error_is_retryable(err: ClientError, allow_non_idempotent: bool) 
     match err {
         ClientError.Request { method, kind, .. } => match kind {
             RequestError.Connect { .. } | RequestError.Dns { .. } => true,
+            // No request reached the origin, so the method does not matter.
+            RequestError.ProxyRefused { status } => is_retryable_status(status),
             RequestError.Timeout { phase } => match phase {
                 TimeoutPhase.Connect => true,
                 TimeoutPhase.Header | TimeoutPhase.Idle | TimeoutPhase.Total =>
@@ -200,6 +204,10 @@ priv fn client_request_error_show(kind: RequestError, mut s: str) {
             s.push(" redirects")
         },
         RequestError.Connect { detail } => { s.push("connect: "); s.push(detail) },
+        RequestError.ProxyRefused { status } => {
+            s.push("proxy refused CONNECT with HTTP ")
+            s.push_u64(status.to_u64())
+        },
         RequestError.Dns { host, detail } => {
             s.push("dns ")
             s.push(host)

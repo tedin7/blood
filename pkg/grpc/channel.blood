@@ -602,6 +602,8 @@ priv fn channel_poll_socket(mut ch: Channel, deadline: u64) -> http.H2Poll
         http.FetchError.Reply { .. } => fail Status.unavailable("bad reply"),
         http.FetchError.TooLarge { .. } => fail Status.unavailable("body too large"),
         http.FetchError.Short {} => fail Status.unavailable("connection closed"),
+        // gRPC channels dial directly, so these cannot arise here.
+        http.FetchError.ProxyRefused { .. } | http.FetchError.ProxyReply {} => fail Status.unavailable("proxy refused the connection"),
         http.H2Error { stream, code } => {
             if stream == 0 { fail Status.internal("http/2 protocol error") }
             if channel_find(ch, stream) is .Some(idx) {

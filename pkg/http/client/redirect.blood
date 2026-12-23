@@ -22,6 +22,7 @@ priv fn client_mw_clone_request_with_url(req: ClientRequest, move url: str) -> C
         body: req.body.clone(),
         timeout: req.timeout,
         max_response_bytes: req.max_response_bytes,
+        proxy: req.proxy.clone(),
     }
 }
 
@@ -79,7 +80,7 @@ priv fn client_plan_redirect_from_base(
     move req: ClientRequest,
     cfg: RedirectConfig,
 ) -> ClientRequest fails { ClientError } {
-    let ClientRequest { method, url, headers, body, timeout, max_response_bytes } = move req
+    let ClientRequest { method, url, headers, body, timeout, max_response_bytes, proxy } = move req
     let next: Url = try {
         http.resolve_location(base, location)?
     } catch {
@@ -143,6 +144,7 @@ priv fn client_plan_redirect_from_base(
         body: next_body,
         timeout,
         max_response_bytes,
+        proxy,
     }
 }
 
@@ -158,7 +160,7 @@ priv fn client_plan_redirect(
         http.parse_url(req.url)?
     } catch {
         http.BadUrl { url: _ } => {
-            let ClientRequest { method, url, headers, body, timeout: _, max_response_bytes: _ } = move req
+            let ClientRequest { method, url, headers, body, timeout: _, max_response_bytes: _, proxy: _ } = move req
             client_headers_zeroize(mut headers)
             client_body_zeroize(move body)
             fail ClientError.Request {

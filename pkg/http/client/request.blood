@@ -86,6 +86,8 @@ priv fn client_request_zeroize(mut r: ClientRequest) {
     client_headers_zeroize(mut r.headers)
     let body: ClientBody = std.mem.replace<ClientBody>(mut r.body, ClientBody.Empty)
     client_body_zeroize(move body)
+    let proxy: Option<ProxyRule> = std.mem.replace<Option<ProxyRule>>(mut r.proxy, Option.None)
+    if move proxy is .Some(owned) { proxy_rule_zeroize(move owned) }
 }
 
 /// Wipes an owned [[ClientResponse]]'s URL (which can hold query tokens), headers, and body in place
@@ -153,6 +155,8 @@ pub struct ClientRequest {
     pub body: ClientBody = ClientBody.Empty,
     pub timeout: ClientTimeout = ClientTimeout.default(),
     pub max_response_bytes: u64 = CLIENT_DEFAULT_MAX_RESPONSE_BYTES,
+    /// Overrides the client's proxy rule for this request; `None` keeps the client's.
+    pub proxy: Option<ProxyRule> = Option.None,
 }
 
 /// Creates a request with `method`, `url`, empty headers/body, and default limits.
@@ -245,9 +249,9 @@ pub fn ClientRequest.with_bearer(move r: ClientRequest, token: str) -> ClientReq
 
 /// Replaces the request body with pre-encoded JSON text.
 pub fn ClientRequest.with_json_body(move r: ClientRequest, data: str) -> ClientRequest {
-    let ClientRequest { method, url, headers, body, timeout, max_response_bytes } = move r
+    let ClientRequest { method, url, headers, body, timeout, max_response_bytes, proxy } = move r
     client_body_zeroize(move body)
-    ClientRequest { method, url, headers, body: ClientBody.Json { data: data.clone() }, timeout, max_response_bytes }
+    ClientRequest { method, url, headers, body: ClientBody.Json { data: data.clone() }, timeout, max_response_bytes, proxy }
 }
 
 /// Encodes `value` as JSON and replaces the request body with it (implying `application/json`
@@ -260,28 +264,36 @@ pub fn ClientRequest.with_json<T: std.Json>(move r: ClientRequest, value: T) -> 
 
 /// Replaces the request body with UTF-8 plain text.
 pub fn ClientRequest.with_text_body(move r: ClientRequest, data: str) -> ClientRequest {
-    let ClientRequest { method, url, headers, body, timeout, max_response_bytes } = move r
+    let ClientRequest { method, url, headers, body, timeout, max_response_bytes, proxy } = move r
     client_body_zeroize(move body)
-    ClientRequest { method, url, headers, body: ClientBody.Text { data: data.clone() }, timeout, max_response_bytes }
+    ClientRequest { method, url, headers, body: ClientBody.Text { data: data.clone() }, timeout, max_response_bytes, proxy }
 }
 
 /// Replaces the request body with owned raw bytes.
 pub fn ClientRequest.with_bytes_body(move r: ClientRequest, move data: Vec<u8>) -> ClientRequest {
-    let ClientRequest { method, url, headers, body, timeout, max_response_bytes } = move r
+    let ClientRequest { method, url, headers, body, timeout, max_response_bytes, proxy } = move r
     client_body_zeroize(move body)
-    ClientRequest { method, url, headers, body: ClientBody.Bytes { data }, timeout, max_response_bytes }
+    ClientRequest { method, url, headers, body: ClientBody.Bytes { data }, timeout, max_response_bytes, proxy }
 }
 
 /// Replaces the per-phase timeout configuration on `r`.
 pub fn ClientRequest.with_timeout(move r: ClientRequest, timeout: ClientTimeout) -> ClientRequest {
-    let ClientRequest { method, url, headers, body, timeout: _, max_response_bytes } = move r
-    ClientRequest { method, url, headers, body, timeout, max_response_bytes }
+    let ClientRequest { method, url, headers, body, timeout: _, max_response_bytes, proxy } = move r
+    ClientRequest { method, url, headers, body, timeout, max_response_bytes, proxy }
 }
 
 /// Replaces the maximum buffered response body size in bytes on `r`.
 pub fn ClientRequest.with_max_response_bytes(move r: ClientRequest, max_response_bytes: u64) -> ClientRequest {
-    let ClientRequest { method, url, headers, body, timeout, max_response_bytes: _ } = move r
-    ClientRequest { method, url, headers, body, timeout, max_response_bytes }
+    let ClientRequest { method, url, headers, body, timeout, max_response_bytes: _, proxy } = move r
+    ClientRequest { method, url, headers, body, timeout, max_response_bytes, proxy }
+}
+
+/// Routes this request by `rule` instead of the client's [[ProxyRule]].
+pub fn ClientRequest.with_proxy(move r: ClientRequest, move rule: ProxyRule) -> ClientRequest {
+    let out: ClientRequest = move r
+    let old: Option<ProxyRule> = std.mem.replace<Option<ProxyRule>>(mut out.proxy, Option.Some(move rule))
+    if move old is .Some(previous) { proxy_rule_zeroize(move previous) }
+    out
 }
 
 /// Optional per-request overrides applied by [[ClientRequest.with_options]] and the

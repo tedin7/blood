@@ -23,7 +23,7 @@ priv const PIPE_MAX_READ_CHUNK_BYTES: u64 = EXCHANGE_PULL_MAX_QUEUE_BYTES - EXCH
 /// reactor thread when opening each pipe (and `std.sys.TlsRoots` loads once on the first HTTPS
 /// open), matching Blood's synchronous `HostLookup` contract. Prefer IP literals or a caching /
 /// bounded `HostLookup` when serving concurrent traffic on the same reactor.
-@derive(Copy, std.Eq, std.Show)
+@derive(std.Eq, std.Show)
 pub struct PipeConfig {
     /// Outbound HTTP/1.1 reactor configuration (SSRF, pooling, timeouts, TLS policy).
     /// Defaults to fail-closed [[ClientReactorConfig.default]] (`allow_http: false`,
@@ -193,7 +193,7 @@ priv fn pipe_ticket_key(slot: u32, gen: u32) -> u64 {
 
 priv fn pipe_state_new(config: PipeConfig) -> std.sync.Mutex<Option<PipeInner>> from {} {
     let inner: PipeInner = PipeInner {
-        config,
+        config: config.clone(),
         reactor_id: Option.None,
         core: Option.None,
         roots: Option.None,
@@ -594,7 +594,7 @@ priv fn pipe_op_step(
     if opens.len() > 0u64 && cancels.len() > 16u64 {
         for cid in cancels { let _ = cancel_set.insert(cid.raw()) }
     }
-    let client_cfg: ClientReactorConfig = inn.config.client
+    let client_cfg: ClientReactorConfig = inn.config.client.clone()
     for p in move opens {
         let PendingPipeOpen { conn, meta, upstream, flight, head_only, minor } = move p
         let was_cancelled: bool = if !cancel_set.is_empty() {

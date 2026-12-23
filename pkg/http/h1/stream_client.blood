@@ -738,6 +738,10 @@ priv fn stream_transport_read(
 }
 
 priv fn stream_format_request(req: ClientRequest, parsed: Url, default_accept: str) -> std.bytes.Bytes fails { ClientError } {
+    // Sending it directly would leak past the proxy the caller asked for.
+    if req.proxy is .Some(rule) && !(rule is .Direct) {
+        fail stream_req_err(req.method, req.url, RequestError.Transport { detail: "HttpStream does not support proxies" })
+    }
     let headers: str = client_fetch_headers_str(req)?
     defer std.text.zeroize(mut headers)
     let body_len: u64 = req.body.len()

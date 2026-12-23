@@ -20,12 +20,17 @@ namespace http
 pub const CLIENT_FETCH_NO_TIMEOUT_MS: u64 = 2_000_000_000u64;
 
 /// Transport policy bundle for `ClientFetch` with fail-closed defaults.
-@derive(std.Eq, std.Show, Copy)
+@derive(std.Eq, std.Show)
 pub struct ClientFetchConfig {
     /// Permits cleartext `http://` requests when `true` (`false` fails with `RequestError.Insecure`).
     pub allow_http: bool = false,
     /// Permits dialing non-global RFC 6890 addresses when `true` (`false` refuses private IPs).
     pub allow_private_ips: bool = false,
+    /// Forward proxy for requests that do not name their own.
+    pub proxy: ProxyRule = ProxyRule.Direct,
+    /// Permits a proxy on a non-global address, such as `127.0.0.1`. Origins are still governed
+    /// by `allow_private_ips`.
+    pub allow_private_proxy: bool = false,
 }
 
 /// Fail-closed default configuration (`allow_http: false`, `allow_private_ips: false`).
@@ -35,10 +40,17 @@ pub fn ClientFetchConfig.default() -> ClientFetchConfig {
 
 /// Returns a copy of `config` with `allow_http` updated.
 pub fn ClientFetchConfig.with_allow_http(config: ClientFetchConfig, allow_http: bool) -> ClientFetchConfig {
-    ClientFetchConfig {
-        allow_http,
-        allow_private_ips: config.allow_private_ips,
-    }
+    let out: ClientFetchConfig = config.clone(); out.allow_http = allow_http; out
+}
+
+/// Returns `config` with the client's forward proxy set to `rule`.
+pub fn ClientFetchConfig.with_proxy(config: ClientFetchConfig, move rule: ProxyRule) -> ClientFetchConfig {
+    let out: ClientFetchConfig = config.clone(); out.proxy = rule; out
+}
+
+/// Returns a copy of `config` with `allow_private_proxy` updated.
+pub fn ClientFetchConfig.with_allow_private_proxy(config: ClientFetchConfig, allow: bool) -> ClientFetchConfig {
+    let out: ClientFetchConfig = config.clone(); out.allow_private_proxy = allow; out
 }
 
 /// Inspection service paired with `ClientFetch` inside `provide { ClientFetch(config) }`.
@@ -269,6 +281,16 @@ priv fn map_fetch_error_with_phase(method: Method, url: str, err: FetchError, ph
             method,
             url: url.clone(),
             kind: RequestError.Timeout { phase },
+        },
+        FetchError.ProxyRefused { status } => ClientError.Request {
+            method,
+            url: url.clone(),
+            kind: RequestError.ProxyRefused { status },
+        },
+        FetchError.ProxyReply {} => ClientError.Request {
+            method,
+            url: url.clone(),
+            kind: RequestError.Connect { detail: "no usable CONNECT reply from the proxy" },
         },
         FetchError.Cancelled {} => ClientError.Request {
             method,
@@ -623,6 +645,7 @@ priv fn client_fetch_open(
     fails { ClientError } {
     client_fetch_check_cancel(req.method, req.url)?
     let parsed: Url = client_fetch_parse_url(req.method, req.url)?
+    let proxy: Option<Proxy> = client_proxy(cfg.proxy, cfg.allow_private_proxy, req, parsed)?
     let headers: str = client_fetch_headers_str(req)?
     defer std.text.zeroize(mut headers)
     let client: Option<tls.Client> = if parsed.scheme is Scheme.Https {
@@ -653,6 +676,7 @@ priv fn client_fetch_open(
             cfg.allow_http,
             cfg.allow_private_ips,
             client,
+            proxy,
         )?
     } catch {
         FetchTimedError { err, phase } => {
