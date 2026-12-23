@@ -1,0 +1,109 @@
+/// Per-chunk dictionary construction with bounded size and probe length.
+namespace parquet
+
+/// A key that probes further than this ends the dictionary, so crafted values that share a hash
+/// cost a `PLAIN` chunk and never quadratic time.
+priv const MAX_PROBES: u64 = 256
+
+priv const MIN_SLOTS: u64 = 1024
+
+/// Distinct values of a chunk, named by the first row that holds each, and one code per non-null row.
+priv struct DictionaryBuilder {
+    /// Open-addressing table: `0` is free, otherwise the entry index plus one.
+    priv slots: Vec<u32>,
+    priv rows: Vec<u64>,
+    priv codes: Vec<u32>,
+}
+
+priv fn empty_dictionary() -> DictionaryBuilder {
+    DictionaryBuilder { slots: [], rows: [], codes: [] }
+}
+
+@inline
+priv fn hash_row(col: Column, row: u64) -> u64 {
+    match col.phys_type {
+        .Int32 => std.hash.wymix(col.i32s[row].to_u32().to_u64() ^ 0x9e37_79b9_7f4a_7c15, 0xe703_7ed1_a0b4_28db),
+        .Int64 => std.hash.wymix(col.i64s[row].to_u64() ^ 0x9e37_79b9_7f4a_7c15, 0xe703_7ed1_a0b4_28db),
+        .Double => std.hash.wymix(col.f64s[row].to_bits() ^ 0x9e37_79b9_7f4a_7c15, 0xe703_7ed1_a0b4_28db),
+        _ => std.hash.wyhash(col.bytes_at(row), 0),
+    }
+}
+
+/// Whether two rows store the same bits, so `-0.0` and `0.0` stay apart and equal NaNs share a code.
+@inline
+priv fn same_row_value(col: Column, a: u64, b: u64) -> bool {
+    match col.phys_type {
+        .Int32 => col.i32s[a] == col.i32s[b],
+        .Int64 => col.i64s[a] == col.i64s[b],
+        .Double => col.f64s[a].to_bits() == col.f64s[b].to_bits(),
+        _ => std.bytes.eq(col.bytes_at(a), col.bytes_at(b)),
+    }
+}
+
+/// Bytes `row` takes in `PLAIN` encoding.
+@inline
+priv fn plain_len(col: Column, row: u64) -> u64 {
+    if col.phys_type == .ByteArray { 4 + (col.offsets[row + 1] - col.offsets[row]) } else { col.width }
+}
+
+/// Slot for `row`: the one that already holds its value, or the first free one. `.None` after
+/// `MAX_PROBES` steps.
+@inline
+priv fn find_slot(d: DictionaryBuilder, col: Column, row: u64) -> Option<u64> {
+    let mask: u64 = d.slots.len() - 1
+    let at: u64 = hash_row(col, row) & mask
+    for _ in 0..MAX_PROBES {
+        let entry: u32 = d.slots[at]
+        if entry == 0 || same_row_value(col, d.rows[(entry - 1).to_u64()], row) { return .Some(at) }
+        at = (at + 1) & mask
+    }
+    .None
+}
+
+/// Resize the table to `n_slots` (a power of two) and insert every entry again.
+priv fn rehash(mut d: DictionaryBuilder, col: Column, n_slots: u64) -> bool {
+    d.slots.clear()
+    d.slots.reserve(n_slots)
+    for _ in 0..n_slots { d.slots.push(0) }
+    for i in 0..d.rows.len() {
+        let .Some(at) = find_slot(d, col, d.rows[i]) else { return false }
+        d.slots[at] = (i + 1).to_u32()
+    }
+    true
+}
+
+/// Fill `d` from `col`. Returns `false` when the chunk is better written `PLAIN`: no values, more
+/// than `max_bytes` of distinct ones, or no space saved.
+priv fn build_dictionary(col: Column, max_bytes: u64, mut d: DictionaryBuilder) -> bool {
+    d.rows.clear()
+    d.codes.clear()
+    let _ = rehash(mut d, col, MIN_SLOTS)
+    let dict_bytes: u64 = 0
+    let plain_bytes: u64 = 0
+    for row in 0..col.len {
+        if col.is_null(row) { continue }
+        let .Some(at) = find_slot(d, col, row) else { return false }
+        let size: u64 = plain_len(col, row)
+        plain_bytes += size
+        if d.slots[at] != 0 {
+            d.codes.push(d.slots[at] - 1)
+            continue
+        }
+        dict_bytes += size
+        if dict_bytes > max_bytes { return false }
+        d.codes.push(d.rows.len().to_u32())
+        d.rows.push(row)
+        d.slots[at] = d.rows.len().to_u32()
+        if d.rows.len() * 2 > d.slots.len() {
+            let n_slots: u64 = d.slots.len() * 4
+            if !rehash(mut d, col, n_slots) { return false }
+        }
+    }
+    if d.codes.is_empty() { return false }
+    dict_bytes + d.codes.len() * dictionary_bit_width(d.rows.len()) / 8 < plain_bytes
+}
+
+/// Code width for `entries` distinct values (at least 1 bit).
+priv fn dictionary_bit_width(entries: u64) -> u64 {
+    std.num.max(bit_width(entries - 1), 1)
+}

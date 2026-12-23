@@ -1,0 +1,215 @@
+/// Streaming Apache Parquet writer: one row group at a time into a caller-owned byte buffer.
+///
+/// The writer never touches the host. Each call appends finished file bytes to `out`; the caller
+/// stores them and clears `out`, so memory stays at about one row group. Only the footer
+/// metadata grows with the file.
+namespace parquet
+
+/// `created_by` recorded in the footer.
+priv const CREATED_BY: str = "blood-parquet version 0.1.0"
+
+/// Encoding choices for a whole file.
+@derive(Copy, Eq, Show)
+pub struct Writer.Options {
+    /// `.Zstd` or `.Uncompressed`.
+    pub codec: CompressionCodec = .Zstd,
+    /// Most rows in one data page.
+    pub page_rows: u64 = 65_536,
+    /// Soft limit on the uncompressed values of a data page; one larger value gets its own page.
+    pub page_bytes: u64 = 1_048_576,
+    /// A chunk with more distinct bytes than this is written `PLAIN`.
+    pub dictionary_bytes: u64 = 1_048_576,
+}
+
+/// Buffers reused across column chunks.
+priv struct WriterScratch {
+    priv raw: Vec<u8>,
+    priv packed: Vec<u8>,
+    priv levels: Vec<u8>,
+    priv flags: Vec<u32>,
+    priv ints: Vec<i64>,
+    priv dict: DictionaryBuilder,
+    priv zstd: std.compress.zstd.CompressScratch,
+}
+
+pub struct Writer {
+    priv specs: Vec<Column.Spec>,
+    priv options: Writer.Options,
+    priv metadata: Vec<KeyValue>,
+    priv row_groups: Vec<RowGroup>,
+    priv num_rows: u64,
+    /// File bytes handed out so far.
+    priv offset: u64,
+    priv sc: WriterScratch,
+}
+
+priv fn check_spec(spec: Column.Spec) fails { Error } {
+    match spec.phys_type {
+        .Int32 | .Int64 | .Double | .ByteArray | .FixedLenByteArray => (),
+        _ => fail .UnsupportedType { code: physical_type_code(spec.phys_type) },
+    }
+    let is_int: bool = spec.phys_type is .Int32 | .Int64
+    let fixed: bool = spec.phys_type == .FixedLenByteArray
+    if fixed != (spec.type_length > 0) || spec.type_length > MAX_PAGE_BYTES / 2 {
+        fail .UnsupportedSchema { msg: "type_length must be set for FIXED_LEN_BYTE_ARRAY and only there" }
+    }
+    let logical_fits: bool = match spec.logical {
+        .Unannotated => true,
+        .Utf8 => spec.phys_type == .ByteArray,
+        .Int { bits, .. } => (spec.phys_type == .Int32 && (bits == 8 || bits == 16 || bits == 32)) || (spec.phys_type == .Int64 && bits == 64),
+    }
+    if !logical_fits {
+        fail .UnsupportedSchema { msg: "logical type does not match the physical type" }
+    }
+    let encoding_fits: bool = match spec.encoding {
+        .RleDictionary | .Plain => true,
+        .DeltaBinaryPacked => is_int,
+        _ => false,
+    }
+    if !encoding_fits { fail .UnsupportedEncoding { code: encoding_code(spec.encoding) } }
+}
+
+/// Start a file with these columns. Options out of range are clamped.
+pub fn Writer.new(move specs: Vec<Column.Spec>, options: Writer.Options) -> Writer fails { Error } {
+    if specs.is_empty() || specs.len() >= MAX_SCHEMA_ELEMENTS {
+        fail .UnsupportedSchema { msg: "a file needs at least one column and fewer than 65536" }
+    }
+    for spec in specs { check_spec(spec)? }
+    if options.codec != .Zstd && options.codec != .Uncompressed {
+        fail .UnsupportedCodec { code: codec_code(options.codec) }
+    }
+    Writer {
+        specs: move specs,
+        options: Writer.Options {
+            codec: options.codec,
+            page_rows: std.num.clamp(options.page_rows, 1, MAX_PAGE_VALUES),
+            page_bytes: std.num.clamp(options.page_bytes, 1, MAX_PAGE_BYTES / 2),
+            dictionary_bytes: std.num.min(options.dictionary_bytes, MAX_PAGE_BYTES / 2),
+        },
+        metadata: [],
+        row_groups: [],
+        num_rows: 0,
+        offset: 0,
+        sc: WriterScratch {
+            raw: [],
+            packed: [],
+            levels: [],
+            flags: [],
+            ints: [],
+            dict: empty_dictionary(),
+            zstd: std.compress.zstd.CompressScratch.new(),
+        },
+    }
+}
+
+/// Add one key/value pair to the footer. Call it any time before `finish`.
+pub fn Writer.push_metadata(mut w: Writer, key: str, value: str) {
+    w.metadata.push(KeyValue { key: key.clone(), value: .Some(value.clone()) })
+}
+
+/// Rows written so far.
+pub fn Writer.num_rows(w: Writer) -> u64 { w.num_rows }
+
+/// Check `columns` against the schema and the size limits before a byte is written.
+priv fn check_columns(specs: [Column.Spec], columns: [Column]) -> u64 fails { Error } {
+    if columns.len() != specs.len() { fail .InvalidColumn { msg: "one column per schema entry is required" } }
+    let rows: u64 = columns[0].len
+    if rows > MAX_RG_ROWS { fail .SizeLimit }
+    for i in 0..specs.len() {
+        if columns[i].phys_type != specs[i].phys_type || (specs[i].type_length > 0 && columns[i].width != specs[i].type_length) {
+            fail .InvalidColumn { msg: "column ${specs[i].name} has another type than its schema entry" }
+        }
+        if columns[i].len != rows { fail .InvalidColumn { msg: "column ${specs[i].name} has another row count" } }
+        if !specs[i].is_optional && columns[i].null_count > 0 {
+            fail .InvalidColumn { msg: "required column ${specs[i].name} holds nulls" }
+        }
+        if columns[i].phys_type == .ByteArray {
+            for row in 0..rows {
+                if plain_len(columns[i], row) > MAX_PAGE_BYTES / 2 { fail .SizeLimit }
+            }
+        }
+    }
+    rows
+}
+
+/// Append the file magic before the first byte of content.
+priv fn write_magic(mut w: Writer, mut out: Vec<u8>) {
+    if w.offset == 0 {
+        out.push_str("PAR1")
+        w.offset = 4
+    }
+}
+
+/// Append one row group holding every row of `columns` to `out`.
+///
+/// `columns` follows the order and types given to `Writer.new`, with equal lengths. A refused
+/// call leaves the writer and `out` as they were.
+pub fn Writer.write_row_group(mut w: Writer, columns: [Column], mut out: Vec<u8>) fails { Error } {
+    let rows: u64 = check_columns(w.specs, columns)?
+    write_magic(mut w, mut out)
+    let first: u64 = w.offset
+    let raw_total: i64 = 0
+    let chunks: Vec<ColumnChunk> = Vec.with_capacity(columns.len())
+    for i in 0..columns.len() {
+        let before: u64 = out.len()
+        let cm = write_column_chunk(w.specs[i], columns[i], w.options, w.offset, mut w.sc, mut out)
+        w.offset += out.len() - before
+        raw_total += cm.total_uncompressed_size
+        chunks.push(ColumnChunk { file_path: .None, file_offset: 0, meta_data: .Some(move cm) })
+    }
+    w.num_rows += rows
+    w.row_groups.push(RowGroup {
+        columns: move chunks,
+        total_byte_size: raw_total,
+        num_rows: rows.to_i64(),
+        file_offset: .Some(first.to_i64()),
+        total_compressed_size: .Some((w.offset - first).to_i64()),
+    })
+}
+
+/// Append the footer and end the file. The writer then starts over: the same columns and options, no
+/// rows and no metadata. A file without row groups is valid and empty.
+pub fn Writer.finish(mut w: Writer, mut out: Vec<u8>) fails { Error } {
+    let footer: Vec<u8> = []
+    encode_footer(w, mut footer)
+    if footer.len() > MAX_FOOTER_BYTES { fail .SizeLimit }
+    write_magic(mut w, mut out)
+    out.push_bytes(footer)
+    out.push_u32_le(footer.len().to_u32())
+    out.push_str("PAR1")
+    w.offset = 0
+    w.num_rows = 0
+    w.row_groups.clear()
+    w.metadata.clear()
+}
+
+/// Spec that writes column `col_idx` the way `meta` describes it: same name, type, nullability and
+/// interpretation, and the encoding family of its first row group.
+pub fn column_spec(meta: FileMetaData, col_idx: u64) -> Column.Spec fails { Error } {
+    check_col_index(meta, col_idx)?
+    let leaf: view LeafColumn = meta.leaves[col_idx]
+    let encoding: Encoding = .RleDictionary
+    if !meta.row_groups.is_empty() && meta.row_groups[0].columns[col_idx].meta_data is .Some(cm) {
+        if cm.encodings.contains(.DeltaBinaryPacked) {
+            encoding = .DeltaBinaryPacked
+        } else if !cm.encodings.contains(.RleDictionary) && !cm.encodings.contains(.PlainDictionary) {
+            encoding = .Plain
+        }
+    }
+    Column.Spec {
+        name: leaf.name.clone(),
+        phys_type: leaf.phys_type,
+        type_length: if leaf.phys_type == .FixedLenByteArray { leaf.type_length.to_u64() } else { 0 },
+        logical: logical_from_converted(meta.schema[col_idx + 1].converted_type),
+        is_optional: leaf.repetition == .Optional,
+        encoding,
+    }
+}
+
+priv fn logical_from_converted(code: Option<i32>) -> LogicalType {
+    match code {
+        .Some(0) => .Utf8,
+        .Some(c) if c >= 11 && c <= 18 => .Int { bits: 8u32 << ((c - 11) % 4).to_u32(), is_signed: c >= 15 },
+        _ => .Unannotated,
+    }
+}
