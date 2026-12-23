@@ -17,7 +17,10 @@ priv fn unhex(text: str) -> Vec<u8> {
 
 /// How `decode` refuses `hex`, or `.None` when it accepts it.
 priv fn refusal(hex: str) -> Option<Error.Kind> {
-    let bytes = unhex(hex)
+    refusal_of(unhex(hex))
+}
+
+priv fn refusal_of(bytes: [u8]) -> Option<Error.Kind> {
     try {
         let _ = decode(bytes)?
         .None
@@ -162,17 +165,31 @@ priv fn probe(bytes: [u8]) fails { Error } {
     raw.validate()?
 }
 
-test "no truncation or single byte change traps" {
+/// False only when `bytes` decode into a document that cannot be written back.
+priv fn refused_or_writable(bytes: [u8]) -> bool {
+    try {
+        let d = decode(bytes)?
+        !encode(d)?.is_empty()
+    } catch {
+        Error { .. } => true,
+    }
+}
+
+test "every truncation is refused" {
     let good = unhex(SAMPLE)
     for cut in 0..good.len() {
-        let _ = try decode(good.view_of()[0..cut])
+        assert refusal_of(good.view_of()[0..cut]) is .Some(_)
     }
+}
+
+test "no single byte change traps or decodes into an unwritable document" {
+    let good = unhex(SAMPLE)
     let replacements: [u8; 5] = [0, 1, 0x7f, 0x80, 0xff]
     for at in 0..good.len() {
         let original = good[at]
         for b in replacements {
             good[at] = b
-            let _ = try decode(good)
+            assert refused_or_writable(good)
             let _ = try probe(good)
         }
         good[at] = original

@@ -22,6 +22,7 @@ priv fn put_wrapped(mut out: std.bytes.Bytes, key: str, text: [u8]) {
 
 /// The shortest digits that read back as a finite non-zero `x`, and the power of ten `point`
 /// such that `|x| = 0.d1d2...dk * 10^point`.
+@derive(Copy)
 priv struct Shortest {
     priv digits: [u8; 24]
     priv len: u64

@@ -9,7 +9,7 @@ pub struct ObjectId {
 /// The process-unique part and the running counter behind a sequence of ids.
 pub struct ObjectId.Generator {
     priv unique: [u8; 5]
-    priv counter: u32
+    priv counter: Atomic<u32>
 }
 
 pub fn ObjectId.from_bytes(bytes: [u8]) -> ObjectId fails { Error } {
@@ -87,15 +87,14 @@ pub fn ObjectId.Generator.new() -> ObjectId.Generator needs { std.sys.Random } f
         unique[i] = seed[i]
     }
     let counter = (seed[5].to_u32() << 16) | (seed[6].to_u32() << 8) | seed[7].to_u32()
-    ObjectId.Generator { unique, counter }
+    ObjectId.Generator { unique, counter: Atomic.new(counter) }
 }
 
-/// The next id, stamped with the current wall clock.
-pub fn ObjectId.Generator.next(mut g: ObjectId.Generator) -> ObjectId needs { std.sys.Clock } {
+/// The next id, stamped with the current wall clock. Tasks may share one generator.
+pub fn ObjectId.Generator.next(g: ObjectId.Generator) -> ObjectId needs { std.sys.Clock } {
     let seconds = (std.time.wall_ns() / 1_000_000_000).to_u32()
-    let id = ObjectId.from_parts(seconds, g.unique, g.counter)
-    g.counter = (g.counter + 1) & 0x00ff_ffff
-    id
+    // Only the low 24 bits are stored, so the counter may wrap freely.
+    ObjectId.from_parts(seconds, g.unique, g.counter.fetch_add(1, .Relaxed))
 }
 
 /// One fresh id. Keep an `ObjectId.Generator` when making many.

@@ -227,6 +227,7 @@ pub fn RawDoc.iter(d: RawDoc) -> RawIter {
 }
 
 /// Where the next element's key ends and its value spans, or `.None` at the final NUL.
+@derive(Copy)
 priv struct Head {
     priv tag: u8
     priv key_end: u64

@@ -107,7 +107,8 @@ priv fn follow(v: Value, path: str, at: u64) -> Option<view Value> {
             follow(d.fields[i].value, path, end)
         },
         .Array(items) => {
-            let i: u64 = try { std.num.parse_u64(path[from..end])? } catch { _ => return .None }
+            let parsed: Option<u64> = try std.num.parse_u64(path[from..end])
+            let .Some(i) = parsed else { return .None }
             if i >= items.len() { return .None }
             follow(items[i], path, end)
         },
