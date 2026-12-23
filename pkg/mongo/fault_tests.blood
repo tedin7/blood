@@ -11,6 +11,8 @@ priv enum Trick {
     HangUp,
     /// Answers `hello` that the server is shutting down.
     StoppingHello,
+    /// Takes the connection and never answers `hello`.
+    SilentHello,
     /// Answers with a document that breaks the format.
     Garbled,
     /// Answers, then closes the connection.
@@ -84,13 +86,17 @@ priv fn serve_connection(fd: std.os.Fd, trick: Trick) -> u64 needs { std.sys.Net
         say(fd, stopping(hello).view_of())
         return 0
     }
+    if trick == .SilentHello {
+        while read_request(fd) is .Some(_) {}
+        return 0
+    }
     say(fd, answer(hello).view_of())
     let served: u64 = 0
     while read_request(fd) is .Some(id) {
         served += 1
         let reply = answer(id)
         match trick {
-            .Behave | .HangUp | .StoppingHello => say(fd, reply.view_of()),
+            .Behave | .HangUp | .StoppingHello | .SilentHello => say(fd, reply.view_of()),
             .AnswerOnce => {
                 say(fd, reply.view_of())
                 return served

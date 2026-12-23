@@ -149,3 +149,21 @@ test "a server that stops during the login is waited for" {
         }
     }
 }
+
+test "a new attempt at a silent server ends with the wait that was asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let pool = Pool.open(Config { port: std.sys.Net.local_port(listener)?, connect_timeout_ms: 8_000, server_wait_ms: 1_500 })?
+        scope {
+            let server = fork { serve(listener, [.HalfReply, .SilentHello]) }
+            let started = std.sys.Clock.now()
+            provide { Db.Pooled(pool) } {
+                assert (try collection("c").estimated_document_count()) is .Err(.Timeout { stage: .Connect })
+            }
+            assert std.sys.Clock.now() - started < 5_000_000_000
+            pool.close()
+            assert server.join_ok() == 1
+        }
+    }
+}

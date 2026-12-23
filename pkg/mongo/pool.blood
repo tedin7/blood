@@ -3,6 +3,8 @@ namespace mongo
 
 /// Pause between two attempts to reach a server that is down.
 priv const REDIAL_PAUSE_MS: i64 = 100
+/// The least an attempt to connect is given, even when the wait for the server is all but over.
+priv const MIN_ATTEMPT_MS: u64 = 1_000
 /// How long one wait for a free connection lasts before looking at cancellation again.
 priv const WAIT_SLICE_NS: u64 = 50_000_000
 
@@ -163,9 +165,17 @@ priv fn may_wait(mut p: Patience) -> bool needs { std.sys.Clock } {
     std.u64.saturating_add(now, REDIAL_PAUSE_MS.to_u64() * NS_PER_MS) < p.until
 }
 
+/// How long the next attempt to connect may take. Once the server has failed, the attempts that
+/// follow share the wait that is left, and each gets a second at least.
+priv fn attempt_deadline(connect_timeout_ms: u64, p: Patience) -> u64 needs { std.sys.Clock } {
+    let own = deadline_after(connect_timeout_ms)
+    if p.wait_ms == 0 || p.until == 0 { return own }
+    std.num.min<u64>(own, std.num.max<u64>(p.until, deadline_after(MIN_ATTEMPT_MS)))
+}
+
 /// Dials, and while `patience` lasts dials again when the network failed or the server is stopping.
 priv fn dial_patiently(config: Config, mut keys: Option<ScramKeys>, mut patience: Patience) -> (Link, Limits) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    let deadline = deadline_after(config.connect_timeout_ms)
+    let deadline = attempt_deadline(config.connect_timeout_ms, patience)
     loop {
         match move (try dial(config, mut keys, deadline)) {
             .Ok(ready) => return move ready,
@@ -173,7 +183,7 @@ priv fn dial_patiently(config: Config, mut keys: Option<ScramKeys>, mut patience
                 let can_pass = e is .Network { .. } || is_server_stopping(e)
                 if !may_wait(mut patience) || !can_pass { fail e }
                 std.time.sleep(std.time.millis(REDIAL_PAUSE_MS))
-                deadline = std.num.min<u64>(deadline_after(config.connect_timeout_ms), patience.until)
+                deadline = attempt_deadline(config.connect_timeout_ms, patience)
             }
         }
     }

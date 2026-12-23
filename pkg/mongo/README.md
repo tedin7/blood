@@ -129,7 +129,8 @@ characters in the user name and password.
   the request. After a timeout, a cancellation or a network failure it is closed. Idle connections
   are checked before use, so one the server closed in the meantime costs no failed request.
 - **Trying again.** Reads run once more after a network failure, or for as long as
-  `serverSelectionTimeoutMS` allows. `find` also starts over once when its cursor is lost, which a
+  `serverSelectionTimeoutMS` allows, counted from the first failure; an attempt to connect started
+  near the end of that time still gets one second. `find` also starts over once when its cursor is lost, which a
   cursor you read yourself cannot do. Writes run again only when the server cannot have received
   them. When it may have carried one out without saying so, `is_outcome_unknown` is true: no answer
   came (stage `Receive`), the answer could not be read, or the server was interrupted while it worked
