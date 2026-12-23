@@ -457,6 +457,56 @@ priv fn decode_int_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> Logica
     }
 }
 
+/// Decode the `TimeUnit` union; `.None` for a unit this package does not know.
+priv fn decode_time_unit(data: [u8], mut cur: ThriftCursor, depth: u64) -> Option<TimeUnit> fails { Error } {
+    if depth > MAX_THRIFT_DEPTH {
+        fail .DepthLimit
+    }
+    let unit: Option<TimeUnit> = .None
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP {
+            return unit
+        }
+        if fh.wire_type == CT_STRUCT {
+            unit = match fh.field_id {
+                1 => .Some(.Millis),
+                2 => .Some(.Micros),
+                3 => .Some(.Nanos),
+                _ => .None,
+            }
+        }
+        thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+    }
+}
+
+/// Decode `LogicalType.TIMESTAMP` (`TimestampType`); without a known unit it is `.Other`.
+priv fn decode_timestamp_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> LogicalType fails { Error } {
+    if depth > MAX_THRIFT_DEPTH {
+        fail .DepthLimit
+    }
+    let unit: Option<TimeUnit> = .None
+    let is_adjusted_to_utc: bool = false
+    let last_id: i16 = 0
+    loop {
+        let fh = thrift_read_field_header(data, mut cur, mut last_id)?
+        if fh.wire_type == CT_STOP {
+            return match unit {
+                .Some(u) => .Timestamp { unit: u, is_adjusted_to_utc },
+                .None => .Other,
+            }
+        }
+        if fh.field_id == 1 && (fh.wire_type == CT_BOOL_TRUE || fh.wire_type == CT_BOOL_FALSE) {
+            is_adjusted_to_utc = fh.wire_type == CT_BOOL_TRUE
+        } else if fh.field_id == 2 && fh.wire_type == CT_STRUCT {
+            unit = decode_time_unit(data, mut cur, depth + 1)?
+        } else {
+            thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
+        }
+    }
+}
+
 /// Decode `SchemaElement.logicalType`, returning it with `is_non_lex_bytes`.
 priv fn decode_logical_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> (LogicalType, bool) fails { Error } {
     if depth > MAX_THRIFT_DEPTH {
@@ -472,6 +522,8 @@ priv fn decode_logical_type(data: [u8], mut cur: ThriftCursor, depth: u64) -> (L
         }
         if fh.field_id == 10 && fh.wire_type == CT_STRUCT {
             logical = decode_int_type(data, mut cur, depth + 1)?
+        } else if fh.field_id == 8 && fh.wire_type == CT_STRUCT {
+            logical = decode_timestamp_type(data, mut cur, depth + 1)?
         } else if fh.field_id == 1 && fh.wire_type == CT_STRUCT {
             logical = .Utf8
             thrift_skip_field(data, mut cur, fh.wire_type, depth + 1)?
@@ -511,6 +563,8 @@ priv fn logical_from_converted(code: Option<i32>) -> LogicalType {
     match code {
         .None => .Unannotated,
         .Some(0) => .Utf8,
+        .Some(9) => .Timestamp { unit: .Millis, is_adjusted_to_utc: true },
+        .Some(10) => .Timestamp { unit: .Micros, is_adjusted_to_utc: true },
         .Some(c) if c >= 11 && c <= 18 => .Int { bits: 8u32 << ((c - 11) % 4).to_u32(), is_signed: c >= 15 },
         .Some(_) => .Other,
     }

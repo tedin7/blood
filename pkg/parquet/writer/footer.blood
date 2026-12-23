@@ -6,6 +6,12 @@ priv fn converted_type(logical: LogicalType) -> Option<i32> {
     match logical {
         .Unannotated | .Other => .None,
         .Utf8 => .Some(0),
+        // The old codes mean an instant: a local time has none.
+        .Timestamp { unit, is_adjusted_to_utc } => match unit {
+            .Millis if is_adjusted_to_utc => .Some(9),
+            .Micros if is_adjusted_to_utc => .Some(10),
+            _ => .None,
+        },
         .Int { bits, is_signed } => {
             let first: i32 = if is_signed { 15 } else { 11 }
             .Some(first + (if bits == 8 { 0 } else if bits == 16 { 1 } else if bits == 32 { 2 } else { 3 }))
@@ -23,6 +29,20 @@ priv fn encode_logical_type(logical: LogicalType, mut last_id: i16, mut out: Vec
         thrift_write_field(mut out, mut int_id, 1, CT_BYTE)
         out.push_byte(bits.to_u8())
         thrift_write_bool_field(mut out, mut int_id, 2, is_signed)
+    } else if logical is .Timestamp { unit, is_adjusted_to_utc } {
+        thrift_write_field(mut out, mut union_id, 8, CT_STRUCT)
+        let time_id: i16 = 0
+        thrift_write_bool_field(mut out, mut time_id, 1, is_adjusted_to_utc)
+        thrift_write_field(mut out, mut time_id, 2, CT_STRUCT)
+        let unit_id: i16 = 0
+        let which: i16 = match unit {
+            .Millis => 1,
+            .Micros => 2,
+            .Nanos => 3,
+        }
+        thrift_write_field(mut out, mut unit_id, which, CT_STRUCT)
+        out.push_byte(CT_STOP)
+        out.push_byte(CT_STOP)
     } else {
         thrift_write_field(mut out, mut union_id, 1, CT_STRUCT)
     }

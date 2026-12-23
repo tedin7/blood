@@ -8,12 +8,23 @@ namespace parquet
 /// so a small dictionary page cannot expand without limit.
 pub const MAX_COLUMN_BYTES: u64 = 2147483648
 
+/// What one step of a timestamp counts.
+@derive(Copy, Eq, Show)
+pub enum TimeUnit {
+    Millis,
+    Micros,
+    Nanos,
+}
+
 /// How readers should interpret a physical type (the flat subset of `LogicalType`).
 @derive(Copy, Eq, Show)
 pub enum LogicalType {
     Unannotated,
     Utf8,
     Int { bits: u32, is_signed: bool },
+    /// An `INT64` time since 1970-01-01. With `is_adjusted_to_utc` it is an instant, without it a
+    /// local date and time of no particular zone.
+    Timestamp { unit: TimeUnit, is_adjusted_to_utc: bool },
     /// An annotation this package does not interpret, such as a date or a decimal. The writer
     /// refuses it rather than store the values without their meaning.
     Other,

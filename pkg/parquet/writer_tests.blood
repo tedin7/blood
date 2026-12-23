@@ -153,6 +153,23 @@ test "column_spec keeps an annotation stored only as LogicalType" {
     assert column_spec(meta, 1)? == s
 }
 
+priv fn timestamp(name: str, unit: TimeUnit, utc: bool) -> Column.Spec {
+    Column.Spec { name: name.clone(), phys_type: .Int64, logical: .Timestamp { unit, is_adjusted_to_utc: utc } }
+}
+
+test "a timestamp column keeps its unit and zone, with the old code only for instants" {
+    let specs: Vec<Column.Spec> = [
+        timestamp("ms", .Millis, true),
+        timestamp("us", .Micros, true),
+        timestamp("ns", .Nanos, true),
+        timestamp("local", .Micros, false),
+    ]
+    let meta = read_metadata_slice(write_file(specs.clone(), Writer.Options {}, [])?)?
+    for i in 0..specs.len() { assert column_spec(meta, i)? == specs[i] }
+    assert meta.schema[1].converted_type == .Some(9) && meta.schema[2].converted_type == .Some(10)
+    assert meta.schema[3].converted_type.is_none() && meta.schema[4].converted_type.is_none()
+}
+
 test "integer extremes survive delta encoding at every bit width" {
     let wide: Vec<i64> = [std.i64.MIN, std.i64.MAX, 0, -1, std.i64.MIN, std.i64.MIN, 1]
     let narrow: Vec<i32> = [std.i32.MIN, std.i32.MAX, 0, -1, std.i32.MIN, std.i32.MIN, 1]

@@ -86,8 +86,8 @@ fn write_two_groups(path: str) needs { std.sys.Fs } fails { std.sys.IoError, par
 - `std.compress.zstd` has one compression level, so `ZSTD` pages cannot trade time for size.
 - A row group that does not match the schema is refused before any byte is written.
 - After a failed write a `FileWriter` stays closed: every later call fails with `WriterClosed`.
-- `column_spec` repeats a column of an existing file. Annotations other than strings and integers
-  come back as `LogicalType.Other`, which the writer refuses.
+- `column_spec` repeats a column of an existing file. Annotations other than strings, integers
+  and timestamps come back as `LogicalType.Other`, which the writer refuses.
 
 ## Modules
 
