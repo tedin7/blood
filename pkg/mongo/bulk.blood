@@ -37,6 +37,8 @@ priv struct BulkRun {
     stopped: bool = false,
     /// Messages sent without a failure.
     sent: u64 = 0,
+    /// One of them asked for no answer (`w: 0`), so what it did is not known.
+    unanswered: bool = false,
     cut_short: Option<CutShort> = .None,
 }
 
@@ -65,12 +67,12 @@ priv fn bulk_add(mut run: BulkRun, position: u64, step: Step) needs { Db } fails
     if queued is .Err(e) { bulk_stop(mut run, e)? }
 }
 
-/// Ends the run because of `e`. Once a message was carried out, `e` alone would tell the caller that
-/// it is safe to start over, so the failure is kept to be reported along with what was done.
+/// Ends the run because of `e`. Once a message was sent, `e` alone would tell the caller that it is
+/// safe to start over, so the failure is kept to be reported along with what was done.
 priv fn bulk_stop(mut run: BulkRun, e: Error) fails { Error } {
     if run.sent == 0 { fail e.clone() }
     run.stopped = true
-    run.cut_short = .Some(CutShort { outcome_unknown: e.is_outcome_unknown(), timed_out: e.is_timeout(), code: e.code(), reason: std.text.show(e) })
+    run.cut_short = .Some(CutShort { outcome_unknown: run.unanswered || e.is_outcome_unknown(), timed_out: e.is_timeout(), code: e.code(), reason: std.text.show(e) })
 }
 
 priv fn queue_step(mut run: BulkRun, position: u64, step: Step) needs { Db } fails { Error } {
@@ -148,7 +150,11 @@ priv fn run_flush(mut run: BulkRun, slot: u64) needs { Db } fails { Error } {
         max_time_ms: run.options.max_time_ms,
         write_concern: .Some(run.collection.write_concern),
     })?
-    if !reply.is_silent() { count_reply(mut run, kind, positions, reply.to_doc()?) }
+    if reply.is_silent() {
+        run.unanswered = true
+    } else {
+        count_reply(mut run, kind, positions, reply.to_doc()?)
+    }
     run.sent += 1
 }
 

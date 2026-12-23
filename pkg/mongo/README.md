@@ -138,7 +138,8 @@ characters in the user name and password.
   (a `Server` or `Write` error with a code such as 50 or 11600).
 - **Bulk writes** are divided to fit the server's limits on count and size. When a failure ends the
   list after its first message, the error is `Write`: `done` counts what was carried out and
-  `cut_short` says what went wrong, and whether the message that failed may have been carried out.
+  `cut_short` says what went wrong, and whether writes that are not counted may have been carried
+  out: those of the message that failed, or with `w=0` those sent before it.
 - **`w=0`** applies to inserts, updates, replacements and deletes. Commands that are useless without
   an answer (`find_one_and_update`, `$out` and `$merge`, `create_indexes`, `drop`) always ask for one.
 - **Cancellation.** Cancelling the task scope ends a waiting call with `Cancelled`, and the server

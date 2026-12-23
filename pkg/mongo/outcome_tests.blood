@@ -182,3 +182,21 @@ test "with no wait, a server that is shutting down is not asked again" {
         }
     }
 }
+
+/// A `Db` that sends the inserts without hearing back, and then loses the connection.
+priv layer UnheardThenLost: Db {
+    fn run(command: Command) -> Reply fails { Error } {
+        if command.body.contains("insert") { return silent_reply() }
+        fail Error.Network { stage: .Send, detail: "reset" }
+    }
+    fn limits() -> Limits { Limits {} }
+    fn object_ids(count: u64) -> Vec<bson.ObjectId> { [bson.ObjectId.from_parts(0, [0; 5], i.to_u32()) for i in 0..count] }
+}
+
+test "a bulk write cut short after an unanswered message has an unknown outcome" {
+    provide { UnheardThenLost } {
+        let writes: Vec<WriteModel> = [.InsertOne(one("_id", 1)), .DeleteOne { filter: one("_id", 2) }]
+        let outcome = try collection("c").with_write_concern(.Unacknowledged).bulk_write(writes)
+        assert outcome is .Err(e) && e.is_outcome_unknown() && e is .Write(w) && w.cut_short is .Some(c) && c.outcome_unknown
+    }
+}

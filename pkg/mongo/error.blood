@@ -53,7 +53,7 @@ pub struct WriteFailure {
 
 /// The failure that ended a list of writes after its first message. The writes that follow those in
 /// `done` and `errors` were not carried out, unless `outcome_unknown` is set: then the message that
-/// failed may have been.
+/// failed may have been, and so may those sent before it without asking for an answer (`w: 0`).
 @derive(Eq, Show)
 pub struct CutShort {
     pub outcome_unknown: bool,
