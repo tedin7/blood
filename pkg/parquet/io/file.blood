@@ -1,0 +1,107 @@
+/// Parquet files on disk: positioned column reads and row-group-at-a-time writes.
+namespace parquet.io
+
+/// An open Parquet file. Only the footer stays in memory.
+pub linear struct FileReader {
+    priv fd: std.os.Fd,
+    priv file_len: u64,
+    priv meta: parquet.FileMetaData,
+    priv scratch: parquet.QueryScratch,
+}
+
+/// Footer and length of the file behind `fd`. Failures of the two kinds stay apart so `open` can
+/// close the descriptor and pass either one on.
+priv fn read_footer(fd: std.os.Fd) -> Result<(parquet.FileMetaData, u64), parquet.Error>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file_len = std.sys.Fs.size(fd)?
+    if file_len < 12 { return .Err(parquet.Error.Truncated) }
+    let tail = std.sys.Fs.read_exact_at(fd, file_len - 8, 8)?
+    let range: Result<parquet.ByteRange, parquet.Error> = try parquet.footer_range(tail, file_len)
+    match range {
+        .Ok(r) => {
+            let footer = std.sys.Fs.read_exact_at(fd, r.at, r.len)?
+            try { (parquet.parse_footer(footer)?, file_len) }
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Open `path` and parse its footer.
+pub fn FileReader.open(path: str) -> FileReader needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let read: Result<Result<(parquet.FileMetaData, u64), parquet.Error>, std.sys.IoError> = try read_footer(fd)
+    match read {
+        .Ok(.Ok((meta, file_len))) => FileReader { fd, file_len, meta, scratch: parquet.QueryScratch.new() },
+        .Ok(.Err(e)) => {
+            std.sys.close_quiet(move fd)
+            fail e
+        },
+        .Err(e) => {
+            std.sys.close_quiet(move fd)
+            fail e
+        },
+    }
+}
+
+pub fn FileReader.metadata(r: FileReader) -> view parquet.FileMetaData { r.meta }
+
+pub fn FileReader.num_row_groups(r: FileReader) -> u64 { r.meta.row_groups.len() }
+
+/// Read and decode one column of one row group, fetching only that chunk's bytes.
+pub fn FileReader.read_column(mut r: FileReader, row_group: u64, column: u64) -> parquet.Column
+    needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let range = parquet.column_chunk_range(r.meta, row_group, column, r.file_len)?
+    let chunk = std.sys.Fs.read_exact_at(r.fd, range.at, range.len)?
+    parquet.read_column_chunk(chunk, r.meta, row_group, column, mut r.scratch)?
+}
+
+pub fn FileReader.close(move r: FileReader) needs { std.sys.Fs } {
+    let FileReader { fd, .. } = r
+    std.sys.close_quiet(move fd)
+}
+
+/// A Parquet file being written. Pair `create` with `defer FileWriter.close(move w)` and end with
+/// `finish`; a file closed without `finish` has no footer and cannot be read.
+pub linear struct FileWriter {
+    priv fd: std.os.Fd,
+    priv writer: parquet.Writer,
+    priv out: Vec<u8>,
+    priv is_finished: bool,
+}
+
+/// Create or replace `path`. Write to a temporary name and rename after `finish` to publish
+/// the file in one step.
+pub fn FileWriter.create(path: str, move specs: Vec<parquet.Column.Spec>, options: parquet.Writer.Options) -> FileWriter
+    needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let writer = parquet.Writer.new(move specs, options)?
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    FileWriter { fd: move fd, writer: move writer, out: [], is_finished: false }
+}
+
+/// Add one key/value pair to the footer.
+pub fn FileWriter.push_metadata(mut w: FileWriter, key: str, value: str) {
+    w.writer.push_metadata(key, value)
+}
+
+/// Encode `columns` as one row group and store it.
+pub fn FileWriter.write_row_group(mut w: FileWriter, columns: [parquet.Column])
+    needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } requires !w.is_finished {
+    w.out.clear()
+    w.writer.write_row_group(columns, mut w.out)?
+    std.sys.Fs.write_all(w.fd, w.out)?
+}
+
+/// Write the footer and flush the file to stable storage. Nothing can be written after it.
+pub fn FileWriter.finish(mut w: FileWriter)
+    needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } requires !w.is_finished {
+    w.out.clear()
+    w.writer.finish(mut w.out)?
+    std.sys.Fs.write_all(w.fd, w.out)?
+    std.sys.Fs.sync(w.fd, .Stable)?
+    w.is_finished = true
+}
+
+pub fn FileWriter.close(move w: FileWriter) needs { std.sys.Fs } {
+    let FileWriter { fd, .. } = w
+    std.sys.close_quiet(move fd)
+}

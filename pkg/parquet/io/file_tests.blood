@@ -1,0 +1,49 @@
+/// Files written and read through `std.sys.Fs`.
+namespace parquet.io
+
+/// Rows `first..first + 3`; the middle tag is null.
+priv fn group(first: i64) -> Vec<parquet.Column> {
+    let tags = parquet.Column.fixed(2)
+    tags.push_bytes(std.bytes.of_str("ab"))
+    tags.push_null()
+    tags.push_bytes(std.bytes.of_str("cd"))
+    [parquet.Column.from_i64s([first, first + 1, first + 2]), move tags]
+}
+
+/// Two row groups under `path`, without a footer unless `is_whole`.
+priv fn write_groups(path: str, is_whole: bool) needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let w = FileWriter.create(path, [
+        parquet.Column.Spec { name: "id", phys_type: .Int64, encoding: .DeltaBinaryPacked },
+        parquet.Column.Spec { name: "tag", phys_type: .FixedLenByteArray, type_length: 2 },
+    ], parquet.Writer.Options {})?
+    defer FileWriter.close(move w)
+    w.push_metadata("k", "v")
+    w.write_row_group(group(10))?
+    w.write_row_group(group(20))?
+    if is_whole { w.finish()? }
+}
+
+test "a file written in row groups is read back one column at a time" {
+    provide { std.sys.MemFs } {
+        write_groups("t.parquet", true)?
+        let r = FileReader.open("t.parquet")?
+        defer FileReader.close(move r)
+        assert r.num_row_groups() == 2
+        assert r.metadata().num_rows == 6
+        let ids = r.read_column(1, 0)?
+        assert ids.i64s()[0] == 20 && ids.i64s()[2] == 22
+        let tags = r.read_column(0, 1)?
+        assert tags.is_null(1) && std.bytes.eq(tags.bytes_at(2), std.bytes.of_str("cd"))
+    }
+}
+
+test "a file without its footer is refused" {
+    provide { std.sys.MemFs } {
+        write_groups("t.parquet", false)?
+        let is_refused: bool = try {
+            FileReader.close(FileReader.open("t.parquet")?)
+            false
+        } catch { _ => true }
+        assert is_refused
+    }
+}

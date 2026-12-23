@@ -1,0 +1,13 @@
+/// `parquet.io`: Parquet files on disk through `std.sys.Fs`. Reads fetch the footer and the
+/// requested column chunks only; writes hold one row group at a time.
+Package {
+    name: "parquet.io"
+    src: "."
+    caps: [.Fs]
+    test_caps: [.Env, .Fs]
+    deps: [Dep { name: "parquet" }]
+    batches: [
+        Batch { name: "parquet.io", include: ["pkg/parquet/io/*.blood"], exclude: ["pkg/parquet/io/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/parquet/io/*_tests.blood"] }
+    ]
+}
