@@ -109,6 +109,7 @@ characters in the user name and password.
 | `maxIdleTimeMS` | close a connection idle for this long | never |
 | `waitQueueTimeoutMS` | longest wait for a free connection | 10000 |
 | `connectTimeoutMS` | dialing and login together | 10000 |
+| `serverSelectionTimeoutMS` | keep trying for this long while the server restarts | 0: fail at once |
 | `timeoutMS` | time limit of operations that set none | none |
 | `socketTimeoutMS` | longest wait for a reply when no time limit applies | 300000 |
 | `compressors` | `snappy`, `zstd`, in order of preference | none |
@@ -125,8 +126,9 @@ characters in the user name and password.
 - **Broken connections.** A connection serves again only after its whole reply was read and matched to
   the request. After a timeout, a cancellation or a network failure it is closed. Idle connections
   are checked before use, so a restarted server costs no failed request.
-- **Trying again.** Reads run once more after a network failure. Writes do only when the server
-  cannot have received them. Otherwise the error is `Network` or `Timeout` with stage `Receive`, and
+- **Trying again.** Reads run once more after a network failure, or for as long as
+  `serverSelectionTimeoutMS` allows. `find` also starts over once when its cursor is lost, which a
+  cursor you read yourself cannot do. Writes run again only when the server cannot have received them. Otherwise the error is `Network` or `Timeout` with stage `Receive`, and
   `is_outcome_unknown` is true.
 - **Bulk writes** are divided to fit the server's limits on count and size. When a network failure
   ends a long list, the writes sent before it stay done.

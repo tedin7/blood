@@ -1,6 +1,8 @@
 /// A bounded pool of connections that any number of tasks can use at once.
 namespace mongo
 
+/// Pause between two attempts to reach a server that is down.
+priv const REDIAL_PAUSE_MS: i64 = 100
 /// How long one wait for a free connection lasts before looking at cancellation again.
 priv const WAIT_SLICE_NS: u64 = 50_000_000
 
@@ -146,9 +148,24 @@ priv fn checkout(p: Pool) -> Lease needs { std.sys.Net, std.sys.Dns, std.sys.Pol
     fail Error.Closed
 }
 
+/// Dials, and while `server_wait_ms` lasts dials again when the network is what failed.
+priv fn dial_patiently(config: Config, mut keys: Option<ScramKeys>) -> (Link, Limits) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let started = std.sys.Clock.now()
+    loop {
+        match move (try dial(config, mut keys)) {
+            .Ok(ready) => return move ready,
+            .Err(e) => {
+                let waited = (std.sys.Clock.now() - started) / NS_PER_MS
+                if !(e is .Network { .. }) || waited >= config.server_wait_ms { fail e }
+                std.time.sleep(std.time.millis(REDIAL_PAUSE_MS))
+            }
+        }
+    }
+}
+
 priv fn dial_lease(p: Pool, move ticket: pool.LeaseTicket) -> Lease needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let keys = std.sync.Shared.with_mutex<PoolState, Option<ScramKeys>>(p.state, |mut st: PoolState| -> Option<ScramKeys> { st.keys.clone() })
-    match move (try dial(p.config, mut keys)) {
+    match move (try dial_patiently(p.config, mut keys)) {
         .Ok((link, limits)) => {
             std.sync.Shared.with_mutex<PoolState, ()>(p.state, |mut st: PoolState| {
                 st.keys = keys.clone()
@@ -212,11 +229,12 @@ priv fn run_once(p: Pool, command: Command) -> Reply needs { std.sys.Net, std.sy
     let terms = Terms { max_time_ms: limit, concern, deadline: deadline_after(patience), max_reply_bytes: p.config.max_reply_bytes }
     let database = if command.database.is_empty() { p.config.database.clone() } else { command.database.clone() }
     let outcome = try link_run(mut lease.link, command, database, terms)
+    if outcome is .Err(e) && is_server_stopping(e) { lease.link.healthy = false }
     checkin(p, move lease)
     outcome?
 }
 
-/// A broken network is worth one more try when nothing can have been done twice.
+/// Whether a second try can help and cannot do anything twice.
 priv fn may_run_again(e: Error, kind: Command.Kind, retry_reads: bool) -> bool {
     match e {
         .Network { .. } => !e.is_outcome_unknown() || (kind is .Read && retry_reads),
@@ -225,9 +243,19 @@ priv fn may_run_again(e: Error, kind: Command.Kind, retry_reads: bool) -> bool {
     }
 }
 
+/// Runs `command`, a second time when that is safe, and more often while `server_wait_ms` lasts.
 priv fn pool_run(p: Pool, command: Command) -> Reply needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    match move (try run_once(p, command)) {
-        .Ok(reply) => reply,
-        .Err(e) => if may_run_again(e, command.kind, p.config.retry_reads) { run_once(p, command)? } else { fail e },
+    let started = std.sys.Clock.now()
+    let tries: u64 = 0
+    loop {
+        match move (try run_once(p, command)) {
+            .Ok(reply) => return move reply,
+            .Err(e) => {
+                tries += 1
+                let waited = (std.sys.Clock.now() - started) / NS_PER_MS
+                if !may_run_again(e, command.kind, p.config.retry_reads) || (tries > 1 && waited >= p.config.server_wait_ms) { fail e }
+                if tries > 1 { std.time.sleep(std.time.millis(REDIAL_PAUSE_MS)) }
+            }
+        }
     }
 }

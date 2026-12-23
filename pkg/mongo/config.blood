@@ -50,6 +50,9 @@ pub struct Config {
     pub max_idle_ms: u64 = 0,
     /// Longest wait for a free connection before [[Error.PoolTimeout]].
     pub wait_queue_timeout_ms: u64 = 10_000,
+    /// Keep trying for this long while the server restarts: dial again when it refuses connections, and
+    /// repeat reads it answers with "shutting down". `0` reports the first failure at once.
+    pub server_wait_ms: u64 = 0,
     /// Covers dialing, `hello` and authentication together.
     pub connect_timeout_ms: u64 = 10_000,
     /// Time limit of every operation that sets no `max_time_ms` of its own.
@@ -167,6 +170,7 @@ priv fn apply_option(mut cfg: Config, mut writes: WriteOptions, name: str, value
         "minpoolsize" => { cfg.min_pool_size = parse_number(value, name)? }
         "maxidletimems" => { cfg.max_idle_ms = parse_number(value, name)? }
         "waitqueuetimeoutms" => { cfg.wait_queue_timeout_ms = parse_number(value, name)? }
+        "serverselectiontimeoutms" => { cfg.server_wait_ms = parse_number(value, name)? }
         "connecttimeoutms" => { cfg.connect_timeout_ms = parse_number(value, name)? }
         "timeoutms" => { cfg.timeout_ms = parse_number(value, name)? }
         "sockettimeoutms" => { cfg.socket_timeout_ms = parse_number(value, name)? }
@@ -178,7 +182,7 @@ priv fn apply_option(mut cfg: Config, mut writes: WriteOptions, name: str, value
         }
         "replicaset" => fail Error.Unsupported("replica sets"),
         // Accepted because connection strings carry them; they change nothing on one server.
-        "directconnection" | "retrywrites" | "readpreference" | "serverselectiontimeoutms" | "heartbeatfrequencyms" => {}
+        "directconnection" | "retrywrites" | "readpreference" | "heartbeatfrequencyms" => {}
         _ => fail Error.Config("unknown connection option: $name"),
     }
 }

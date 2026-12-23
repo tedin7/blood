@@ -86,6 +86,11 @@ pub const CURSOR_NOT_FOUND: i32 = 43
 /// Codes that mean "not now": the server is stopping, starting, or dropped the connection.
 priv const RETRYABLE_CODES: [i32; 13] = [6, 7, 89, 91, 134, 189, 262, 9001, 10107, 11600, 11602, 13435, 13436]
 
+/// Codes a server gives while it stops. It closes the connection soon after.
+priv const STOPPING_CODES: [i32; 2] = [91, 11600]
+
+priv fn is_server_stopping(e: Error) -> bool { e is .Server(s) && (s.code == STOPPING_CODES[0] || s.code == STOPPING_CODES[1]) }
+
 priv fn is_retryable_code(code: i32) -> bool {
     for c in RETRYABLE_CODES {
         if c == code { return true }

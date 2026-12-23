@@ -49,8 +49,14 @@ pub fn Collection.find_cursor(c: Collection, filter: bson.Doc, options: FindOpti
 /// Every document that matches `filter`, in memory at once. Use [[Collection.find_cursor]] for
 /// results that may be large.
 pub fn Collection.find(c: Collection, filter: bson.Doc, options: FindOptions = FindOptions {}) -> Vec<bson.Doc> needs { Db } fails { Error } {
-    c.find_cursor(filter, options)?.collect()?
+    match move (try c.find_cursor(filter, options)?.collect()) {
+        .Ok(docs) => docs,
+        .Err(e) => if is_cursor_lost(e) { c.find_cursor(filter, options)?.collect()? } else { fail e },
+    }
 }
+
+/// True when the rest of a query is gone, although the query itself may still work.
+priv fn is_cursor_lost(e: Error) -> bool { e is .Network { .. } || e.code() == .Some(CURSOR_NOT_FOUND) || is_server_stopping(e) }
 
 /// The first document that matches `filter`. `options.limit` and `options.batch_size` are ignored.
 pub fn Collection.find_one(c: Collection, filter: bson.Doc, options: FindOptions = FindOptions {}) -> Option<bson.Doc> needs { Db } fails { Error } {
