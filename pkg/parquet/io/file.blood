@@ -12,11 +12,13 @@ pub linear struct FileReader {
 priv fn read_footer(fd: std.os.Fd, file_len: u64) -> parquet.FileMetaData
     needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
     if file_len < 12 { fail parquet.Error.Truncated }
+    let head = std.sys.Fs.read_exact_at(fd, 0, 4)?
+    if !std.bytes.eq(head, std.bytes.of_str("PAR1")) { fail parquet.Error.InvalidMagic }
     let range = parquet.footer_range(std.sys.Fs.read_exact_at(fd, file_len - 8, 8)?, file_len)?
     parquet.parse_footer(std.sys.Fs.read_exact_at(fd, range.at, range.len)?)?
 }
 
-/// Open `path` and parse its footer.
+/// Open `path`, check its magic and parse its footer.
 pub fn FileReader.open(path: str) -> FileReader needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
     let fd = std.sys.Fs.open(path, .Read)?
     errdefer std.sys.close_quiet(move fd)
@@ -42,48 +44,85 @@ pub fn FileReader.close(move r: FileReader) needs { std.sys.Fs } {
     std.sys.close_quiet(move fd)
 }
 
-/// A Parquet file being written. Pair `create` with `defer FileWriter.close(move w)` and end with
-/// `finish`; a file closed without `finish` has no footer and cannot be read.
+/// Permission bits of a new file, before the umask.
+priv const FILE_MODE: u32 = 0o644
+
+/// A Parquet file being written under a temporary name beside its target. `finish` renames it into
+/// place, so the target path never holds a partial file. Pair `create` with
+/// `defer FileWriter.close(move w)`.
+///
+/// Once a write fails, the temporary file is gone and every later write or `finish` fails with
+/// `WriterClosed`.
 pub linear struct FileWriter {
-    priv fd: std.os.Fd,
-    priv writer: parquet.Writer,
+    priv file: Option<std.sys.AtomicFile>,
+    /// `.None` once the file is finished or a write has failed.
+    priv writer: Option<parquet.Writer>,
     priv out: Vec<u8>,
-    priv is_finished: bool,
 }
 
-/// Create or replace `path`. Write to a temporary name and rename after `finish` to publish
-/// the file in one step.
+/// Start a file that `finish` puts at `path`, replacing what is there.
 pub fn FileWriter.create(path: str, move specs: Vec<parquet.Column.Spec>, options: parquet.Writer.Options) -> FileWriter
     needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
     let writer = parquet.Writer.new(move specs, options)?
-    let fd = std.sys.Fs.open(path, .Truncate)?
-    FileWriter { fd: move fd, writer: move writer, out: [], is_finished: false }
+    let file = std.sys.AtomicFile.create(path, FILE_MODE)?
+    FileWriter { file: .Some(move file), writer: .Some(move writer), out: [] }
 }
 
-/// Add one key/value pair to the footer.
+/// Add one key/value pair to the footer. It has no effect once the writer is closed.
 pub fn FileWriter.push_metadata(mut w: FileWriter, key: str, value: str) {
-    w.writer.push_metadata(key, value)
+    let .Some(writer) = w.writer.take() else { return }
+    writer.push_metadata(key, value)
+    w.writer = .Some(move writer)
 }
 
-/// Encode `columns` as one row group and store it.
+/// Remove the temporary file, if there still is one.
+priv fn discard(move file: Option<std.sys.AtomicFile>) needs { std.sys.Fs } {
+    match file {
+        .Some(f) => std.sys.AtomicFile.abort(move f),
+        .None => (),
+    }
+}
+
+/// Store `w.out`, or discard the temporary file.
+priv fn store_pending(mut w: FileWriter) needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let stored: Result<(), std.sys.IoError> = match w.file {
+        .Some(f) => try std.sys.AtomicFile.write_all(f, w.out),
+        .None => fail parquet.Error.WriterClosed,
+    }
+    if stored is .Err(e) {
+        discard(w.file.take())
+        fail e
+    }
+}
+
+/// Encode `columns` as one row group and store it. A group that does not match the schema is
+/// refused and leaves the writer usable.
 pub fn FileWriter.write_row_group(mut w: FileWriter, columns: [parquet.Column])
-    needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } requires !w.is_finished {
+    needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let .Some(writer) = w.writer.take() else { fail parquet.Error.WriterClosed }
     w.out.clear()
-    w.writer.write_row_group(columns, mut w.out)?
-    std.sys.Fs.write_all(w.fd, w.out)?
+    let encoded: Result<(), parquet.Error> = try writer.write_row_group(columns, mut w.out)
+    if encoded is .Err(e) {
+        w.writer = .Some(move writer)
+        fail e
+    }
+    store_pending(mut w)?
+    w.writer = .Some(move writer)
 }
 
-/// Write the footer and flush the file to stable storage. Nothing can be written after it.
-pub fn FileWriter.finish(mut w: FileWriter)
-    needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } requires !w.is_finished {
+/// Write the footer, flush the file to stable storage and rename it to its target path.
+pub fn FileWriter.finish(mut w: FileWriter) needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let .Some(writer) = w.writer.take() else { fail parquet.Error.WriterClosed }
     w.out.clear()
-    w.writer.finish(mut w.out)?
-    std.sys.Fs.write_all(w.fd, w.out)?
-    std.sys.Fs.sync(w.fd, .Stable)?
-    w.is_finished = true
+    parquet.Writer.finish(move writer, mut w.out)?
+    store_pending(mut w)?
+    let .Some(file) = w.file.take() else { fail parquet.Error.WriterClosed }
+    std.sys.AtomicFile.commit_durable(move file, .Stable)?
 }
 
+/// Release the writer. Without a successful `finish`, the temporary file is removed and the target
+/// path stays as it was.
 pub fn FileWriter.close(move w: FileWriter) needs { std.sys.Fs } {
-    let FileWriter { fd, .. } = w
-    std.sys.close_quiet(move fd)
+    let FileWriter { file, .. } = w
+    discard(move file)
 }

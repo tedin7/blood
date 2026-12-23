@@ -37,16 +37,141 @@ test "a file written in row groups is read back one column at a time" {
     }
 }
 
-test "a file without its footer is refused" {
+test "a file that does not start with the format magic is refused" {
     provide { std.sys.MemFs } {
-        write_groups("t.parquet", false)?
-        let is_refused: bool = try {
-            FileReader.close(FileReader.open("t.parquet")?)
-            false
-        } catch {
+        write_groups("/t.parquet", true)?
+        let bytes = std.sys.Fs.read("/t.parquet")?
+        bytes[0] = 0u8
+        std.sys.Fs.write("/t.parquet", bytes)?
+        let is_refused: bool = try { rows_in("/t.parquet")?; false } catch {
             parquet.Error.InvalidMagic => true,
             _ => ?,
         }
         assert is_refused
+    }
+}
+
+test "a file closed before finish leaves nothing behind" {
+    provide { std.sys.MemFs } {
+        write_groups("/t.parquet", false)?
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}
+
+priv fn rows_in(path: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let r = FileReader.open(path)?
+    defer FileReader.close(move r)
+    r.metadata().num_rows
+}
+
+/// The host operation that fails next, once.
+@derive(Copy, Eq)
+priv enum Fault {
+    Nothing,
+    Write { after: u64 },
+    Sync,
+    Close,
+    Rename,
+}
+
+shareable service FaultPlan {
+    fn arm(f: Fault);
+    /// Whether `f` is due now; it is then spent.
+    fn is_due(f: Fault) -> bool;
+    /// How much of a write of `len` bytes still succeeds, when that write must fail.
+    fn cut(len: u64) -> Option<u64>;
+}
+
+priv layer FaultPlanMem: FaultPlan {
+    let state: std.sync.Shared<std.sync.Mutex<Fault>> = std.sync.Shared.new_mutex(Fault.Nothing)
+    fn arm(f: Fault) { state.with_mutex(|mut s: Fault| { s = f }) }
+    fn is_due(f: Fault) -> bool {
+        state.with_mutex(|mut s: Fault| -> bool {
+            if s != f { return false }
+            s = .Nothing
+            true
+        })
+    }
+    fn cut(len: u64) -> Option<u64> {
+        state.with_mutex(|mut s: Fault| -> Option<u64> {
+            match s {
+                .Write { after } if len > after => {
+                    s = .Nothing
+                    .Some(after)
+                },
+                .Write { after } => {
+                    s = .Write { after: after - len }
+                    .None
+                },
+                _ => .None,
+            }
+        })
+    }
+}
+
+priv layer FaultFs: std.sys.Fs needs { std.sys.Fs, FaultPlan } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if FaultPlan.cut(bytes.len()) is .Some(n) {
+            std.sys.Fs.write_all(fd, bytes[0..n])?
+            fail std.sys.io(std.sys.IoKind.BrokenPipe, "write")
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if FaultPlan.is_due(.Sync) { fail std.sys.io(std.sys.IoKind.BrokenPipe, "sync") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+        if FaultPlan.is_due(.Close) { fail std.sys.io(std.sys.IoKind.BrokenPipe, "close") }
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if FaultPlan.is_due(.Rename) { fail std.sys.io(std.sys.IoKind.BrokenPipe, "rename") }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+/// Write three groups and finish, going on after every failure. Whether no call succeeded once
+/// an earlier one had failed.
+priv fn stays_broken(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    let w = FileWriter.create(path, [
+        parquet.Column.Spec { name: "id", phys_type: .Int64, encoding: .DeltaBinaryPacked },
+        parquet.Column.Spec { name: "tag", phys_type: .FixedLenByteArray, type_length: 2 },
+    ], parquet.Writer.Options { codec: .Uncompressed })?
+    defer FileWriter.close(move w)
+    let is_broken: bool = false
+    for first in [10i64, 20i64, 30i64] {
+        let is_written: bool = try { w.write_row_group(group(first))?; true } catch { _ => false }
+        if is_written && is_broken { return false }
+        is_broken = !is_written
+    }
+    for _ in 0..2 {
+        let is_finished: bool = try { w.finish()?; true } catch { _ => false }
+        if is_finished { return !is_broken }
+        is_broken = true
+    }
+    true
+}
+
+test "a failed host call never publishes a partial file and breaks the writer for good" {
+    provide { std.sys.MemFs, FaultPlanMem } {
+        write_groups("/t.parquet", true)?
+        let faults: Vec<Fault> = [.Sync, .Close, .Rename]
+        for after in 0..4096 { faults.push(.Write { after }) }
+        let published: u64 = 0
+        for f in faults {
+            FaultPlan.arm(f)
+            let is_sound: bool = provide { FaultFs } { stays_broken("/t.parquet")? }
+            assert is_sound
+            let rows: i64 = rows_in("/t.parquet")?
+            // The earlier file has 6 rows, a whole new one 9.
+            if rows == 9 {
+                published += 1
+                break
+            }
+            assert rows == 6 && std.sys.Fs.list("/")?.len() == 1
+        }
+        assert published == 1
     }
 }
