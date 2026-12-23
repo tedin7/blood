@@ -200,3 +200,13 @@ test "a bulk write cut short after an unanswered message has an unknown outcome"
         assert outcome is .Err(e) && e.is_outcome_unknown() && e is .Write(w) && w.cut_short is .Some(c) && c.outcome_unknown
     }
 }
+
+test "a write the server ran out of time on is a timeout" {
+    provide { Db.Scripted } {
+        let late = one("index", 0).with_field("code", .Int32(50))
+        Script.reply(one("n", 0).with_field("writeErrors", .Array([.Document(late)])))
+        assert (try collection("c").delete_one(one("_id", 1))) is .Err(e) && e.is_timeout()
+        Script.reply(one("n", 1).with_field("writeConcernError", .Document(one("code", 50))))
+        assert (try collection("c").delete_one(one("_id", 1))) is .Err(e) && e.is_timeout()
+    }
+}

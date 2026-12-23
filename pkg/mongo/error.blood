@@ -168,7 +168,9 @@ pub fn Error.is_timeout(e: Error) -> bool {
     match e {
         .Timeout { .. } | .PoolTimeout => true,
         .Server(s) => s.code == MAX_TIME_EXPIRED,
-        .Write(w) => w.cut_short is .Some(c) && c.timed_out,
+        .Write(w) => (w.cut_short is .Some(c) && c.timed_out)
+            || (w.concern is .Some(refused) && refused.code == MAX_TIME_EXPIRED)
+            || w.errors.any { x => x.code == MAX_TIME_EXPIRED },
         _ => false,
     }
 }
