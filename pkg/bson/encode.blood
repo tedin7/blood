@@ -1,0 +1,14 @@
+/// Owned documents to bytes.
+namespace bson
+
+/// Encodes `d`. Fails on a NUL inside a key, past `MAX_DEPTH`, or past `MAX_BYTES`.
+pub fn encode(d: Doc) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    encode_into(d, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Appends the encoding of `d` to `out`. On failure `out` holds a partial document.
+pub fn encode_into(d: Doc, mut out: std.bytes.Bytes) fails { Error } {
+    fail Error { kind: .Unsupported }
+}

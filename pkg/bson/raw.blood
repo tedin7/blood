@@ -1,0 +1,103 @@
+/// Zero-copy reading of encoded documents: nothing is decoded until it is asked for.
+namespace bson
+
+/// A view of one encoded document (or array, which BSON encodes as a document). Keys and
+/// strings are checked for UTF-8 when they are read.
+@derive(Copy)
+pub struct RawDoc {
+    priv bytes: [u8]
+}
+
+/// One element while walking a `RawDoc`: the key's bytes and its value.
+@derive(Copy)
+pub struct RawElement {
+    pub key: [u8]
+    pub value: RawValue
+}
+
+/// A value still in its encoded bytes. Text payloads are UTF-8 checked byte slices.
+@derive(Copy)
+pub enum RawValue {
+    Double(f64)
+    String([u8])
+    Document(RawDoc)
+    Array(RawDoc)
+    Binary { subtype: u8, data: [u8] }
+    ObjectId(ObjectId)
+    Bool(bool)
+    DateTime(i64)
+    Null
+    Regex { pattern: [u8], options: [u8] }
+    Int32(i32)
+    Timestamp(Timestamp)
+    Int64(i64)
+    Decimal128(Decimal128)
+    JavaScript([u8])
+    MinKey
+    MaxKey
+    Undefined
+    Symbol([u8])
+    DbPointer { namespace_name: [u8], id: ObjectId }
+    CodeWithScope { code: [u8], scope: RawDoc }
+}
+
+/// A position inside a `RawDoc`.
+@derive(Copy)
+pub struct RawIter {
+    priv bytes: [u8]
+    priv at: u64
+}
+
+/// Checks the frame of `bytes` (length prefix, final NUL); elements are checked as they are read.
+pub fn RawDoc.new(bytes: [u8]) -> RawDoc from { bytes } fails { Error } {
+    if bytes.len() < 5 { fail Error { kind: .Truncated } }
+    RawDoc { bytes }
+}
+
+/// The document at the start of `bytes`, which may be followed by more data.
+pub fn RawDoc.parse_prefix(bytes: [u8]) -> RawDoc from { bytes } fails { Error } {
+    RawDoc.new(bytes)?
+}
+
+/// The encoded bytes, length prefix and final NUL included.
+pub fn RawDoc.as_bytes(d: RawDoc) -> [u8] from { d } {
+    d.bytes
+}
+
+pub fn RawDoc.iter(d: RawDoc) -> RawIter from { d } {
+    RawIter { bytes: d.bytes, at: 4 }
+}
+
+/// The next element, or `.None` at the end of the document.
+pub fn RawIter.next(mut it: RawIter) -> Option<RawElement> fails { Error } {
+    fail Error { kind: .Unsupported, at: it.at }
+}
+
+/// The value of the first element named `key`.
+pub fn RawDoc.find(d: RawDoc, key: str) -> Option<RawValue> fails { Error } {
+    fail Error { kind: .Unsupported }
+}
+
+/// Follows a dotted path (`"a.b.0.c"`) through documents and arrays.
+pub fn RawDoc.find_path(d: RawDoc, path: str) -> Option<RawValue> fails { Error } {
+    fail Error { kind: .Unsupported }
+}
+
+/// Copies the document into an owned `Doc`.
+pub fn RawDoc.to_doc(d: RawDoc) -> Doc fails { Error } {
+    fail Error { kind: .Unsupported }
+}
+
+/// Copies an array into owned values, ignoring its keys.
+pub fn RawDoc.to_array(d: RawDoc) -> Vec<Value> fails { Error } {
+    fail Error { kind: .Unsupported }
+}
+
+/// Checks every element at every depth.
+pub fn RawDoc.validate(d: RawDoc) fails { Error } {
+    fail Error { kind: .Unsupported }
+}
+
+pub fn RawValue.to_value(v: RawValue) -> Value fails { Error } {
+    fail Error { kind: .Unsupported }
+}

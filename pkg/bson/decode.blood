@@ -1,0 +1,8 @@
+/// Bytes to an owned document.
+namespace bson
+
+/// Decodes exactly one document.
+pub fn decode(bytes: [u8]) -> Doc fails { Error } {
+    let raw = RawDoc.new(bytes)?
+    raw.to_doc()?
+}

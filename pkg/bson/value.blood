@@ -1,0 +1,158 @@
+/// The owned BSON value tree and its typed readers.
+namespace bson
+
+/// Binary data with its BSON subtype.
+pub struct Binary {
+    pub subtype: u8
+    pub data: Vec<u8>
+}
+
+/// A BSON regular expression: pattern and option letters.
+pub struct Regex {
+    pub pattern: str
+    pub options: str
+}
+
+/// MongoDB's internal replication timestamp (not a wall-clock date; see `Value.DateTime`).
+@derive(Copy, Eq, Ord, Show)
+pub struct Timestamp {
+    pub time: u32
+    pub increment: u32
+}
+
+/// The 16 raw little-endian bytes of an IEEE 754-2008 decimal128.
+@derive(Copy, Eq)
+pub struct Decimal128 {
+    pub raw: [u8; 16]
+}
+
+/// One owned BSON value.
+pub enum Value {
+    Double(f64)
+    String(str)
+    Document(Doc)
+    Array(Vec<Value>)
+    Binary(Binary)
+    ObjectId(ObjectId)
+    Bool(bool)
+    /// Milliseconds since 1970-01-01T00:00:00Z.
+    DateTime(i64)
+    Null
+    Regex(Regex)
+    Int32(i32)
+    Timestamp(Timestamp)
+    Int64(i64)
+    Decimal128(Decimal128)
+    JavaScript(str)
+    MinKey
+    MaxKey
+}
+
+/// Structural equality. Doubles compare by their bits, so `NaN` equals the same `NaN` and
+/// `0.0` differs from `-0.0`, as their encoded bytes do.
+impl std.Eq for Value {
+    fn eq(a: Value, b: Value) -> bool {
+        match a {
+            .Double(x) => b is .Double(y) && x.to_bits() == y.to_bits(),
+            .String(x) => b is .String(y) && x == y,
+            .Document(x) => b is .Document(y) && x == y,
+            .Array(x) => b is .Array(y) && values_eq(x, y),
+            .Binary(x) => b is .Binary(y) && x.subtype == y.subtype && std.bytes.eq(x.data, y.data),
+            .ObjectId(x) => b is .ObjectId(y) && x == y,
+            .Bool(x) => b is .Bool(y) && x == y,
+            .DateTime(x) => b is .DateTime(y) && x == y,
+            .Null => b is .Null,
+            .Regex(x) => b is .Regex(y) && x.pattern == y.pattern && x.options == y.options,
+            .Int32(x) => b is .Int32(y) && x == y,
+            .Timestamp(x) => b is .Timestamp(y) && x == y,
+            .Int64(x) => b is .Int64(y) && x == y,
+            .Decimal128(x) => b is .Decimal128(y) && x == y,
+            .JavaScript(x) => b is .JavaScript(y) && x == y,
+            .MinKey => b is .MinKey,
+            .MaxKey => b is .MaxKey,
+        }
+    }
+}
+
+priv fn values_eq(a: [Value], b: [Value]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !(a[i] == b[i]) { return false }
+    }
+    true
+}
+
+/// The text of a `String` value.
+pub fn Value.as_str(v: Value) -> Option<view str> {
+    match v {
+        .String(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+/// Any number that is an exact signed 64-bit integer: `Int32`, `Int64`, or a whole `Double`.
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Int32(n) => .Some(n.to_i64()),
+        .Int64(n) => .Some(n),
+        .Double(x) => whole_i64(x),
+        _ => .None,
+    }
+}
+
+priv fn whole_i64(x: f64) -> Option<i64> {
+    // -2^63 <= x < 2^63 is exactly the range a double can hold and an i64 can take.
+    if !(x >= -9223372036854775808.0 && x < 9223372036854775808.0) { return .None }
+    let n = x.to_i64()
+    if n.to_f64() == x { .Some(n) } else { .None }
+}
+
+/// Any number as a double: `Double`, `Int32`, or `Int64` (rounded past 2^53).
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Double(x) => .Some(x),
+        .Int32(n) => .Some(n.to_f64()),
+        .Int64(n) => .Some(n.to_f64()),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_doc(v: Value) -> Option<view Doc> {
+    match v {
+        .Document(d) => .Some(d),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_array(v: Value) -> Option<view Vec<Value>> {
+    match v {
+        .Array(a) => .Some(a),
+        _ => .None,
+    }
+}
+
+/// Milliseconds since the Unix epoch of a `DateTime` value.
+pub fn Value.as_datetime(v: Value) -> Option<i64> {
+    match v {
+        .DateTime(ms) => .Some(ms),
+        _ => .None,
+    }
+}
+
+pub fn Value.as_object_id(v: Value) -> Option<ObjectId> {
+    match v {
+        .ObjectId(id) => .Some(id),
+        _ => .None,
+    }
+}
+
+pub fn Value.is_null(v: Value) -> bool {
+    v is .Null
+}

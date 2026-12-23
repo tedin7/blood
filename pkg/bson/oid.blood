@@ -1,0 +1,105 @@
+/// ObjectId: 4 bytes of seconds, 5 random bytes per process, a 3-byte counter.
+namespace bson
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct ObjectId {
+    pub raw: [u8; 12]
+}
+
+/// The process-unique part and the running counter behind a sequence of ids.
+pub struct ObjectId.Generator {
+    priv unique: [u8; 5]
+    priv counter: u32
+}
+
+pub fn ObjectId.from_bytes(bytes: [u8]) -> ObjectId fails { Error } {
+    if bytes.len() != 12 { fail Error { kind: .BadLength } }
+    let raw: [u8; 12] = [0; 12]
+    for i in 0..12 {
+        raw[i] = bytes[i]
+    }
+    ObjectId { raw }
+}
+
+/// Reads the 24 hex digit form (either case).
+pub fn ObjectId.parse(hex: str) -> ObjectId fails { Error } {
+    if hex.len() != 24 { fail Error { kind: .BadLength } }
+    let raw: [u8; 12] = [0; 12]
+    for i in 0..12 {
+        let at: u64 = i * 2
+        let .Some(high) = std.enc.hex_nibble(hex.byte(at)) else { fail Error { kind: .BadValue, at } }
+        let .Some(low) = std.enc.hex_nibble(hex.byte(at + 1)) else { fail Error { kind: .BadValue, at: at + 1 } }
+        raw[i] = (high << 4) | low
+    }
+    ObjectId { raw }
+}
+
+/// The 24 lowercase hex digits.
+pub fn ObjectId.to_hex(id: ObjectId) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24)
+    push_hex(mut out, id.raw)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_hex(mut out: std.bytes.Bytes, bytes: [u8]) {
+    for b in bytes {
+        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+}
+
+/// Seconds since the Unix epoch stored in the first four bytes.
+pub fn ObjectId.seconds(id: ObjectId) -> u32 {
+    let out: u32 = 0
+    for i in 0..4 {
+        out = (out << 8) | id.raw[i].to_u32()
+    }
+    out
+}
+
+/// The creation date in milliseconds, the unit of `Value.DateTime`.
+pub fn ObjectId.millis(id: ObjectId) -> i64 {
+    id.seconds().to_i64() * 1000
+}
+
+/// Builds an id from its three parts; only the low 24 bits of `counter` are stored.
+pub fn ObjectId.from_parts(seconds: u32, unique: [u8; 5], counter: u32) -> ObjectId {
+    let raw: [u8; 12] = [0; 12]
+    let shift: u32 = 24
+    for i in 0..4 {
+        raw[i] = (seconds >> shift).to_u8()
+        shift -= if shift == 0 { 0 } else { 8 }
+    }
+    for i in 0..5 {
+        raw[i + 4] = unique[i]
+    }
+    raw[9] = (counter >> 16).to_u8()
+    raw[10] = (counter >> 8).to_u8()
+    raw[11] = counter.to_u8()
+    ObjectId { raw }
+}
+
+/// Draws the per-process random part and a random starting counter.
+pub fn ObjectId.Generator.new() -> ObjectId.Generator needs { std.sys.Random } fails { std.os.Errno } {
+    let seed = std.sys.Random.bytes(8)?
+    let unique: [u8; 5] = [0; 5]
+    for i in 0..5 {
+        unique[i] = seed[i]
+    }
+    let counter = (seed[5].to_u32() << 16) | (seed[6].to_u32() << 8) | seed[7].to_u32()
+    ObjectId.Generator { unique, counter }
+}
+
+/// The next id, stamped with the current wall clock.
+pub fn ObjectId.Generator.next(mut g: ObjectId.Generator) -> ObjectId needs { std.sys.Clock } {
+    let seconds = (std.time.wall_ns() / 1_000_000_000).to_u32()
+    let id = ObjectId.from_parts(seconds, g.unique, g.counter)
+    g.counter = (g.counter + 1) & 0x00ff_ffff
+    id
+}
+
+/// One fresh id. Keep an `ObjectId.Generator` when making many.
+pub fn ObjectId.new() -> ObjectId needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let g = ObjectId.Generator.new()?
+    g.next()
+}

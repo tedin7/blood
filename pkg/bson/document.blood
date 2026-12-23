@@ -1,0 +1,150 @@
+/// The ordered owned document.
+namespace bson
+
+/// One key and its value.
+pub struct Field {
+    pub key: str
+    pub value: Value
+}
+
+/// Fields in wire order. Decoding keeps repeated keys; lookups return the first one, as the
+/// MongoDB server does.
+pub struct Doc {
+    pub fields: Vec<Field>
+}
+
+impl std.Eq for Doc {
+    fn eq(a: Doc, b: Doc) -> bool {
+        if a.fields.len() != b.fields.len() { return false }
+        for i in 0..a.fields.len() {
+            if a.fields[i].key != b.fields[i].key { return false }
+            if !(a.fields[i].value == b.fields[i].value) { return false }
+        }
+        true
+    }
+}
+
+pub fn Doc.new() -> Doc {
+    Doc { fields: [] }
+}
+
+pub fn Doc.with_capacity(n: u64) -> Doc {
+    Doc { fields: Vec.with_capacity<Field>(n) }
+}
+
+pub fn Doc.len(d: Doc) -> u64 {
+    d.fields.len()
+}
+
+pub fn Doc.is_empty(d: Doc) -> bool {
+    d.fields.is_empty()
+}
+
+/// Appends a field without looking for the key (keeps repeats; O(1)).
+pub fn Doc.push(mut d: Doc, move key: str, move value: Value) {
+    d.fields.push(Field { key, value })
+}
+
+/// Replaces the value of the first field named `key` where it stands, or appends the field.
+pub fn Doc.insert(mut d: Doc, move key: str, move value: Value) {
+    for i in 0..d.fields.len() {
+        if d.fields[i].key == key {
+            d.fields[i].value = value
+            return
+        }
+    }
+    d.push(move key, move value)
+}
+
+/// `push` as a chain step, for building commands: `Doc.new().with_field("ping", .Int32(1))`.
+pub fn Doc.with_field(move d: Doc, move key: str, move value: Value) -> Doc {
+    d.push(move key, move value)
+    d
+}
+
+/// The position of the first field named `key`.
+pub fn Doc.index_of(d: Doc, key: str) -> Option<u64> {
+    for i in 0..d.fields.len() {
+        if d.fields[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Doc.contains(d: Doc, key: str) -> bool {
+    d.index_of(key).is_some()
+}
+
+/// The value of the first field named `key`, borrowed.
+pub fn Doc.get_view(d: Doc, key: str) -> Option<view Value> {
+    let .Some(i) = d.index_of(key) else { return .None }
+    .Some(d.fields[i].value)
+}
+
+/// Follows a dotted path (`"a.b.0.c"`) through documents and arrays.
+pub fn Doc.get_path(d: Doc, path: str) -> Option<view Value> {
+    let end = segment_end(path, 0)
+    let .Some(i) = d.index_of(path[..end]) else { return .None }
+    follow(d.fields[i].value, path, end)
+}
+
+priv fn segment_end(path: str, from: u64) -> u64 {
+    for i in from..path.len() {
+        if path.byte(i) == '.' { return i }
+    }
+    path.len()
+}
+
+// One self-recursive function for documents and arrays: two mutually recursive ones that
+// return a view across both types make the checker give up.
+priv fn follow(v: Value, path: str, at: u64) -> Option<view Value> {
+    if at == path.len() { return .Some(v) }
+    let from = at + 1
+    let end = segment_end(path, from)
+    match v {
+        .Document(d) => {
+            let .Some(i) = d.index_of(path[from..end]) else { return .None }
+            follow(d.fields[i].value, path, end)
+        },
+        .Array(items) => {
+            let i: u64 = try { std.num.parse_u64(path[from..end])? } catch { _ => return .None }
+            if i >= items.len() { return .None }
+            follow(items[i], path, end)
+        },
+        _ => .None,
+    }
+}
+
+pub fn Doc.get_str(d: Doc, key: str) -> Option<view str> {
+    let .Some(i) = d.index_of(key) else { return .None }
+    d.fields[i].value.as_str()
+}
+
+pub fn Doc.get_i64(d: Doc, key: str) -> Option<i64> {
+    d.get_view(key)?.as_i64()
+}
+
+pub fn Doc.get_f64(d: Doc, key: str) -> Option<f64> {
+    d.get_view(key)?.as_f64()
+}
+
+pub fn Doc.get_bool(d: Doc, key: str) -> Option<bool> {
+    d.get_view(key)?.as_bool()
+}
+
+pub fn Doc.get_doc(d: Doc, key: str) -> Option<view Doc> {
+    let .Some(i) = d.index_of(key) else { return .None }
+    d.fields[i].value.as_doc()
+}
+
+pub fn Doc.get_array(d: Doc, key: str) -> Option<view Vec<Value>> {
+    let .Some(i) = d.index_of(key) else { return .None }
+    d.fields[i].value.as_array()
+}
+
+pub fn Doc.get_datetime(d: Doc, key: str) -> Option<i64> {
+    d.get_view(key)?.as_datetime()
+}
+
+pub fn Doc.get_object_id(d: Doc, key: str) -> Option<ObjectId> {
+    d.get_view(key)?.as_object_id()
+}

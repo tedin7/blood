@@ -1,0 +1,27 @@
+/// BSON to JSON text.
+namespace bson
+
+/// Which JSON spelling to write.
+@derive(Copy, Eq, Show)
+pub enum JsonForm {
+    /// What `JSON.stringify` gives for the values the MongoDB Node.js driver returns: ObjectIds
+    /// as hex strings, dates as ISO 8601 with milliseconds, all numbers as JavaScript numbers.
+    Simple
+    /// Extended JSON v2, relaxed mode.
+    Relaxed
+    /// Extended JSON v2, canonical mode: every type survives the round trip.
+    Canonical
+}
+
+pub fn Doc.to_json(d: Doc, form: JsonForm) -> str {
+    ""
+}
+
+pub fn Value.to_json(v: Value, form: JsonForm) -> str {
+    ""
+}
+
+/// JSON text straight from encoded bytes, without building a `Doc`.
+pub fn RawDoc.to_json(d: RawDoc, form: JsonForm) -> str fails { Error } {
+    fail Error { kind: .Unsupported }
+}

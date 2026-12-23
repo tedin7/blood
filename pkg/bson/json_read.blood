@@ -1,0 +1,12 @@
+/// JSON text to BSON values: plain JSON and Extended JSON v2 (relaxed or canonical).
+namespace bson
+
+/// Parses a JSON object into a document.
+pub fn parse_json(text: str) -> Doc fails { Error } {
+    fail Error { kind: .Unsupported }
+}
+
+/// Parses any JSON value.
+pub fn parse_json_value(text: str) -> Value fails { Error } {
+    fail Error { kind: .Unsupported }
+}

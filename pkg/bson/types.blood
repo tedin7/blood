@@ -1,0 +1,39 @@
+/// Limits and the error type shared by every `bson` entry point.
+namespace bson
+
+/// Largest document the reader, the encoder and the JSON parser accept (MongoDB's 16 MiB).
+pub const MAX_BYTES: u64 = 16_777_216
+/// Deepest nesting of documents and arrays accepted, counting the root (MongoDB's limit is 100).
+pub const MAX_DEPTH: u64 = 100
+
+/// Why a BSON or JSON input was refused.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    /// The input ends before the value it declares.
+    Truncated
+    /// A length prefix is negative, too small, or does not match the bytes it frames.
+    BadLength
+    /// A document, string or C string lacks its NUL terminator (or has one too early).
+    BadTerminator
+    /// An element type byte that BSON does not define.
+    BadType
+    /// A string or key is not valid UTF-8.
+    BadUtf8
+    /// A payload breaks the rules of its type (for example a boolean that is not 0 or 1).
+    BadValue
+    /// A key or regular expression holds a NUL byte and cannot be encoded.
+    BadKey
+    TooDeep
+    TooLarge
+    /// Valid BSON that the owned `Value` tree does not hold (code with scope, DBPointer).
+    Unsupported
+    /// JSON text that is not valid, or an Extended JSON wrapper with the wrong shape.
+    BadJson
+}
+
+/// A refused input. `at` is the byte offset of the fault (0 when no offset applies).
+@derive(Copy, Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind
+    pub at: u64 = 0
+}

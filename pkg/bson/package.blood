@@ -1,0 +1,8 @@
+/// `bson`: BSON 1.1 documents for Blood: an owned value tree, a zero-copy reader over raw bytes,
+/// bounded encoding and decoding, ObjectId, and JSON conversion (Extended JSON v2 and a plain
+/// JavaScript-style form). Pure Blood, no FFI.
+Package {
+    name: "bson"
+    src: "."
+    caps: [.Clock, .Random]
+}
