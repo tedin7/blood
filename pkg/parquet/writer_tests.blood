@@ -75,6 +75,81 @@ test "every type and encoding survives a round trip with and without nulls" {
     }
 }
 
+test "fixed-width values are refused when the page does not hold exactly the declared width" {
+    for encoding in [Encoding.Plain, Encoding.RleDictionary] {
+        let col = sample(.FixedLenByteArray, 40, 2, { _ => false })
+        let file = write_file([spec("k", .FixedLenByteArray, encoding)], Writer.Options {}, [[move col]])?
+        for width in [1i32, 2i32, 4i32] {
+            let meta = read_metadata_slice(file)?
+            meta.leaves[0].type_length = width
+            let sc = QueryScratch.new()
+            let got: Result<Column, Error> = try read_column_slice(file, meta, 0, 0, mut sc)
+            assert got.is_err()
+        }
+    }
+}
+
+test "the value limit of a chunk counts all its pages before any of them is expanded" {
+    // One 1 MiB dictionary entry, named by 1 row in the first page and 2048 in the second.
+    let col = Column.fixed(1_048_576)
+    col.push_bytes(Vec.filled(1_048_576, 0u8))
+    let specs: Vec<Column.Spec> = [Column.Spec { name: "k", phys_type: .FixedLenByteArray, type_length: 1_048_576, is_optional: false }]
+    let meta = read_metadata_slice(write_file(specs.clone(), Writer.Options {}, [[col.clone()]])?)?
+    let sc = Writer.new(move specs, Writer.Options {})?.sc
+    let _ = build_dictionary(col, MAX_PAGE_BYTES, mut sc.dict)
+    let chunk: Vec<u8> = []
+    let _ = write_dictionary_page(col, .Zstd, mut sc, mut chunk)
+    for rows in [1u64, 2048u64] {
+        sc.raw.clear()
+        sc.raw.push_byte(1)
+        encode_rle_u32(Vec.filled(rows, 0u32), 1, mut sc.raw)
+        let _ = write_data_page(rows, 0, .RleDictionary, .Zstd, mut sc, mut chunk)
+    }
+    let .Some(cm) = meta.row_groups[0].columns[0].meta_data.take() else { assert false; return }
+    cm.num_values = 2049
+    cm.data_page_offset = 4
+    cm.dictionary_page_offset = .None
+    cm.total_compressed_size = chunk.len().to_i64()
+    meta.row_groups[0].columns[0].meta_data = .Some(move cm)
+    meta.row_groups[0].num_rows = 2049
+    let query = QueryScratch.new()
+    let got: Result<Column, Error> = try read_column_chunk(chunk, meta, 0, 0, mut query)
+    assert got is .Err(.SizeLimit)
+}
+
+/// `file` with every `from` in its footer replaced by `to`.
+priv fn patch_footer(file: [u8], from: [u8], to: [u8]) -> Vec<u8> fails { Error } {
+    let range = footer_range(file[file.len() - 8..], file.len())?
+    let out: Vec<u8> = []
+    out.push_bytes(file[0..range.at])
+    let at: u64 = range.at
+    while at < range.at + range.len {
+        if file[at..].starts_with(from) {
+            out.push_bytes(to)
+            at += from.len()
+        } else {
+            out.push_byte(file[at])
+            at += 1
+        }
+    }
+    let footer_len: u64 = out.len() - range.at
+    out.push_u32_le(footer_len.to_u32())
+    out.push_str("PAR1")
+    out
+}
+
+test "column_spec keeps an annotation stored only as LogicalType" {
+    let u = Column.Spec { name: "u", phys_type: .Int64, logical: .Int { bits: 64, is_signed: false } }
+    let s = Column.Spec { name: "s", phys_type: .ByteArray, logical: .Utf8 }
+    let file = write_file([u.clone(), s.clone()], Writer.Options {}, [])?
+    // Field 6 (`converted_type`) goes; field 10 (`logicalType`) then follows field 4.
+    let no_uint = patch_footer(file, [0x25u8, 28u8, 0x4cu8], [0x6cu8])?
+    let meta = read_metadata_slice(patch_footer(no_uint, [0x25u8, 0u8, 0x4cu8], [0x6cu8])?)?
+    assert meta.schema[1].converted_type.is_none() && meta.schema[2].converted_type.is_none()
+    assert column_spec(meta, 0)? == u
+    assert column_spec(meta, 1)? == s
+}
+
 test "integer extremes survive delta encoding at every bit width" {
     let wide: Vec<i64> = [std.i64.MIN, std.i64.MAX, 0, -1, std.i64.MIN, std.i64.MIN, 1]
     let narrow: Vec<i32> = [std.i32.MIN, std.i32.MAX, 0, -1, std.i32.MIN, std.i32.MIN, 1]

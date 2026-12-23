@@ -14,6 +14,9 @@ pub enum LogicalType {
     Unannotated,
     Utf8,
     Int { bits: u32, is_signed: bool },
+    /// An annotation this package does not interpret, such as a date or a decimal. The writer
+    /// refuses it rather than store the values without their meaning.
+    Other,
 }
 
 /// Name, type and preferred encoding of one column to write.

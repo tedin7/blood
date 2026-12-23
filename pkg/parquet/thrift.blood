@@ -60,6 +60,8 @@ pub enum Error {
     ColumnNotFound { name: str },
     InvalidQuery { msg: str },
     InvalidColumn { msg: str },
+    /// The file writer has finished, or an earlier failed write ended it.
+    WriterClosed,
     SizeLimit,
 }
 

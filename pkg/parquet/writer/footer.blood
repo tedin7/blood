@@ -4,7 +4,7 @@ namespace parquet
 /// `ConvertedType` code for `logical`, for readers that predate `LogicalType`.
 priv fn converted_type(logical: LogicalType) -> Option<i32> {
     match logical {
-        .Unannotated => .None,
+        .Unannotated | .Other => .None,
         .Utf8 => .Some(0),
         .Int { bits, is_signed } => {
             let first: i32 = if is_signed { 15 } else { 11 }
@@ -14,7 +14,7 @@ priv fn converted_type(logical: LogicalType) -> Option<i32> {
 }
 
 priv fn encode_logical_type(logical: LogicalType, mut last_id: i16, mut out: Vec<u8>) {
-    if logical == .Unannotated { return }
+    if logical is .Unannotated | .Other { return }
     thrift_write_field(mut out, mut last_id, 10, CT_STRUCT)
     let union_id: i16 = 0
     if logical is .Int { bits, is_signed } {
