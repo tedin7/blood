@@ -43,7 +43,10 @@ test "a file without its footer is refused" {
         let is_refused: bool = try {
             FileReader.close(FileReader.open("t.parquet")?)
             false
-        } catch { _ => true }
+        } catch {
+            parquet.Error.InvalidMagic => true,
+            _ => ?,
+        }
         assert is_refused
     }
 }
