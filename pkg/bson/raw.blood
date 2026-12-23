@@ -284,6 +284,24 @@ priv fn follow_raw(d: RawDoc, path: str, from: u64) -> Option<RawValue> fails { 
     }
 }
 
+/// Where each element starts and where its key lies.
+priv fn key_spans(d: RawDoc, mut starts: Vec<u64>, mut spans: Vec<KeySpan>) fails { Error } {
+    let at: u64 = 4
+    while read_head(d.bytes, at)? is .Some(head) {
+        check_utf8(d.bytes, at + 1, head.key_end)?
+        starts.push(at)
+        spans.push(KeySpan { off: at + 1, len: head.key_end - at - 1 })
+        at = head.to
+    }
+}
+
+/// The element starting at `at`, one of the starts `key_spans` gave.
+priv fn element_at(d: RawDoc, at: u64) -> Option<RawElement> fails { Error } {
+    let .Some(head) = read_head(d.bytes, at)? else { return .None }
+    let value = read_value(d.bytes, head.tag, head.key_end + 1, head.to)?
+    .Some(RawElement { key: d.bytes[at + 1..head.key_end], value })
+}
+
 /// How many elements the document holds (a walk, not a stored count).
 pub fn RawDoc.count(d: RawDoc) -> u64 fails { Error } {
     let at: u64 = 4

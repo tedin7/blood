@@ -1,0 +1,72 @@
+/// Reading ISO 8601 date-times into BSON's milliseconds, over the whole four-digit year range.
+namespace bson
+
+/// Days from 1970-01-01 to `year-month-day` in the proleptic Gregorian calendar.
+priv fn days_of(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let year_of_era = y - era * 400
+    let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The number spelled by the digits `from..from + count`, within `low..=high`.
+priv fn field(text: [u8], from: u64, count: u64, low: i64, high: i64) -> i64 fails { Error } {
+    if from + count > text.len() { fail Error { kind: .BadJson, at: from } }
+    let n: i64 = 0
+    for i in from..from + count {
+        if text[i] < '0' || text[i] > '9' { fail Error { kind: .BadJson, at: i } }
+        n = n * 10 + (text[i] - '0').to_i64()
+    }
+    if n < low || n > high { fail Error { kind: .BadJson, at: from } }
+    n
+}
+
+priv fn mark(text: [u8], at: u64, wanted: u8) fails { Error } {
+    if at >= text.len() || text[at] != wanted { fail Error { kind: .BadJson, at } }
+}
+
+/// `YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH:MM|±HHMM)`; fraction digits past milliseconds are
+/// dropped.
+priv fn parse_iso(text: str) -> i64 fails { Error } {
+    let b: [u8] = text
+    let year = field(b, 0, 4, 0, 9999)?
+    mark(b, 4, '-')?
+    let month = field(b, 5, 2, 1, 12)?
+    mark(b, 7, '-')?
+    let day = field(b, 8, 2, 1, 31)?
+    mark(b, 10, 'T')?
+    let hour = field(b, 11, 2, 0, 23)?
+    mark(b, 13, ':')?
+    let minute = field(b, 14, 2, 0, 59)?
+    mark(b, 16, ':')?
+    let second = field(b, 17, 2, 0, 59)?
+    let at: u64 = 19
+    let millis: i64 = 0
+    if at < b.len() && b[at] == '.' {
+        at += 1
+        let scale: i64 = 100
+        let start = at
+        while at < b.len() && b[at] >= '0' && b[at] <= '9' {
+            millis += (b[at] - '0').to_i64() * scale
+            scale /= 10
+            at += 1
+        }
+        if at == start { fail Error { kind: .BadJson, at } }
+    }
+    let offset = zone_minutes(b, at)?
+    let seconds = days_of(year, month, day) * 86_400 + hour * 3600 + (minute - offset) * 60 + second
+    seconds * 1000 + millis
+}
+
+priv fn zone_minutes(b: [u8], at: u64) -> i64 fails { Error } {
+    if at + 1 == b.len() && b[at] == 'Z' { return 0 }
+    if at >= b.len() || (b[at] != '+' && b[at] != '-') { fail Error { kind: .BadJson, at } }
+    let hours = field(b, at + 1, 2, 0, 23)?
+    let colon: u64 = if at + 3 < b.len() && b[at + 3] == ':' { 1 } else { 0 }
+    let minutes = field(b, at + 3 + colon, 2, 0, 59)?
+    if at + 5 + colon != b.len() { fail Error { kind: .BadJson, at } }
+    let total = hours * 60 + minutes
+    if b[at] == '-' { -total } else { total }
+}

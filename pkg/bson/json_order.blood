@@ -1,0 +1,105 @@
+/// JavaScript's property order: array-index keys ascending, then the rest as inserted, and a
+/// repeated key keeps its first position with its last value.
+namespace bson
+
+/// Largest array index: keys up to here sort as numbers.
+priv const INDEX_MAX: u64 = 4_294_967_294
+/// Below this many keys, repeats are found by comparing every pair.
+priv const SMALL_OBJECT: u64 = 16
+
+/// Where one key lies in a buffer.
+@derive(Copy)
+priv struct KeySpan {
+    priv off: u64
+    priv len: u64
+}
+
+/// Fills `order` with the field positions to write and returns true, or returns false when
+/// document order is already JavaScript's.
+priv fn js_order(text: [u8], spans: [KeySpan], mut order: Vec<u64>) -> bool {
+    let indexed = false
+    for span in spans {
+        if array_index(key_of(text, span)) is .Some(_) { indexed = true }
+    }
+    if !indexed && !has_repeat(text, spans) { return false }
+    // Sort positions by key so that the copies of one key are neighbours, oldest first.
+    let by_key: Vec<u64> = Vec.with_capacity<u64>(spans.len())
+    for i in 0..spans.len() {
+        by_key.push(i)
+    }
+    by_key.sort_by { a, b => compare_keys(key_of(text, spans[a]), key_of(text, spans[b]), a, b) }
+    // (rank, position of the value): index keys rank by number, others after them by position.
+    let ranked: Vec<(u64, u64)> = []
+    let run: u64 = 0
+    for i in 0..by_key.len() {
+        let key = key_of(text, spans[by_key[i]])
+        if i + 1 < by_key.len() && std.bytes.eq(key, key_of(text, spans[by_key[i + 1]])) { continue }
+        let rank = array_index(key) ?? (INDEX_MAX + 1 + by_key[run])
+        ranked.push((rank, by_key[i]))
+        run = i + 1
+    }
+    ranked.sort_by { a, b => a.0.cmp(b.0) }
+    for entry in ranked {
+        order.push(entry.1)
+    }
+    true
+}
+
+priv fn key_of(text: [u8], span: KeySpan) -> [u8] {
+    text[span.off..span.off + span.len]
+}
+
+/// The number a canonical array-index key spells (`"7"`, not `"07"`).
+priv fn array_index(key: [u8]) -> Option<u64> {
+    if key.is_empty() || key.len() > 10 || (key.len() > 1 && key[0] == '0') { return .None }
+    let n: u64 = 0
+    for b in key {
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    if n <= INDEX_MAX { .Some(n) } else { .None }
+}
+
+priv fn compare_keys(a: [u8], b: [u8], at_a: u64, at_b: u64) -> Ordering {
+    let shared = std.num.min(a.len(), b.len())
+    for i in 0..shared {
+        if a[i] != b[i] { return a[i].cmp(b[i]) }
+    }
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    at_a.cmp(at_b)
+}
+
+/// Whether two keys are equal. Hashes are compared first, so hostile documents cost
+/// `O(n log n)` unless they collide on purpose.
+priv fn has_repeat(text: [u8], spans: [KeySpan]) -> bool {
+    if spans.len() < SMALL_OBJECT {
+        for i in 1..spans.len() {
+            for j in 0..i {
+                if spans[i].len == spans[j].len && std.bytes.eq(key_of(text, spans[i]), key_of(text, spans[j])) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    let hashes: Vec<u64> = Vec.with_capacity<u64>(spans.len())
+    for span in spans {
+        hashes.push(hash_key(key_of(text, span)))
+    }
+    hashes.sort()
+    for i in 1..hashes.len() {
+        // A collision only sends us down the exact, slower path.
+        if hashes[i] == hashes[i - 1] { return true }
+    }
+    false
+}
+
+/// FNV-1a.
+@overflow(wrap)
+priv fn hash_key(key: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for b in key {
+        h = (h ^ b.to_u64()) * 0x0000_0100_0000_01b3
+    }
+    h
+}

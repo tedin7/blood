@@ -1,0 +1,204 @@
+/// IEEE 754-2008 decimal128 (binary integer significand) to and from text.
+namespace bson
+
+priv const EXPONENT_BIAS: i64 = 6176
+priv const EXPONENT_MIN: i64 = -6176
+priv const EXPONENT_MAX: i64 = 6111
+priv const DIGITS_MAX: u64 = 34
+
+/// The canonical text: `"1.5"`, `"1E+3"`, `"-Infinity"`, `"NaN"`.
+pub fn Decimal128.to_str(d: Decimal128) -> str {
+    let low = std.bytes.load_u64_le(d.raw, 0)
+    let high = std.bytes.load_u64_le(d.raw, 8)
+    let sign: str = if (high >> 63) != 0 { "-" } else { "" }
+    let combination = (high >> 58) & 0x1f
+    if combination == 31 { return "NaN" }
+    if combination == 30 { return "${sign}Infinity" }
+    // With the two top combination bits set the significand would exceed 34 digits, which the
+    // standard reads as zero.
+    let big = (combination >> 3) == 3
+    let shift: u64 = if big { 47 } else { 49 }
+    let exponent = ((high >> shift) & 0x3fff).to_i64() - EXPONENT_BIAS
+    let digits: str = if big { "0" } else { digits_of(high & 0x1_ffff_ffff_ffff, low) }
+    if digits.len() > DIGITS_MAX { return layout(sign, "0", exponent) }
+    layout(sign, digits, exponent)
+}
+
+/// The decimal digits of the 128-bit number `high:low`.
+priv fn digits_of(high: u64, low: u64) -> str {
+    let limbs: [u64; 4] = [high >> 32, high & 0xffff_ffff, low >> 32, low & 0xffff_ffff]
+    let reversed: Vec<u8> = []
+    loop {
+        let rest: u64 = 0
+        let any = false
+        for i in 0..4 {
+            let part = (rest << 32) | limbs[i]
+            limbs[i] = part / 10
+            rest = part % 10
+            any = any || limbs[i] != 0
+        }
+        reversed.push('0' + rest.to_u8())
+        if !any { break }
+    }
+    reversed.reverse()
+    std.text.from_utf8_lossy(reversed)
+}
+
+priv fn layout(sign: str, digits: str, exponent: i64) -> str {
+    let count = digits.len().to_i64()
+    let adjusted = exponent + count - 1
+    let out: str = ""
+    out.push(sign)
+    if exponent <= 0 && adjusted >= -6 {
+        let point = count + exponent
+        if exponent == 0 {
+            out.push(digits)
+        } else if point > 0 {
+            out.push(digits[0..point.to_u64()])
+            out.push(".")
+            out.push(digits[point.to_u64()..])
+        } else {
+            out.push("0.")
+            for _ in 0..(-point).to_u64() {
+                out.push("0")
+            }
+            out.push(digits)
+        }
+        return out
+    }
+    out.push(digits[0..1])
+    if count > 1 {
+        out.push(".")
+        out.push(digits[1..])
+    }
+    out.push(if adjusted < 0 { "E" } else { "E+" })
+    out.push_i64(adjusted)
+    out
+}
+
+/// A number being read: its significant digits and power of ten.
+priv struct Parsed {
+    priv digits: Vec<u8>
+    priv exponent: i64
+}
+
+/// Reads decimal text without rounding: a value that does not fit decimal128 exactly fails.
+pub fn Decimal128.parse(text: str) -> Decimal128 fails { Error } {
+    let negative = text.starts_with("-")
+    let start: u64 = if negative || text.starts_with("+") { 1 } else { 0 }
+    let bytes: [u8] = text
+    let body = bytes[start..]
+    if is_word(body, "infinity") || is_word(body, "inf") { return special(negative, 0x78) }
+    if is_word(body, "nan") { return special(negative, 0x7c) }
+    let number = fit(scan(body)?)?
+    pack(negative, number)
+}
+
+priv fn is_word(text: [u8], word: str) -> bool {
+    if text.len() != word.len() { return false }
+    for i in 0..text.len() {
+        if (text[i] | 0x20) != word.byte(i) { return false }
+    }
+    true
+}
+
+priv fn special(negative: bool, top: u8) -> Decimal128 {
+    let raw: [u8; 16] = [0; 16]
+    raw[15] = if negative { top | 0x80 } else { top }
+    Decimal128 { raw }
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn bad_decimal(at: u64) -> Error {
+    Error { kind: .BadValue, at }
+}
+
+priv fn scan(text: [u8]) -> Parsed fails { Error } {
+    let digits: Vec<u8> = []
+    let at: u64 = 0
+    let seen: u64 = 0
+    let after_point: i64 = 0
+    let point = false
+    while at < text.len() && (is_digit(text[at]) || (text[at] == '.' && !point)) {
+        if text[at] == '.' {
+            point = true
+        } else {
+            seen += 1
+            if point { after_point += 1 }
+            if !digits.is_empty() || text[at] != '0' { digits.push(text[at] - '0') }
+        }
+        at += 1
+    }
+    if seen == 0 { fail bad_decimal(at) }
+    let exponent = scan_exponent(text, at)?
+    Parsed { digits, exponent: exponent - after_point }
+}
+
+/// The `E±n` suffix starting at `from`, or 0 when the text ends there.
+priv fn scan_exponent(text: [u8], from: u64) -> i64 fails { Error } {
+    if from == text.len() { return 0 }
+    if (text[from] | 0x20) != 'e' { fail bad_decimal(from) }
+    let at = from + 1
+    let negative = at < text.len() && text[at] == '-'
+    if at < text.len() && (text[at] == '-' || text[at] == '+') { at += 1 }
+    if at == text.len() { fail bad_decimal(at) }
+    let value: i64 = 0
+    for i in at..text.len() {
+        if !is_digit(text[i]) { fail bad_decimal(i) }
+        // Far past every legal exponent, so clamping here cannot change the verdict.
+        if value < 1_000_000_000_000 { value = value * 10 + (text[i] - '0').to_i64() }
+    }
+    if negative { -value } else { value }
+}
+
+/// Moves digits between the significand and the exponent until both are in range.
+priv fn fit(move number: Parsed) -> Parsed fails { Error } {
+    let Parsed { digits, exponent } = move number
+    if digits.is_empty() {
+        return Parsed { digits, exponent: std.num.clamp(exponent, EXPONENT_MIN, EXPONENT_MAX) }
+    }
+    while (digits.len() > DIGITS_MAX || exponent < EXPONENT_MIN) && ends_in_zero(digits) {
+        digits.truncate(digits.len() - 1)
+        exponent += 1
+    }
+    while exponent > EXPONENT_MAX && digits.len() < DIGITS_MAX {
+        digits.push(0)
+        exponent -= 1
+    }
+    if digits.len() > DIGITS_MAX || exponent < EXPONENT_MIN || exponent > EXPONENT_MAX {
+        fail bad_decimal(0)
+    }
+    Parsed { digits, exponent }
+}
+
+priv fn ends_in_zero(digits: [u8]) -> bool {
+    !digits.is_empty() && digits[digits.len() - 1] == 0
+}
+
+priv fn pack(negative: bool, number: Parsed) -> Decimal128 {
+    let limbs: [u64; 4] = [0; 4]
+    for digit in number.digits {
+        let carry = digit.to_u64()
+        let i: u64 = 4
+        while i > 0 {
+            i -= 1
+            let part = limbs[i] * 10 + carry
+            limbs[i] = part & 0xffff_ffff
+            carry = part >> 32
+        }
+    }
+    let low = (limbs[2] << 32) | limbs[3]
+    let biased = (number.exponent + EXPONENT_BIAS).to_u64()
+    let sign: u64 = if negative { 1 } else { 0 }
+    let high = (sign << 63) | (biased << 49) | (limbs[0] << 32) | limbs[1]
+    let raw: [u8; 16] = [0; 16]
+    for i in 0..8 {
+        let shift: u64 = i * 8
+        raw[i] = (low >> shift).to_u8()
+        raw[i + 8] = (high >> shift).to_u8()
+    }
+    Decimal128 { raw }
+}

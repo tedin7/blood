@@ -1,0 +1,148 @@
+/// The three JSON spellings and the parser.
+namespace bson
+
+// The same document as `SAMPLE`, as the MongoDB Node.js driver and `JSON.stringify` print it
+// (except `l`, past 2^53, where the driver returns a `Long` object).
+priv const SAMPLE_SIMPLE: str = "{\"d\":1.5,\"s\":\"hi é\",\"doc\":{\"a\":1},\"arr\":[1,\"two\"],\"bin\":\"AQID\",\"old\":\"/w==\",\"oid\":\"507f1f77bcf86cd799439011\",\"t\":true,\"when\":\"2020-01-02T03:04:05.678Z\",\"nil\":null,\"re\":{},\"js\":{\"code\":\"f()\"},\"i\":-5,\"ts\":{\"$$timestamp\":\"30064771081\"},\"l\":9007199254740993,\"dec\":{\"$$numberDecimal\":\"1.5\"},\"min\":{},\"max\":{}}"
+
+// Numbers, key order, dates, a UUID and string escapes, encoded and printed by that driver.
+priv const TRICKY: str = "030100000932000000000000000000043130007b0000000130009a9999999999b93f013100555555555555d53f01320050efe2d6e41a4b4401330048afbc9af2d77abe01340000008054346f9d410135000100000000000000013600ffffffffffffef7f103700640000000138000000000000000080013900000000000000f87f01313000000000000000f07f00107a000100000009303100ffffffffffffffff057575696400100000000400112233445566778899aabbccddeeff0263746c0016000000610008090a0c0d1f7fe280a8225c2fc3a9f09f988000096661720000dc1fd277e60000096f6c6400ff734a396ec7ffff096f757400000000000000000000"
+priv const TRICKY_SIMPLE: str = "{\"2\":\"1970-01-01T00:00:00.000Z\",\"10\":[0.1,0.3333333333333333,1e+21,-1e-7,123456789.125,5e-324,1.7976931348623157e+308,100,0,null,null],\"z\":1,\"01\":\"1969-12-31T23:59:59.999Z\",\"uuid\":\"00112233-4455-6677-8899-aabbccddeeff\",\"ctl\":\"a\\u0000\\b\\t\\n\\f\\r\\u001f\u{7f}\u{2028}\\\"\\\\/é😀\",\"far\":\"+010000-01-01T00:00:00.000Z\",\"old\":\"-000002-12-31T23:59:59.999Z\",\"out\":\"1970-01-01T00:00:00.000Z\"}"
+
+priv fn from_hex(hex: str) -> Doc {
+    let bytes = unhex(hex)
+    decode(bytes) ?? Doc.new()
+}
+
+test "the simple form matches JSON.stringify over the Node driver's values" {
+    assert from_hex(SAMPLE).to_json(.Simple) == SAMPLE_SIMPLE
+    assert from_hex(TRICKY).to_json(.Simple) == TRICKY_SIMPLE
+}
+
+test "encoded bytes print the same text as the decoded document in every form" {
+    let bytes = unhex(SAMPLE)
+    let raw = RawDoc.new(bytes)?
+    let d = sample()
+    assert raw.to_json(.Simple)? == d.to_json(.Simple)
+    assert raw.to_json(.Relaxed)? == d.to_json(.Relaxed)
+    assert raw.to_json(.Canonical)? == d.to_json(.Canonical)
+}
+
+test "canonical Extended JSON keeps every type through a round trip" {
+    let d = sample()
+    assert (parse_json(d.to_json(.Canonical)) ?? Doc.new()) == d
+}
+
+test "relaxed Extended JSON writes plain numbers and ISO dates" {
+    let d = Doc.new()
+        .with_field("i", .Int64(5))
+        .with_field("f", .Double(1.0))
+        .with_field("e", .Double(-1.2345e-18))
+        .with_field("n", .Double(std.f64.from_bits(0x7ff8_0000_0000_0000)))
+        .with_field("d", .DateTime(1_000))
+        .with_field("p", .DateTime(-1))
+    assert d.to_json(.Relaxed) == r#"{"i":5,"f":1.0,"e":-1.2345E-18,"n":{"$numberDouble":"NaN"},"d":{"$date":"1970-01-01T00:00:01Z"},"p":{"$date":{"$numberLong":"-1"}}}"#
+}
+
+test "keeps a repeated key once, with its last value, in the simple form only" {
+    let d = Doc.new().with_field("a", .Int32(1)).with_field("b", .Int32(2)).with_field("a", .Int32(3))
+    assert d.to_json(.Simple) == r#"{"a":3,"b":2}"#
+    assert d.to_json(.Relaxed) == r#"{"a":1,"b":2,"a":3}"#
+}
+
+test "orders many keys and repeats as JavaScript does" {
+    let d = Doc.new()
+    let expected: str = "{\"0\":0"
+    for i in 1..40 {
+        let key: str = ""
+        key.push_u64(i)
+        d.push(move key, .Int32(i.to_i32()))
+    }
+    d.push("0", .Int32(0))
+    d.push("x", .Int32(1))
+    d.push("x", .Int32(2))
+    for i in 1..40 {
+        expected.push(",\"$i\":$i")
+    }
+    expected.push(",\"x\":2}")
+    assert d.to_json(.Simple) == expected
+}
+
+test "plain JSON numbers take the smallest type that holds them" {
+    let d = parse_json(r#"{"a":1,"b":3000000000,"c":1.5,"d":1e3,"e":18446744073709551616}"#) ?? Doc.new()
+    assert d.get_view("a") is .Some(.Int32(1))
+    assert d.get_view("b") is .Some(.Int64(3_000_000_000))
+    assert d.get_f64("c") == .Some(1.5)
+    assert d.get_view("d") is .Some(.Double(x)) && x == 1000.0
+    assert d.get_view("e") is .Some(.Double(y)) && y == 18446744073709551616.0
+}
+
+test "reads relaxed dates, UUIDs and query operators" {
+    let d = parse_json(r#"{"d":{"$date":"2020-01-02T03:04:05.678+01:30"},"u":{"$uuid":"00112233-4455-6677-8899-aabbccddeeff"},"q":{"$gte":5,"$regex":"a","$options":"i"}}"#) ?? Doc.new()
+    assert d.get_datetime("d") == .Some(1_577_928_845_678)
+    assert d.get_view("u") is .Some(.Binary(b)) && b.subtype == 4 && b.data.len() == 16
+    assert d.get_path("q.$$gte") is .Some(.Int32(5))
+    assert d.get_path("q.$$regex") is .Some(.String("a"))
+}
+
+/// How the parser refuses `text`, or `.None` when it accepts it.
+priv fn json_refusal(text: str) -> Option<Error.Kind> {
+    try {
+        let _ = parse_json(text)?
+        .None
+    } catch {
+        Error { kind, .. } => .Some(kind),
+    }
+}
+
+test "refuses malformed JSON and malformed wrappers" {
+    assert json_refusal("{") == .Some(.BadJson)
+    assert json_refusal("[1]") == .Some(.BadJson)
+    assert json_refusal(r#"{"a":{"$oid":"12"}}"#) == .Some(.BadLength)
+    assert json_refusal(r#"{"a":{"$numberInt":"2147483648"}}"#) == .Some(.BadJson)
+    assert json_refusal(r#"{"a":{"$numberLong":"1","x":2}}"#) == .Some(.BadJson)
+    assert json_refusal(r#"{"a":{"$date":"2020-13-01T00:00:00Z"}}"#) == .Some(.BadJson)
+    assert json_refusal(r#"{"a":{"$binary":{"base64":"!","subType":"00"}}}"#) == .Some(.BadJson)
+    assert json_refusal(r#"{"a":{"$minKey":2}}"#) == .Some(.BadJson)
+    assert json_refusal(r#"{"a\u0000":1}"#) == .Some(.BadKey)
+    assert json_refusal(r#"{"a":{"$code":"f","$scope":{}}}"#) == .Some(.Unsupported)
+}
+
+test "refuses JSON nested past the document depth limit" {
+    let text: str = ""
+    for _ in 0..MAX_DEPTH {
+        text.push(r#"{"a":"#)
+    }
+    text.push("{}")
+    for _ in 0..MAX_DEPTH {
+        text.push("}")
+    }
+    assert json_refusal(text) == .Some(.TooDeep)
+}
+
+test "decimal128 text is exact and canonical" {
+    assert decimal("1.5") == "1.5"
+    assert decimal("-0.00") == "-0.00"
+    assert decimal("1000E3") == "1.000E+6"
+    assert decimal("0.000000001") == "1E-9"
+    assert decimal("9999999999999999999999999999999999E6111") == "9.999999999999999999999999999999999E+6144"
+    assert decimal("1E6112") == "1.0E+6112"
+    assert decimal("10E-6177") == "1E-6176"
+    assert decimal("-inf") == "-Infinity"
+    assert decimal("nan") == "NaN"
+}
+
+priv fn decimal(text: str) -> str {
+    try { Decimal128.parse(text)?.to_str() } catch {
+        Error { .. } => "refused",
+    }
+}
+
+test "decimal128 refuses what it cannot hold exactly" {
+    assert decimal("12345678901234567890123456789012345") == "refused"
+    assert decimal("1E6145") == "refused"
+    assert decimal("1E-6177") == "refused"
+    assert decimal("1.2.3") == "refused"
+    assert decimal(".") == "refused"
+    assert decimal("1e") == "refused"
+}

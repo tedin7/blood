@@ -1,12 +1,261 @@
 /// JSON text to BSON values: plain JSON and Extended JSON v2 (relaxed or canonical).
+///
+/// Plain numbers follow the Extended JSON rule: with a fraction or exponent they are doubles,
+/// otherwise `Int32`, `Int64` or (past the int64 range) a double. Strings stay strings; only the
+/// `$`-wrappers make other types.
 namespace bson
 
-/// Parses a JSON object into a document.
+/// Canonical Extended JSON can be a few times longer than the document it spells.
+priv const TEXT_MAX: u64 = 4 * MAX_BYTES
+
+/// Parses a JSON object into a document. The top object is always a document, never a wrapper.
 pub fn parse_json(text: str) -> Doc fails { Error } {
-    fail Error { kind: .Unsupported }
+    let .Object { keys, values } = read_json(text)? else { fail bad_json() }
+    object_doc(keys, values, 1)?
 }
 
 /// Parses any JSON value.
 pub fn parse_json_value(text: str) -> Value fails { Error } {
-    fail Error { kind: .Unsupported }
+    from_json_value(read_json(text)?)?
+}
+
+/// Converts an already parsed JSON value, reading Extended JSON wrappers.
+pub fn from_json_value(v: std.json.Value) -> Value fails { Error } {
+    value_from(v, 0)?
+}
+
+priv fn read_json(text: str) -> std.json.Value fails { Error } {
+    if text.len() > TEXT_MAX { fail Error { kind: .TooLarge } }
+    try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { at, .. } => fail Error { kind: .BadJson, at },
+    }
+}
+
+priv fn bad_json() -> Error {
+    Error { kind: .BadJson }
+}
+
+/// `depth` is that of the container holding `v`.
+priv fn value_from(v: std.json.Value, depth: u64) -> Value fails { Error } {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool(value),
+        .Number { value } => number_from(value.text)?,
+        .Str { value } => .String(value.clone()),
+        .List { items } => .Array(array_from(items, depth + 1)?),
+        .Object { keys, values } => {
+            if wrapper_of(keys) is .Some(at) {
+                wrapped(keys, values, at, depth)?
+            } else {
+                .Document(object_doc(keys, values, depth + 1)?)
+            }
+        },
+    }
+}
+
+priv fn array_from(items: buf<std.json.Value>, depth: u64) -> Vec<Value> fails { Error } {
+    if depth > MAX_DEPTH { fail Error { kind: .TooDeep } }
+    let out: Vec<Value> = Vec.with_capacity<Value>(items.len())
+    for i in 0..items.len() {
+        out.push(value_from(items[i], depth)?)
+    }
+    out
+}
+
+priv fn object_doc(keys: buf<str>, values: buf<std.json.Value>, depth: u64) -> Doc fails { Error } {
+    if depth > MAX_DEPTH { fail Error { kind: .TooDeep } }
+    let out = Doc.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        if keys[i].contains("\0") { fail Error { kind: .BadKey } }
+        out.push(keys[i].clone(), value_from(values[i], depth)?)
+    }
+    out
+}
+
+priv fn number_from(text: str) -> Value fails { Error } {
+    let bytes: [u8] = text
+    let integer = !(text.contains(".") || text.contains("e") || text.contains("E"))
+    if integer {
+        let parsed: Option<i64> = try std.num.parse_i64_bytes(bytes)
+        if parsed is .Some(n) { return smallest_integer(n) }
+    }
+    .Double(double_from(text)?)
+}
+
+priv fn smallest_integer(n: i64) -> Value {
+    if n >= std.i32.MIN.to_i64() && n <= std.i32.MAX.to_i64() { .Int32(n.to_i32()) } else { .Int64(n) }
+}
+
+priv fn double_from(text: str) -> f64 fails { Error } {
+    try { std.num.parse_f64(text)? } catch {
+        std.Malformed { at } => fail Error { kind: .BadJson, at },
+    }
+}
+
+/// The position of the first key that marks an Extended JSON wrapper.
+priv fn wrapper_of(keys: buf<str>) -> Option<u64> {
+    for i in 0..keys.len() {
+        if is_wrapper_key(keys[i]) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_wrapper_key(key: str) -> bool {
+    if !key.starts_with("$$") { return false }
+    match key {
+        "$$oid" | "$$symbol" | "$$numberInt" | "$$numberLong" | "$$numberDouble" => true,
+        "$$numberDecimal" | "$$binary" | "$$uuid" | "$$code" | "$$scope" | "$$timestamp" => true,
+        "$$regularExpression" | "$$dbPointer" | "$$date" | "$$minKey" | "$$maxKey" | "$$undefined" => true,
+        _ => false,
+    }
+}
+
+/// An object that names a wrapper must be exactly that wrapper.
+priv fn wrapped(keys: buf<str>, values: buf<std.json.Value>, at: u64, depth: u64) -> Value fails { Error } {
+    let key: str = keys[at].clone()
+    if key == "$$code" || key == "$$scope" { return code_from(keys, values)? }
+    if keys.len() != 1 { fail bad_json() }
+    match key {
+        "$$oid" => .ObjectId(ObjectId.parse(text_of(values[0])?)?),
+        "$$symbol" => .String(text_of(values[0])?.to_owned()),
+        "$$numberInt" => int32_from(text_of(values[0])?)?,
+        "$$numberLong" => .Int64(int64_from(text_of(values[0])?)?),
+        "$$numberDouble" => .Double(named_double(text_of(values[0])?)?),
+        "$$numberDecimal" => .Decimal128(Decimal128.parse(text_of(values[0])?)?),
+        "$$binary" => binary_from(values[0])?,
+        "$$uuid" => uuid_from(text_of(values[0])?)?,
+        "$$timestamp" => timestamp_from(values[0])?,
+        "$$regularExpression" => regex_from(values[0])?,
+        "$$dbPointer" => db_pointer_from(values[0], depth)?,
+        "$$date" => .DateTime(date_from(values[0])?),
+        "$$minKey" => { expect_one(values[0])?; .MinKey },
+        "$$maxKey" => { expect_one(values[0])?; .MaxKey },
+        _ => {
+            if !(values[0] is .Bool { value: true }) { fail bad_json() }
+            .Null
+        },
+    }
+}
+
+priv fn code_from(keys: buf<str>, values: buf<std.json.Value>) -> Value fails { Error } {
+    if keys.len() == 1 && keys[0] == "$$code" { return .JavaScript(text_of(values[0])?.to_owned()) }
+    // Code with scope is valid Extended JSON that the owned tree does not hold.
+    let has_scope = keys.len() == 2 && (keys[0] == "$$scope" || keys[1] == "$$scope")
+    let has_code = keys.len() == 2 && (keys[0] == "$$code" || keys[1] == "$$code")
+    if has_scope && has_code { fail Error { kind: .Unsupported } }
+    fail bad_json()
+}
+
+priv fn text_of(v: std.json.Value) -> view str fails { Error } {
+    let .Str { value } = v else { fail bad_json() }
+    value
+}
+
+/// The two members of a wrapper's inner object, by name in either order.
+priv fn pair_of(v: std.json.Value, first: str, second: str) -> (view std.json.Value, view std.json.Value) fails { Error } {
+    let .Object { keys, values } = v else { fail bad_json() }
+    if keys.len() != 2 { fail bad_json() }
+    if keys[0] == first && keys[1] == second { return (values[0], values[1]) }
+    if keys[0] == second && keys[1] == first { return (values[1], values[0]) }
+    fail bad_json()
+}
+
+priv fn int64_from(text: str) -> i64 fails { Error } {
+    let parsed: Option<i64> = try std.num.parse_i64_bytes(std.bytes.of_str(text).view_of())
+    let .Some(n) = parsed else { fail bad_json() }
+    n
+}
+
+priv fn int32_from(text: str) -> Value fails { Error } {
+    let n = int64_from(text)?
+    if n < std.i32.MIN.to_i64() || n > std.i32.MAX.to_i64() { fail bad_json() }
+    .Int32(n.to_i32())
+}
+
+priv fn named_double(text: str) -> f64 fails { Error } {
+    if text == "NaN" { return std.f64.from_bits(0x7ff8_0000_0000_0000) }
+    if text == "Infinity" { return std.f64.from_bits(0x7ff0_0000_0000_0000) }
+    if text == "-Infinity" { return std.f64.from_bits(0xfff0_0000_0000_0000) }
+    double_from(text)?
+}
+
+priv fn binary_from(v: std.json.Value) -> Value fails { Error } {
+    let (base64, sub_type) = pair_of(v, "base64", "subType")?
+    let hex: str = text_of(sub_type)?.to_owned()
+    if hex.len() < 1 || hex.len() > 2 { fail bad_json() }
+    let subtype: u8 = 0
+    for i in 0..hex.len() {
+        let .Some(nibble) = std.enc.hex_nibble(hex.byte(i)) else { fail bad_json() }
+        subtype = (subtype << 4) | nibble
+    }
+    let encoded: str = text_of(base64)?.to_owned()
+    let data = try { std.enc.base64_decode_vec(std.bytes.of_str(encoded).view_of(), .Standard)? } catch {
+        std.Malformed { at } => fail Error { kind: .BadJson, at },
+    }
+    .Binary(Binary { subtype, data })
+}
+
+/// `8-4-4-4-12` hex digits, stored as binary subtype 4.
+priv fn uuid_from(text: str) -> Value fails { Error } {
+    if text.len() != 36 { fail bad_json() }
+    let data: Vec<u8> = []
+    let high: Option<u8> = .None
+    for i in 0..36 {
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash {
+            if text.byte(i) != '-' { fail bad_json() }
+            continue
+        }
+        let .Some(nibble) = std.enc.hex_nibble(text.byte(i)) else { fail bad_json() }
+        if high is .Some(h) {
+            data.push((h << 4) | nibble)
+            high = .None
+        } else {
+            high = .Some(nibble)
+        }
+    }
+    .Binary(Binary { subtype: 4, data })
+}
+
+priv fn uint32_from(v: std.json.Value) -> u32 fails { Error } {
+    let .Number { value } = v else { fail bad_json() }
+    let n = int64_from(value.text)?
+    if n < 0 || n > std.u32.MAX.to_i64() { fail bad_json() }
+    n.to_u32()
+}
+
+priv fn timestamp_from(v: std.json.Value) -> Value fails { Error } {
+    let (t, i) = pair_of(v, "t", "i")?
+    .Timestamp(Timestamp { time: uint32_from(t)?, increment: uint32_from(i)? })
+}
+
+priv fn regex_from(v: std.json.Value) -> Value fails { Error } {
+    let (pattern, options) = pair_of(v, "pattern", "options")?
+    let regex = Regex {
+        pattern: text_of(pattern)?.to_owned(),
+        options: sorted_options(text_of(options)?),
+    }
+    if regex.pattern.contains("\0") || regex.options.contains("\0") { fail Error { kind: .BadKey } }
+    .Regex(regex)
+}
+
+priv fn db_pointer_from(v: std.json.Value, depth: u64) -> Value fails { Error } {
+    let (target, id) = pair_of(v, "$$ref", "$$id")?
+    let pointed = value_from(id, depth)?
+    if !(pointed is .ObjectId(_)) { fail bad_json() }
+    let name: str = text_of(target)?.to_owned()
+    .Document(Doc.new().with_field("$$ref", .String(name)).with_field("$$id", move pointed))
+}
+
+priv fn expect_one(v: std.json.Value) fails { Error } {
+    let .Number { value } = v else { fail bad_json() }
+    if value.text != "1" { fail bad_json() }
+}
+
+/// `$$date` holds ISO 8601 text (relaxed) or `{"$$numberLong": "ms"}` (canonical).
+priv fn date_from(v: std.json.Value) -> i64 fails { Error } {
+    if v is .Str { value } { return parse_iso(value)? }
+    let .Object { keys, values } = v else { fail bad_json() }
+    if keys.len() != 1 || keys[0] != "$$numberLong" { fail bad_json() }
+    int64_from(text_of(values[0])?)?
 }

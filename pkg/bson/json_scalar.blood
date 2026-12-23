@@ -1,0 +1,327 @@
+/// The JSON spelling of each scalar in the three forms.
+namespace bson
+
+/// JavaScript dates stop 100 million days from the epoch.
+priv const JS_DATE_LIMIT: i64 = 8_640_000_000_000_000
+/// The last millisecond of year 9999, the end of the relaxed ISO 8601 range.
+priv const ISO_LIMIT: i64 = 253_402_300_799_999
+priv const DAY_MILLIS: i64 = 86_400_000
+
+priv fn put_text(mut out: std.bytes.Bytes, text: [u8]) {
+    std.json.push_str_bytes(mut out, text)
+}
+
+/// `{"key":"text"}`, the shape of most Extended JSON wrappers.
+priv fn put_wrapped(mut out: std.bytes.Bytes, key: str, text: [u8]) {
+    out.push_str("{\"")
+    out.push_str(key)
+    out.push_str("\":")
+    put_text(mut out, text)
+    out.push_byte('}')
+}
+
+/// The shortest digits that read back as a finite non-zero `x`, and the power of ten `point`
+/// such that `|x| = 0.d1d2...dk * 10^point`.
+priv struct Shortest {
+    priv digits: [u8; 24]
+    priv len: u64
+    priv point: i64
+}
+
+priv fn shortest(x: f64) -> Shortest {
+    let text: [u8; 32] = [0; 32]
+    let end: u64 = 0
+    std.json.put_f64(mut text, mut end, x)
+    let digits: [u8; 24] = [0; 24]
+    let len: u64 = 0
+    let point: i64 = 0
+    let fraction = false
+    let at: u64 = if text[0] == '-' { 1 } else { 0 }
+    while at < end && text[at] != 'e' {
+        if text[at] == '.' {
+            fraction = true
+        } else if len == 0 && text[at] == '0' {
+            // Leading zeros of "0.000123" only move the point.
+            if fraction { point -= 1 }
+        } else {
+            digits[len] = text[at]
+            len += 1
+            if !fraction { point += 1 }
+        }
+        at += 1
+    }
+    while len > 0 && digits[len - 1] == '0' {
+        len -= 1
+    }
+    Shortest { digits, len, point: point + exponent_of(text[at..end]) }
+}
+
+/// The value of an `e-7` / `e+16` suffix, 0 when empty.
+priv fn exponent_of(suffix: [u8]) -> i64 {
+    let value: i64 = 0
+    let negative = false
+    for i in 1..suffix.len() {
+        if suffix[i] == '-' {
+            negative = true
+        } else if suffix[i] != '+' {
+            value = value * 10 + (suffix[i] - '0').to_i64()
+        }
+    }
+    if negative { -value } else { value }
+}
+
+priv fn put_zeros(mut out: std.bytes.Bytes, n: i64) {
+    for _ in 0..n {
+        out.push_byte('0')
+    }
+}
+
+/// Positional notation, with a point only where digits follow it.
+priv fn put_plain(mut out: std.bytes.Bytes, s: Shortest) {
+    let len = s.len.to_i64()
+    if s.point <= 0 {
+        out.push_str("0.")
+        put_zeros(mut out, -s.point)
+        out.push_bytes(s.digits[0..s.len])
+    } else if s.point < len {
+        out.push_bytes(s.digits[0..s.point.to_u64()])
+        out.push_byte('.')
+        out.push_bytes(s.digits[s.point.to_u64()..s.len])
+    } else {
+        out.push_bytes(s.digits[0..s.len])
+        put_zeros(mut out, s.point - len)
+    }
+}
+
+priv fn put_scientific(mut out: std.bytes.Bytes, s: Shortest, marker: u8) {
+    out.push_byte(s.digits[0])
+    if s.len > 1 {
+        out.push_byte('.')
+        out.push_bytes(s.digits[1..s.len])
+    }
+    out.push_byte(marker)
+    if s.point >= 1 { out.push_byte('+') }
+    out.push_i64(s.point - 1)
+}
+
+/// ECMAScript `Number::toString`; non-finite values become `null` as in `JSON.stringify`.
+priv fn put_js_number(mut out: std.bytes.Bytes, x: f64) {
+    if !std.f64.is_finite(x) {
+        out.push_str("null")
+        return
+    }
+    // Whole numbers below 2^53 print as their integer (and -0 as 0).
+    if x > -9007199254740992.0 && x < 9007199254740992.0 && x.to_i64().to_f64() == x {
+        out.push_i64(x.to_i64())
+        return
+    }
+    if x < 0.0 { out.push_byte('-') }
+    let s = shortest(x)
+    if s.point > -6 && s.point <= 21 {
+        put_plain(mut out, s)
+    } else {
+        put_scientific(mut out, s, 'e')
+    }
+}
+
+/// The Extended JSON spelling of a finite double: always visibly a float (`1.0`, `1E+18`).
+priv fn put_float_text(mut out: std.bytes.Bytes, x: f64) {
+    if x == 0.0 {
+        out.push_str(if (x.to_bits() >> 63) != 0 { "-0.0" } else { "0.0" })
+        return
+    }
+    if x < 0.0 { out.push_byte('-') }
+    let s = shortest(x)
+    if s.point > -4 && s.point <= 16 {
+        put_plain(mut out, s)
+        if s.point >= s.len.to_i64() { out.push_str(".0") }
+    } else {
+        put_scientific(mut out, s, 'E')
+    }
+}
+
+priv fn put_double(mut out: std.bytes.Bytes, x: f64, form: JsonForm) {
+    if form == .Simple {
+        put_js_number(mut out, x)
+    } else if form == .Relaxed && std.f64.is_finite(x) {
+        put_float_text(mut out, x)
+    } else {
+        out.push_str("{\"$$numberDouble\":\"")
+        if std.f64.is_nan(x) {
+            out.push_str("NaN")
+        } else if std.f64.is_infinite(x) {
+            out.push_str(if x > 0.0 { "Infinity" } else { "-Infinity" })
+        } else {
+            put_float_text(mut out, x)
+        }
+        out.push_str("\"}")
+    }
+}
+
+/// An integer: a JSON number, except in canonical form where `wrapper` names its type.
+priv fn put_integer(mut out: std.bytes.Bytes, n: i64, wrapper: str, form: JsonForm) {
+    if form != .Canonical {
+        out.push_i64(n)
+        return
+    }
+    out.push_str("{\"")
+    out.push_str(wrapper)
+    out.push_str("\":\"")
+    out.push_i64(n)
+    out.push_str("\"}")
+}
+
+/// Appends `n` with at least `width` digits.
+priv fn put_padded(mut out: std.bytes.Bytes, n: i64, width: u64) {
+    let scale: i64 = 1
+    for _ in 1..width {
+        scale *= 10
+    }
+    while scale > 1 && n < scale {
+        out.push_byte('0')
+        scale /= 10
+    }
+    out.push_i64(n)
+}
+
+/// The proleptic Gregorian `(year, month, day)` of a day counted from 1970-01-01.
+priv fn civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097
+    let day_of_era = z - era * 146_097
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    let shifted = (5 * day_of_year + 2) / 153
+    let day = day_of_year - (153 * shifted + 2) / 5 + 1
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 }
+    let year = year_of_era + era * 400 + if month <= 2 { 1 } else { 0 }
+    (year, month, day)
+}
+
+/// `YYYY-MM-DDTHH:MM:SS[.mmm]Z`; years outside 0..9999 take a sign and six digits, as
+/// JavaScript writes them.
+priv fn put_iso(mut out: std.bytes.Bytes, millis: i64, always_fraction: bool) {
+    let days = millis / DAY_MILLIS
+    let rest = millis % DAY_MILLIS
+    if rest < 0 {
+        days -= 1
+        rest += DAY_MILLIS
+    }
+    let (year, month, day) = civil(days)
+    if year >= 0 && year <= 9999 {
+        put_padded(mut out, year, 4)
+    } else {
+        out.push_byte(if year < 0 { '-' } else { '+' })
+        put_padded(mut out, if year < 0 { -year } else { year }, 6)
+    }
+    out.push_byte('-')
+    put_padded(mut out, month, 2)
+    out.push_byte('-')
+    put_padded(mut out, day, 2)
+    out.push_byte('T')
+    put_padded(mut out, rest / 3_600_000, 2)
+    out.push_byte(':')
+    put_padded(mut out, rest / 60_000 % 60, 2)
+    out.push_byte(':')
+    put_padded(mut out, rest / 1000 % 60, 2)
+    if always_fraction || rest % 1000 != 0 {
+        out.push_byte('.')
+        put_padded(mut out, rest % 1000, 3)
+    }
+    out.push_byte('Z')
+}
+
+priv fn put_date(mut out: std.bytes.Bytes, millis: i64, form: JsonForm) {
+    if form == .Simple {
+        if millis < -JS_DATE_LIMIT || millis > JS_DATE_LIMIT {
+            out.push_str("null")
+            return
+        }
+        out.push_byte('"')
+        put_iso(mut out, millis, true)
+        out.push_byte('"')
+        return
+    }
+    out.push_str("{\"$$date\":")
+    if form == .Relaxed && millis >= 0 && millis <= ISO_LIMIT {
+        out.push_byte('"')
+        put_iso(mut out, millis, false)
+        out.push_byte('"')
+    } else {
+        put_integer(mut out, millis, "$$numberLong", .Canonical)
+    }
+    out.push_byte('}')
+}
+
+priv fn put_object_id(mut out: std.bytes.Bytes, id: ObjectId, form: JsonForm) {
+    if form != .Simple { out.push_str("{\"$$oid\":") }
+    out.push_byte('"')
+    push_hex(mut out, id.raw)
+    out.push_byte('"')
+    if form != .Simple { out.push_byte('}') }
+}
+
+/// The driver hands subtype 4 (UUID) out as dashed hex and other binary data as base64.
+priv fn put_binary_json(mut out: std.bytes.Bytes, subtype: u8, data: [u8], form: JsonForm) {
+    if form == .Simple && subtype == 4 && data.len() == 16 {
+        out.push_byte('"')
+        for i in 0..5 {
+            let ends: [u64; 6] = [0, 4, 6, 8, 10, 16]
+            if i > 0 { out.push_byte('-') }
+            push_hex(mut out, data[ends[i]..ends[i + 1]])
+        }
+        out.push_byte('"')
+        return
+    }
+    let text = std.enc.base64_str(data, .Standard)
+    if form == .Simple {
+        put_text(mut out, text)
+        return
+    }
+    out.push_str("{\"$$binary\":{\"base64\":")
+    put_text(mut out, text)
+    out.push_str(",\"subType\":\"")
+    push_hex(mut out, [subtype])
+    out.push_str("\"}}")
+}
+
+/// `JSON.stringify` sees nothing enumerable in a JavaScript `RegExp`.
+priv fn put_regex(mut out: std.bytes.Bytes, pattern: [u8], options: [u8], form: JsonForm) {
+    if form == .Simple {
+        out.push_str("{}")
+        return
+    }
+    out.push_str("{\"$$regularExpression\":{\"pattern\":")
+    put_text(mut out, pattern)
+    out.push_str(",\"options\":")
+    put_text(mut out, sorted_options(std.text.from_utf8_lossy(options)))
+    out.push_str("}}")
+}
+
+priv fn put_timestamp(mut out: std.bytes.Bytes, t: Timestamp, form: JsonForm) {
+    if form == .Simple {
+        out.push_str("{\"$$timestamp\":\"")
+        out.push_u64((t.time.to_u64() << 32) | t.increment.to_u64())
+        out.push_str("\"}")
+        return
+    }
+    out.push_str("{\"$$timestamp\":{\"t\":")
+    out.push_u64(t.time.to_u64())
+    out.push_str(",\"i\":")
+    out.push_u64(t.increment.to_u64())
+    out.push_str("}}")
+}
+
+priv fn put_code(mut out: std.bytes.Bytes, code: [u8], form: JsonForm) {
+    put_wrapped(mut out, if form == .Simple { "code" } else { "$$code" }, code)
+}
+
+priv fn put_min_max(mut out: std.bytes.Bytes, key: str, form: JsonForm) {
+    if form == .Simple {
+        out.push_str("{}")
+        return
+    }
+    out.push_str("{\"")
+    out.push_str(key)
+    out.push_str("\":1}")
+}

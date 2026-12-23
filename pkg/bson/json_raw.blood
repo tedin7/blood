@@ -1,0 +1,111 @@
+/// JSON text straight from encoded bytes, without building a `Doc`.
+namespace bson
+
+pub fn RawDoc.to_json(d: RawDoc, form: JsonForm) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(d.as_bytes().len())
+    d.write_json(form, mut out)?
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Appends the JSON text of the document to `out`. On failure `out` holds a partial text.
+pub fn RawDoc.write_json(d: RawDoc, form: JsonForm, mut out: std.bytes.Bytes) fails { Error } {
+    raw_object(d, form, mut out, 1)?
+}
+
+/// Appends an array (as returned by `RawValue.as_array`) as a JSON array.
+pub fn RawDoc.write_json_array(d: RawDoc, form: JsonForm, mut out: std.bytes.Bytes) fails { Error } {
+    raw_items(d, form, mut out, 1)?
+}
+
+priv fn raw_object(d: RawDoc, form: JsonForm, mut out: std.bytes.Bytes, depth: u64) fails { Error } {
+    if depth > MAX_DEPTH { fail Error { kind: .TooDeep } }
+    out.push_byte('{')
+    if form == .Simple {
+        raw_members_simple(d, mut out, depth)?
+    } else {
+        let it = d.iter()
+        let first = true
+        while it.next()? is .Some(element) {
+            put_member_name(mut out, element.key, first)
+            raw_item(element.value, form, mut out, depth)?
+            first = false
+        }
+    }
+    out.push_byte('}')
+}
+
+/// Members in JavaScript's order, leaving out `undefined` as `JSON.stringify` does.
+priv fn raw_members_simple(d: RawDoc, mut out: std.bytes.Bytes, depth: u64) fails { Error } {
+    let starts: Vec<u64> = []
+    let spans: Vec<KeySpan> = []
+    key_spans(d, mut starts, mut spans)?
+    let order: Vec<u64> = []
+    let reordered = js_order(d.as_bytes(), spans, mut order)
+    let count = if reordered { order.len() } else { starts.len() }
+    let first = true
+    for i in 0..count {
+        let at = if reordered { order[i] } else { i }
+        let .Some(element) = element_at(d, starts[at])? else { continue }
+        if element.value is .Undefined { continue }
+        put_member_name(mut out, element.key, first)
+        raw_item(element.value, .Simple, mut out, depth)?
+        first = false
+    }
+}
+
+priv fn raw_items(d: RawDoc, form: JsonForm, mut out: std.bytes.Bytes, depth: u64) fails { Error } {
+    if depth > MAX_DEPTH { fail Error { kind: .TooDeep } }
+    out.push_byte('[')
+    let it = d.iter()
+    let first = true
+    while it.next()? is .Some(element) {
+        if !first { out.push_byte(',') }
+        raw_item(element.value, form, mut out, depth)?
+        first = false
+    }
+    out.push_byte(']')
+}
+
+priv fn raw_item(v: RawValue, form: JsonForm, mut out: std.bytes.Bytes, depth: u64) fails { Error } {
+    match v {
+        .Double(x) => put_double(mut out, x, form),
+        .String(s) => put_text(mut out, s),
+        .Document(d) => raw_object(d, form, mut out, depth + 1)?,
+        .Array(d) => raw_items(d, form, mut out, depth + 1)?,
+        .Binary { subtype, data } => put_binary_json(mut out, subtype, data, form),
+        .ObjectId(id) => put_object_id(mut out, id, form),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .DateTime(ms) => put_date(mut out, ms, form),
+        .Null => out.push_str("null"),
+        .Regex { pattern, options } => put_regex(mut out, pattern, options, form),
+        .Int32(n) => put_integer(mut out, n.to_i64(), "$$numberInt", form),
+        .Timestamp(t) => put_timestamp(mut out, t, form),
+        .Int64(n) => put_integer(mut out, n, "$$numberLong", form),
+        .Decimal128(x) => put_wrapped(mut out, "$$numberDecimal", std.bytes.of_str(x.to_str())),
+        .JavaScript(s) => put_code(mut out, s, form),
+        .MinKey => put_min_max(mut out, "$$minKey", form),
+        .MaxKey => put_min_max(mut out, "$$maxKey", form),
+        .Undefined => out.push_str(if form == .Simple { "null" } else { "{\"$$undefined\":true}" }),
+        .Symbol(s) => if form == .Simple { put_text(mut out, s) } else { put_wrapped(mut out, "$$symbol", s) },
+        .DbPointer { namespace_name, id } => put_db_pointer(mut out, namespace_name, id, form),
+        .CodeWithScope { code, scope } => raw_code_with_scope(code, scope, form, mut out, depth + 1)?,
+    }
+}
+
+priv fn put_db_pointer(mut out: std.bytes.Bytes, namespace_name: [u8], id: ObjectId, form: JsonForm) {
+    if form != .Simple { out.push_str("{\"$$dbPointer\":") }
+    out.push_str("{\"$$ref\":")
+    put_text(mut out, namespace_name)
+    out.push_str(",\"$$id\":")
+    put_object_id(mut out, id, form)
+    out.push_byte('}')
+    if form != .Simple { out.push_byte('}') }
+}
+
+priv fn raw_code_with_scope(code: [u8], scope: RawDoc, form: JsonForm, mut out: std.bytes.Bytes, depth: u64) fails { Error } {
+    out.push_str(if form == .Simple { "{\"code\":" } else { "{\"$$code\":" })
+    put_text(mut out, code)
+    out.push_str(if form == .Simple { ",\"scope\":" } else { ",\"$$scope\":" })
+    raw_object(scope, form, mut out, depth)?
+    out.push_byte('}')
+}

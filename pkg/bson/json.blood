@@ -1,11 +1,13 @@
-/// BSON to JSON text.
+/// BSON to JSON text, from an owned tree.
 namespace bson
 
 /// Which JSON spelling to write.
 @derive(Copy, Eq, Show)
 pub enum JsonForm {
     /// What `JSON.stringify` gives for the values the MongoDB Node.js driver returns: ObjectIds
-    /// as hex strings, dates as ISO 8601 with milliseconds, all numbers as JavaScript numbers.
+    /// as hex strings, dates as ISO 8601 with milliseconds, numbers as JavaScript prints them,
+    /// and object keys in JavaScript's order. The one difference: `Int64` keeps all its digits
+    /// past 2^53, where the driver would return a `Long` object.
     Simple
     /// Extended JSON v2, relaxed mode.
     Relaxed
@@ -13,15 +15,96 @@ pub enum JsonForm {
     Canonical
 }
 
+/// A document nested past `MAX_DEPTH` is cut off with `null`.
 pub fn Doc.to_json(d: Doc, form: JsonForm) -> str {
-    ""
+    let out = std.bytes.Bytes.with_capacity(256)
+    d.write_json(form, mut out)
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 pub fn Value.to_json(v: Value, form: JsonForm) -> str {
-    ""
+    let out = std.bytes.Bytes.with_capacity(64)
+    v.write_json(form, mut out)
+    std.text.from_utf8_lossy(out.view_of())
 }
 
-/// JSON text straight from encoded bytes, without building a `Doc`.
-pub fn RawDoc.to_json(d: RawDoc, form: JsonForm) -> str fails { Error } {
-    fail Error { kind: .Unsupported }
+/// Appends the JSON text of `d` to `out`.
+pub fn Doc.write_json(d: Doc, form: JsonForm, mut out: std.bytes.Bytes) {
+    put_object(d, form, mut out, 1)
+}
+
+/// Appends the JSON text of `v` to `out`.
+pub fn Value.write_json(v: Value, form: JsonForm, mut out: std.bytes.Bytes) {
+    put_item(v, form, mut out, 0)
+}
+
+priv fn put_member_name(mut out: std.bytes.Bytes, key: [u8], first: bool) {
+    if !first { out.push_byte(',') }
+    put_text(mut out, key)
+    out.push_byte(':')
+}
+
+priv fn put_object(d: Doc, form: JsonForm, mut out: std.bytes.Bytes, depth: u64) {
+    if depth > MAX_DEPTH {
+        out.push_str("null")
+        return
+    }
+    out.push_byte('{')
+    let order: Vec<u64> = []
+    let reordered = form == .Simple && doc_order(d, mut order)
+    let count = if reordered { order.len() } else { d.fields.len() }
+    for i in 0..count {
+        let at = if reordered { order[i] } else { i }
+        put_member_name(mut out, d.fields[at].key, i == 0)
+        put_item(d.fields[at].value, form, mut out, depth)
+    }
+    out.push_byte('}')
+}
+
+/// Fills `order` when JavaScript would list the fields differently from the document.
+priv fn doc_order(d: Doc, mut order: Vec<u64>) -> bool {
+    let keys = std.bytes.Bytes.new()
+    let spans: Vec<KeySpan> = Vec.with_capacity<KeySpan>(d.fields.len())
+    for field in d.fields {
+        let off = keys.len()
+        keys.push_str(field.key)
+        spans.push(KeySpan { off, len: field.key.len() })
+    }
+    js_order(keys.view_of(), spans, mut order)
+}
+
+priv fn put_items(items: [Value], form: JsonForm, mut out: std.bytes.Bytes, depth: u64) {
+    if depth > MAX_DEPTH {
+        out.push_str("null")
+        return
+    }
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        put_item(items[i], form, mut out, depth)
+    }
+    out.push_byte(']')
+}
+
+/// `depth` is that of the container holding `v`.
+priv fn put_item(v: Value, form: JsonForm, mut out: std.bytes.Bytes, depth: u64) {
+    match v {
+        .Double(x) => put_double(mut out, x, form),
+        .String(s) => put_text(mut out, s),
+        .Document(d) => put_object(d, form, mut out, depth + 1),
+        .Array(items) => put_items(items, form, mut out, depth + 1),
+        .Binary(b) => put_binary_json(mut out, b.subtype, b.data, form),
+        .ObjectId(id) => put_object_id(mut out, id, form),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .DateTime(ms) => put_date(mut out, ms, form),
+        .Null => out.push_str("null"),
+        .Regex(r) => put_regex(mut out, std.bytes.of_str(r.pattern), std.bytes.of_str(r.options), form),
+        .Int32(n) => put_integer(mut out, n.to_i64(), "$$numberInt", form),
+        .Timestamp(t) => put_timestamp(mut out, t, form),
+        .Int64(n) => put_integer(mut out, n, "$$numberLong", form),
+        .Decimal128(x) => put_wrapped(mut out, "$$numberDecimal", std.bytes.of_str(x.to_str())),
+        .JavaScript(s) => put_code(mut out, std.bytes.of_str(s), form),
+        .MinKey => put_min_max(mut out, "$$minKey", form),
+        .MaxKey => put_min_max(mut out, "$$maxKey", form),
+    }
 }
