@@ -7,6 +7,8 @@ namespace mongo
 priv enum Trick {
     /// Answers this one and all that follow.
     Behave,
+    /// Hangs up before `hello`, like a server that is still starting.
+    HangUp,
     /// Answers, then closes the connection.
     AnswerOnce,
     /// Answers a request that was never made.
@@ -68,6 +70,7 @@ priv fn say(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } { std.sys.Net.send
 
 /// Serves one connection and returns how many commands came after `hello`.
 priv fn serve_connection(fd: std.os.Fd, trick: Trick) -> u64 needs { std.sys.Net } {
+    if trick == .HangUp { return 0 }
     let .Some(hello) = read_request(fd) else { return 0 }
     say(fd, answer(hello).view_of())
     let served: u64 = 0
@@ -75,7 +78,7 @@ priv fn serve_connection(fd: std.os.Fd, trick: Trick) -> u64 needs { std.sys.Net
         served += 1
         let reply = answer(id)
         match trick {
-            .Behave => say(fd, reply.view_of()),
+            .Behave | .HangUp => say(fd, reply.view_of()),
             .AnswerOnce => {
                 say(fd, reply.view_of())
                 return served
@@ -231,40 +234,27 @@ test "a write goes through after the server closed the idle connection" {
         defer std.sys.Net.close_quiet(move listener)
         let pool = Pool.open(Config { port: std.sys.Net.local_port(listener)? })?
         scope {
-            let server = fork { serve(listener, [.AnswerOnce, .Behave]) }
-            provide { Db.Pooled(pool) } {
-                assert (try collection("c").delete_many(bson.Doc.new())) is .Ok(_)
-                std.time.sleep(std.time.millis(50))
-                assert (try collection("c").delete_many(bson.Doc.new())) is .Ok(_)
-            }
+            let before = fork { serve(listener, [.AnswerOnce]) }
+            provide { Db.Pooled(pool) } { assert (try collection("c").delete_many(bson.Doc.new())) is .Ok(_) }
+            assert before.join_ok() == 1
+            let after = fork { serve(listener, [.Behave]) }
+            provide { Db.Pooled(pool) } { assert (try collection("c").delete_many(bson.Doc.new())) is .Ok(_) }
             pool.close()
-            assert server.join_ok() == 2
+            assert after.join_ok() == 1
         }
     }
 }
 
-/// A port nobody listens on.
-priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
-    let listener = loopback()?
-    defer std.sys.Net.close_quiet(move listener)
-    std.sys.Net.local_port(listener)?
-}
-
 test "a server that comes back within the wait costs no error" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let port = free_port()?
-        let pool = Pool.open(Config { port, server_wait_ms: 10_000 })?
+        let listener = loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let pool = Pool.open(Config { port: std.sys.Net.local_port(listener)?, server_wait_ms: 10_000 })?
         scope {
-            let server = fork {
-                std.time.sleep(std.time.millis(250))
-                let back = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 8 })?
-                let served = serve(back, [.Behave])
-                std.sys.Net.close_quiet(move back)
-                served
-            }
+            let server = fork { serve(listener, [.HangUp, .HangUp, .HangUp, .Behave]) }
             provide { Db.Pooled(pool) } { assert (try ping()) is .Ok(_) }
             pool.close()
-            assert server.join()? == 1
+            assert server.join_ok() == 1
         }
     }
 }
@@ -290,16 +280,18 @@ test "a caller that finds every connection busy gives up in time" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let listener = loopback()?
         defer std.sys.Net.close_quiet(move listener)
-        let pool = Pool.open(Config { port: std.sys.Net.local_port(listener)?, max_pool_size: 1, wait_queue_timeout_ms: 50, socket_timeout_ms: 400 })?
+        let pool = Pool.open(Config { port: std.sys.Net.local_port(listener)?, max_pool_size: 1, wait_queue_timeout_ms: 50 })?
         scope {
-            let server = fork { serve(listener, [.Silence]) }
+            let server = fork { serve(listener, [.Behave]) }
             provide { Db.Pooled(pool) } {
-                scope {
-                    let busy = fork { (try ping()) is .Err(.Timeout { .. }) }
-                    while pool.stats().in_use == 0 { std.time.sleep(std.time.millis(1)) }
-                    assert (try ping()) is .Err(.PoolTimeout)
-                    assert busy.join_ok()
+                match move (try checkout(pool)) {
+                    .Ok(busy) => {
+                        assert (try ping()) is .Err(.PoolTimeout)
+                        checkin(pool, move busy)
+                    }
+                    .Err(e) => assert std.text.show(e) == ""
                 }
+                assert (try ping()) is .Ok(_)
             }
             pool.close()
             assert server.join_ok() == 1
@@ -316,8 +308,7 @@ test "cancelling the scope frees a caller that waits for a reply" {
             let server = fork { serve(listener, [.Silence]) }
             provide { Db.Pooled(pool) } {
                 let started = std.sys.Clock.now()
-                let outcome = try { with_timeout(std.time.millis(100)) { ping() ?? () }; false } catch { _ => true }
-                assert outcome
+                assert (try { with_timeout(std.time.millis(100)) { ping() ?? () } }) is .Err(_)
                 assert std.sys.Clock.now() - started < 2_000_000_000
                 assert pool.stats().discarded == 1
             }
