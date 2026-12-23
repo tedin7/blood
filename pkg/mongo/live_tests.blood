@@ -1,0 +1,148 @@
+/// Tests against a real server. Each one passes at once when MONGO_TEST_URI is not set.
+namespace mongo
+
+/// The server to test against, with fewer connections than some tests have tasks.
+priv fn live_config() -> Option<Config> needs { std.sys.Env } fails { Error } {
+    let .Some(uri) = std.sys.Env.var("MONGO_TEST_URI") else { return .None }
+    let config = Config.from_uri(uri)?
+    config.database = "blood_mongo_tests"
+    config.max_pool_size = 4
+    .Some(config)
+}
+
+/// An empty collection for one test.
+priv fn fresh(name: str) -> Collection needs { Db } fails { Error } {
+    let c = collection(name)
+    c.drop()?
+    c
+}
+
+priv fn json(text: str) -> bson.Doc { bson.parse_json(text) ?? bson.Doc.new() }
+
+priv fn numbered(n: u64) -> Vec<bson.Doc> {
+    [bson.Doc.new().with_field("_id", .Int64(i.to_i64())).with_field("parity", .Int64((i % 2).to_i64())) for i in 0..n]
+}
+
+test "live: queries honour filter, sort, skip, limit, projection and hint" {
+    provide { std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let .Some(config) = live_config()? else { return }
+        provide { Db.Live(config) } {
+            let c = fresh("queries")?
+            defer c.drop() ?? ()
+            c.insert_many(numbered(500))?
+            let options = FindOptions { sort: json(r#"{"_id":-1}"#), skip: 1, limit: 2, projection: json(r#"{"parity":0}"#), hint: .Some(.Name("_id_")) }
+            assert c.find(json(r#"{"parity":0}"#), options)?.map { d => d.to_json(.Simple) } == [r#"{"_id":496}"#, r#"{"_id":494}"#]
+            assert c.find(bson.Doc.new(), FindOptions { batch_size: 7 })?.len() == 500
+            assert c.find_one(json(r#"{"_id":3}"#))?.is_some()
+            assert c.find_one(json(r#"{"_id":-3}"#))?.is_none()
+            assert c.count_documents(json(r#"{"parity":1}"#))? == 250
+            assert c.count_documents(bson.Doc.new(), CountOptions { skip: 10, limit: 20 })? == 20
+            assert c.estimated_document_count()? == 500
+            assert c.distinct("parity", bson.Doc.new())?.len() == 2
+            let sums = c.aggregate([json(r#"{"$group":{"_id":"$parity","n":{"$sum":1}}}"#), json(r#"{"$sort":{"_id":1}}"#)], AggregateOptions { allow_disk_use: true, batch_size: 1 })?
+            assert sums.map { d => d.to_json(.Simple) } == [r#"{"_id":0,"n":250}"#, r#"{"_id":1,"n":250}"#]
+        }
+    }
+}
+
+test "live: writes report what they changed" {
+    provide { std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let .Some(config) = live_config()? else { return }
+        provide { Db.Live(config) } {
+            let c = fresh("writes")?
+            defer c.drop() ?? ()
+            let id = c.insert_one(json(r#"{"name":"a","n":1}"#))?
+            let by_id = bson.Doc.new().with_field("_id", id)
+            let changed = c.update_one(by_id, json(r#"{"$inc":{"n":1}}"#))?
+            assert changed.matched == 1 && changed.modified == 1 && changed.upserted_id is .None
+            let made = c.update_one(json(r#"{"_id":7}"#), json(r#"{"$set":{"n":9}}"#), UpdateOptions { upsert: true })?
+            assert made.matched == 0 && made.upserted_id is .Some(new_id) && new_id.as_i64() == .Some(7)
+            assert c.update_many(bson.Doc.new(), json(r#"{"$set":{"seen":true}}"#))?.modified == 2
+            assert c.replace_one(json(r#"{"_id":7}"#), json(r#"{"tags":[1,2,3]}"#))?.modified == 1
+            let filters = UpdateOptions { array_filters: [json(r#"{"t":{"$gte":2}}"#)] }
+            c.update_one(json(r#"{"_id":7}"#), json(r#"{"$set":{"tags.$[t]":0}}"#), filters)?
+            let after = c.find_one_and_update(json(r#"{"_id":7}"#), json(r#"{"$set":{"x":1}}"#), FindOneAndUpdateOptions { returning: .After })?
+            assert after is .Some(d) && d.to_json(.Simple) == r#"{"_id":7,"tags":[1,0,0],"x":1}"#
+            assert c.find_one_and_update(json(r#"{"_id":8}"#), json(r#"{"$set":{"x":1}}"#))?.is_none()
+            assert c.delete_one(by_id)? == 1
+            assert c.delete_many(bson.Doc.new())? == 1
+            c.with_write_concern(.Unacknowledged).insert_one(json(r#"{"_id":1}"#))?
+            c.with_write_concern(.Acknowledged { journal: true }).insert_one(json(r#"{"_id":2}"#))?
+            assert c.count_documents(bson.Doc.new())? == 2
+        }
+    }
+}
+
+test "live: a unique index refuses duplicates one by one" {
+    provide { std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let .Some(config) = live_config()? else { return }
+        provide { Db.Live(config) } {
+            let c = fresh("unique")?
+            defer c.drop() ?? ()
+            assert c.create_indexes([Index { keys: json(r#"{"tag":1}"#), unique: true }])? == ["tag_1"]
+            assert c.list_indexes()?.len() == 2
+            assert list_collections()?.any { d => d.get_str("name") is .Some(n) && n == "unique" }
+            c.insert_one(json(r#"{"tag":"x"}"#))?
+            let again = try c.insert_one(json(r#"{"tag":"x"}"#))
+            assert again is .Err(e) && e.is_duplicate_key()
+            let docs = [json(r#"{"tag":"y"}"#), json(r#"{"tag":"x"}"#), json(r#"{"tag":"z"}"#), json(r#"{"tag":"y"}"#)]
+            let many = try c.insert_many(docs, BulkOptions { ordered: false })
+            assert many is .Err(.Write(w)) && w.is_only_duplicates() && w.done.inserted == 2 && w.errors[0].index == 1 && w.errors[1].index == 3
+        }
+    }
+}
+
+test "live: the server's time limit ends a slow query and the connection serves on" {
+    provide { std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let .Some(config) = live_config()? else { return }
+        config.max_pool_size = 1
+        let pool = Pool.open(config)?
+        defer pool.close()
+        provide { Db.Pooled(pool) } {
+            let c = fresh("slow")?
+            defer c.drop() ?? ()
+            c.insert_many(numbered(50))?
+            let slow = try c.find(json(r#"{"$where":"sleep(100) || true"}"#), FindOptions { max_time_ms: 200 })
+            assert slow is .Err(e) && e.code() == .Some(MAX_TIME_EXPIRED) && e.is_timeout()
+            ping()?
+            assert pool.stats().opened == 1
+        }
+    }
+}
+
+test "live: compressed connections carry the same documents" {
+    provide { std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let .Some(config) = live_config()? else { return }
+        for compressor in [Compressor.Snappy, Compressor.Zstd] {
+            config.compressors = [compressor]
+            provide { Db.Live(config) } {
+                let c = fresh("packed")?
+                defer c.drop() ?? ()
+                let text = std.text.repeat("arena ", 40_000)
+                let doc = bson.Doc.new().with_field("_id", .Int32(1)).with_field("text", .String(text))
+                c.insert_one(doc)?
+                assert c.find_one(bson.Doc.new())? is .Some(found) && found == doc
+            }
+        }
+    }
+}
+
+test "live: both SCRAM mechanisms log in" {
+    provide { std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let .Some(config) = live_config()? else { return }
+        for mechanism in [Mechanism.ScramSha1, Mechanism.ScramSha256] {
+            config.mechanism = mechanism
+            provide { Db.Live(config) } { ping()? }
+        }
+    }
+}
+
+test "live: a wrong password is an authentication error" {
+    provide { std.sys.SystemEnv, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let .Some(config) = live_config()? else { return }
+        config.password = "not the password"
+        provide { Db.Live(config) } {
+            assert (try ping()) is .Err(.Auth(_))
+        }
+    }
+}

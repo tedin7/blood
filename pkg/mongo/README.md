@@ -43,8 +43,8 @@ Pool.close(move p: Pool)
 
 // Collections
 collection(name: str) -> Collection
-Collection.with_database(move c, database: str) -> Collection
-Collection.with_write_concern(move c, concern: WriteConcern) -> Collection
+Collection.with_database(c, database: str) -> Collection
+Collection.with_write_concern(c, concern: WriteConcern) -> Collection
 
 // Reading
 Collection.find(c, filter: bson.Doc, options: FindOptions = {}) -> Vec<bson.Doc>

@@ -170,8 +170,10 @@ priv fn sasl_payload(text: str) -> bson.Value {
 priv fn sasl_step(mut link: Link, config: Config, move body: bson.Doc, terms: Terms) -> bson.Doc needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     match move (try link_run(mut link, Command { body: move body }, config.auth_source, terms)) {
         .Ok(reply) => reply.to_doc()?,
-        .Err(.Server(e)) => fail Error.Auth(e.message),
-        .Err(e) => fail e,
+        .Err(e) => {
+            if e is .Server(refusal) { fail Error.Auth(refusal.message.clone()) }
+            fail e
+        }
     }
 }
 
@@ -184,10 +186,10 @@ priv fn sasl_text(reply: bson.Doc) -> str fails { Error } {
     fail Error.Auth("the server's SCRAM message is missing")
 }
 
-priv fn sasl_continue(conversation: i64, text: str) -> bson.Doc {
+priv fn sasl_continue(conversation: i32, text: str) -> bson.Doc {
     bson.Doc.new()
         .with_field("saslContinue", .Int32(1))
-        .with_field("conversationId", .Int64(conversation))
+        .with_field("conversationId", .Int32(conversation))
         .with_field("payload", sasl_payload(text))
 }
 
@@ -200,7 +202,7 @@ priv fn log_in(mut link: Link, config: Config, mechanism: Scram, mut keys: Optio
         .with_field("payload", sasl_payload(scram_first(login)))
         .with_field("options", .Document(bson.Doc.new().with_field("skipEmptyExchange", .Bool(true))))
     let challenge = sasl_step(mut link, config, start, terms)?
-    let conversation = challenge.get_i64("conversationId") ?? 0
+    let conversation = (challenge.get_i64("conversationId") ?? 0).to_i32()
     let answer = scram_answer(mut login, config.username, config.password, sasl_text(challenge)?, mut keys)?
     let verdict = sasl_step(mut link, config, sasl_continue(conversation, answer), terms)?
     scram_check(login, sasl_text(verdict)?)?

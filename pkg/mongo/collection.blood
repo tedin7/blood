@@ -14,15 +14,13 @@ pub struct Collection {
 pub fn collection(name: str) -> Collection { Collection { name: name.clone() } }
 
 /// The same collection in another database.
-pub fn Collection.with_database(move c: Collection, database: str) -> Collection {
-    c.database = database.clone()
-    c
+pub fn Collection.with_database(c: Collection, database: str) -> Collection {
+    Collection { name: c.name.clone(), database: database.clone(), write_concern: c.write_concern }
 }
 
 /// The same collection with its own write concern.
-pub fn Collection.with_write_concern(move c: Collection, concern: WriteConcern) -> Collection {
-    c.write_concern = concern
-    c
+pub fn Collection.with_write_concern(c: Collection, concern: WriteConcern) -> Collection {
+    Collection { name: c.name.clone(), database: c.database.clone(), write_concern: concern }
 }
 
 /// Starts the command `verb` on this collection.
