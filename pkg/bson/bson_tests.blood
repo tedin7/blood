@@ -281,3 +281,20 @@ test "generated ObjectIds are stamped with the clock and count up" {
         assert std.bytes.eq(first.raw[0..9], second.raw[0..9])
     }
 }
+
+test "follows a path as deep as the document goes" {
+    // {"a": {"a": ... {} ...}}, written from the inside out: each level adds 4 + 3 + 1 bytes.
+    let levels: u64 = 300_000
+    let bytes = std.bytes.Bytes.with_capacity(levels * 8 + 5)
+    for i in 0..levels {
+        bytes.push_u32_le(((levels - i) * 8 + 5).to_u32())
+        bytes.push_byte(3)
+        bytes.push_str("a")
+        bytes.push_byte(0)
+    }
+    bytes.push_u32_le(5)
+    for _ in 0..levels + 1 { bytes.push_byte(0) }
+    let raw = RawDoc.new(bytes.view_of())?
+    let path = "${std.text.repeat("a.", levels - 1)}a"
+    assert raw.find_path(path)? is .Some(.Document(last)) && last.count()? == 0
+}

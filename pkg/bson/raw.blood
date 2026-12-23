@@ -272,16 +272,18 @@ pub fn RawDoc.find(d: RawDoc, key: str) -> Option<RawValue> fails { Error } {
 
 /// Follows a dotted path (`"a.b.0.c"`) through documents and arrays.
 pub fn RawDoc.find_path(d: RawDoc, path: str) -> Option<RawValue> fails { Error } {
-    follow_raw(d, path, 0)?
-}
-
-priv fn follow_raw(d: RawDoc, path: str, from: u64) -> Option<RawValue> fails { Error } {
-    let end = segment_end(path, from)
-    let .Some(value) = d.find(path[from..end])? else { return .None }
-    if end == path.len() { return .Some(value) }
-    match value {
-        .Document(inner) | .Array(inner) => follow_raw(inner, path, end + 1)?,
-        _ => .None,
+    let here = d
+    let from: u64 = 0
+    // A loop: recursion would go as deep as the path and the document allow.
+    loop {
+        let end = segment_end(path, from)
+        let .Some(value) = here.find(path[from..end])? else { return .None }
+        if end == path.len() { return .Some(value) }
+        match value {
+            .Document(inner) | .Array(inner) => { here = inner }
+            _ => return .None,
+        }
+        from = end + 1
     }
 }
 
