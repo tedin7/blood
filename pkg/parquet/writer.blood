@@ -82,7 +82,8 @@ pub fn Writer.new(move specs: Vec<Column.Spec>, options: Writer.Options) -> Writ
         specs: move specs,
         options: Writer.Options {
             codec: options.codec,
-            page_rows: std.num.clamp(options.page_rows, 1, MAX_PAGE_VALUES),
+            // Eight bytes per value then stay well under `MAX_PAGE_BYTES` in every encoding.
+            page_rows: std.num.clamp(options.page_rows, 1, MAX_PAGE_VALUES / 4),
             page_bytes: std.num.clamp(options.page_bytes, 1, MAX_PAGE_BYTES / 2),
             dictionary_bytes: std.num.min(options.dictionary_bytes, MAX_PAGE_BYTES / 2),
         },
