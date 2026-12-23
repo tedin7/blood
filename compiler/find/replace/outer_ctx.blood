@@ -883,8 +883,9 @@ priv fn propagate_outer_gated_node(
                 merge_slot(mut slots, i, fallback.id, OuterCtx.Coalesce { right: true }, both_gates, cur_ctor, mut work, mut in_work)
             }
             std.meta.OnFail.Result { .. } => {
-                // `parse_try_kind` parses non-brace `try` operands with `constructors = true`.
-                let tg = OuterGates { no_brace_head: true, no_range: g.no_range, no_bare_control: g.no_bare_control }
+                // A non-brace `try` operand reads constructors as its position does. `MayTrue` only
+                // over-parenthesizes; a header's `no_struct` has to reach the operand.
+                let tg = OuterGates { no_struct: g.no_struct, no_brace_head: true, no_range: g.no_range, no_bare_control: g.no_bare_control }
                 merge_slot(mut slots, i, value.id, OuterCtx.TryOperand, tg, CtorMode.MayTrue, mut work, mut in_work)
             }
         }

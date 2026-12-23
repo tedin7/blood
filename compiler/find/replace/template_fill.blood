@@ -1034,8 +1034,9 @@ priv fn propagate_surface_gated_node(
         }
         blood.SurfaceExprKind.TryResult { operand } => {
             if operand.index() < n && !(t.exprs[operand.index()].kind is blood.SurfaceExprKind.Block) {
-                // `parse_try_kind` parses non-brace `try` operands with `constructors = true`.
-                let tg = OuterGates { no_brace_head: true, no_range: g.no_range, no_bare_control: g.no_bare_control }
+                // A non-brace `try` operand reads constructors as its position does. `MayTrue` only
+                // over-parenthesizes; a header's `no_struct` has to reach the operand.
+                let tg = OuterGates { no_struct: g.no_struct, no_brace_head: true, no_range: g.no_range, no_bare_control: g.no_bare_control }
                 merge_slot(mut slots, i, operand.index(), OuterCtx.TryOperand, tg, CtorMode.MayTrue, mut work, mut in_work)
             } else if operand.index() < n {
                 mark_may_true(mut slots, i, operand.index(), mut work, mut in_work)

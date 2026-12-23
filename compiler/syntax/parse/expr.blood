@@ -341,7 +341,7 @@ priv fn expr_primary(mut c: ParseCursor, mut tree: Surface, constructors: bool) 
             parse_control(mut c, mut tree)?
         },
         Tok.Keyword { k: Keyword.Region } => fail parse_gap_span(tspan, Code.OldSyntax, "`region { .. }` was removed; write `provide { std.mem.Arena } { .. }` instead"),
-        Tok.ExprHead { k: ExprHead.Try } => parse_control(mut c, mut tree)?,
+        Tok.ExprHead { k: ExprHead.Try } => parse_try_expr(mut c, mut tree, constructors)?,
         Tok.ExprHead { k: ExprHead.Assert } if c.pos + 1u64 < c.tokens.len() && !c.tokens[c.pos + 1u64].newline && next_kind(c) is Tok.Keyword { k: Keyword.Let } => {
             fail parse_gap_span(TextSpan { lo: tspan.lo, hi: c.tokens[c.pos + 1u64].span.hi }, Code.Syntax, "`assert let` is not valid syntax; write `let assert <pat> = <expr>` instead")
         },
@@ -782,6 +782,7 @@ priv fn expr_ends_in_call_head(tree: Surface, id: SurfaceExprId) -> bool {
         match tree.exprs[at.index()].kind {
             SurfaceExprKind.Path { .. } | SurfaceExprKind.Field { .. } | SurfaceExprKind.Applied { .. }
             | SurfaceExprKind.Call { .. } | SurfaceExprKind.DotCall { .. } => break true
+            SurfaceExprKind.TryResult { operand } => continue(operand)
             SurfaceExprKind.Binary { rhs, .. } => continue(rhs)
             SurfaceExprKind.Unary { operand, .. } | SurfaceExprKind.Propagate { operand } => continue(operand)
             SurfaceExprKind.Default { fallback, .. } => continue(fallback)

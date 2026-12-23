@@ -266,6 +266,23 @@ test "block args: unparenthesized trailing brace closure in if/while/for emits t
     }
 }
 
+test "block args: a try operand leaves the brace to the if, while, for or match header" {
+    for ok in [
+        "match try half(n) { .Ok(v) => v, .Err(_) => 0 }",
+        "match try a + s.half(n) { .Ok(v) => v, .Err(_) => 0 }",
+        "if try half(n) is .Ok(_) { 1 } else { 0 }",
+        "if a == try half(n) { 1 } else { 0 }",
+        "while x == try half(n) { break }",
+        "for v in try load(n) { use(v) }",
+        "match (try f { x => x }) { .Ok(v) => v, .Err(_) => 0 }",
+        "{ let r = try f { x => x }; r }",
+    ] {
+        assert expr_accepts(ok)
+    }
+    let (_, m) = ba_cond_diag("if try f { x => x } { 1 }")?
+    assert m.starts_with("trailing brace closure cannot be written unparenthesized")
+}
+
 test "block args: expression-valued struct literals and .if/.while match scrutinees stay intact" {
     for lit in [
         "Thing { f: |x: u64| -> (u64) => u64 { |y| x + y } }",

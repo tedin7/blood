@@ -3662,7 +3662,7 @@ test "find template reuses string scanners, provably_no_struct, fail-brace, is-p
     }
     // Direct `if` cond without constructor-reading `{ ... } is` stays bare (`AlwaysFalse`).
     assert fill_free(sc, [sp(0u32, sc.len.to_u32())], hit1(0u64, [cap("x", 0u64)]), tpl("$$x", "if $$x(1) { f() }")?, 0u64) == .Some("if scope(1) { f() }")
-    // `try` operand parses with `constructors = true` even inside `if` (`== 0` keeps `{ f() }` as the `if` body).
+    // A `try` operand stays conservatively wrapped inside `if` (`== 0` keeps `{ f() }` as the `if` body).
     let it_want = "if try (scope)(1) == 0 { f() }"
     assert fill_free(sc, [sp(0u32, sc.len.to_u32())], hit1(0u64, [cap("x", 0u64)]), tpl("$$x", "if try $$x(1) == 0 { f() }")?, 0u64) == .Some(it_want.clone())
     let it_r = parse_expr_root(it_want)?

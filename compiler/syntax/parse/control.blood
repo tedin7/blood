@@ -8,7 +8,7 @@ pub fn parse_control(mut c: ParseCursor, mut tree: Surface) -> SurfaceExprId fai
         let k: SurfaceExprKind = match sk {
             Tok.Keyword { k: Keyword.If } => return parse_if_chain(mut c, mut tree, slo)?,
             Tok.Keyword { k: Keyword.Match } => parse_match_kind(mut c,mut tree)?,
-            Tok.ExprHead { k: ExprHead.Try } => parse_try_kind(mut c,mut tree)?,
+            Tok.ExprHead { k: ExprHead.Try } => parse_try_kind(mut c, mut tree, true)?,
             Tok.Keyword { k: Keyword.For } => parse_for_kind(mut c,mut tree)?,
             Tok.Keyword { k: Keyword.Loop } => parse_loop_kind(mut c,mut tree)?,
             Tok.Keyword { k: Keyword.While } => parse_while_kind(mut c, mut tree)?,
@@ -93,12 +93,21 @@ priv fn parse_match_kind(mut c: ParseCursor, mut tree: Surface) -> SurfaceExprKi
     }
 }
 
-priv fn parse_try_kind(mut c: ParseCursor, mut tree: Surface) -> SurfaceExprKind fails { Rejected } {
+/// A `try` inside an expression. Its operand reads `{` as the surrounding position does, so in
+/// `match try f() { .. }` the braces stay with the `match`.
+pub fn parse_try_expr(mut c: ParseCursor, mut tree: Surface, constructors: bool) -> SurfaceExprId fails { Rejected } {
+    let lo = peek_lo(c)
+    skip_token(mut c)
+    let k = parse_try_kind(mut c, mut tree, constructors)?
+    emit_expr(mut tree, parsed_span(c, lo), move k)
+}
+
+priv fn parse_try_kind(mut c: ParseCursor, mut tree: Surface, constructors: bool) -> SurfaceExprKind fails { Rejected } {
     if !at_punct(c, Punct.LBrace) {
         if c.depth >= MAX_PARSE_DEPTH { fail parse_gap(peek_lo(c), "expression nesting exceeds maximum parser depth") }
         c.depth = c.depth + 1
         defer { c.depth = c.depth - 1 }
-        let operand = expr_operators(mut c, mut tree, true)?
+        let operand = expr_operators(mut c, mut tree, constructors)?
         if tree.exprs[operand.index()].kind is SurfaceExprKind.Let {
             fail parse_gap_span(tree.exprs[operand.index()].span, Code.Syntax, "the operand of `try` is a call or a `{ ... }` block — write `try { ... }` to catch failures inside an expression")
         }
