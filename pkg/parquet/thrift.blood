@@ -59,6 +59,7 @@ pub enum Error {
     InvalidDelta,
     ColumnNotFound { name: str },
     InvalidQuery { msg: str },
+    InvalidColumn { msg: str },
     SizeLimit,
 }
 

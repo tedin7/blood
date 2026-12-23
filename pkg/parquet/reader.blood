@@ -104,9 +104,26 @@ pub fn read_metadata_slice(file: [u8]) -> FileMetaData fails { Error } {
     if !has_parquet_magic(file, 0) {
         fail .InvalidMagic
     }
-    let footer_len: u64 = parse_footer_len(file[file_len - 8..file_len], file_len)?
-    let footer_start: u64 = file_len - 8 - footer_len
-    parse_file_metadata(file[footer_start..footer_start + footer_len])?
+    let range = footer_range(file[file_len - 8..file_len], file_len)?
+    parse_footer(file[range.at..range.at + range.len])?
+}
+
+/// `len` file bytes starting at offset `at`.
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub at: u64,
+    pub len: u64,
+}
+
+/// File range of the footer, given the last 8 bytes of a file of `file_len` bytes.
+pub fn footer_range(tail: [u8], file_len: u64) -> ByteRange fails { Error } {
+    let len: u64 = parse_footer_len(tail, file_len)?
+    ByteRange { at: file_len - 8 - len, len }
+}
+
+/// Parse the footer from exactly the bytes `footer_range` names.
+pub fn parse_footer(footer: [u8]) -> FileMetaData fails { Error } {
+    parse_file_metadata(footer)?
 }
 
 /// Extract `(codec, num_values, start, len)` for column `col_idx` in row group `rg_idx`.
