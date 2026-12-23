@@ -1,8 +1,9 @@
 /// Zero-copy reading of encoded documents: nothing is decoded until it is asked for.
 namespace bson
 
-/// A view of one encoded document (or array, which BSON encodes as a document). Keys and
-/// strings are checked for UTF-8 when they are read.
+/// A view of one encoded document (or array, which BSON encodes as a document). The frame is
+/// checked when the view is made; each element is checked when it is reached, and nested
+/// documents only when they are opened.
 @derive(Copy)
 pub struct RawDoc {
     priv bytes: [u8]
@@ -48,56 +49,412 @@ pub struct RawIter {
     priv at: u64
 }
 
-/// Checks the frame of `bytes` (length prefix, final NUL); elements are checked as they are read.
-pub fn RawDoc.new(bytes: [u8]) -> RawDoc from { bytes } fails { Error } {
-    if bytes.len() < 5 { fail Error { kind: .Truncated } }
+priv fn refuse(kind: Error.Kind, at: u64) fails { Error } {
+    fail Error { kind, at }
+}
+
+priv fn read_i32(bytes: [u8], at: u64) -> i32 {
+    std.bytes.load_u32_le(bytes, at).to_i32()
+}
+
+priv fn read_i64(bytes: [u8], at: u64) -> i64 {
+    std.bytes.load_u64_le(bytes, at).to_i64()
+}
+
+/// The int32 length at `at`, refused when negative, below `min`, or when `at + extra + length`
+/// passes `end`.
+priv fn read_length(bytes: [u8], at: u64, end: u64, min: u64, extra: u64) -> u64 fails { Error } {
+    if end - at < 4 { refuse(.Truncated, at)? }
+    let n = read_i32(bytes, at)
+    if n < 0 || n.to_u64() < min { refuse(.BadLength, at)? }
+    let length = n.to_u64()
+    if extra + length > end - at { refuse(.Truncated, at)? }
+    length
+}
+
+/// The index of the NUL that ends the C string starting at `from`, before `end`.
+priv fn cstring_end(bytes: [u8], from: u64, end: u64) -> u64 fails { Error } {
+    let nul = std.bytes.find_byte(bytes, from, end, 0)
+    if nul == end { refuse(.BadTerminator, from)? }
+    nul
+}
+
+/// The encoded size of the value of type `tag` at `at`, which must end by `end`. Checks the
+/// frame only (lengths and terminators), so skipping a value never walks into it.
+priv fn value_size(bytes: [u8], tag: u8, at: u64, end: u64) -> u64 fails { Error } {
+    let size: u64 = match tag {
+        TAG_DOUBLE | TAG_DATE_TIME | TAG_TIMESTAMP | TAG_INT64 => 8,
+        TAG_INT32 => 4,
+        TAG_BOOL => 1,
+        TAG_OBJECT_ID => 12,
+        TAG_DECIMAL128 => 16,
+        TAG_NULL | TAG_UNDEFINED | TAG_MIN_KEY | TAG_MAX_KEY => 0,
+        TAG_STRING | TAG_JAVASCRIPT | TAG_SYMBOL => string_size(bytes, at, end)?,
+        TAG_DOCUMENT | TAG_ARRAY => document_size(bytes, at, end)?,
+        TAG_BINARY => 5 + read_length(bytes, at, end, 0, 5)?,
+        TAG_REGEX => cstring_end(bytes, cstring_end(bytes, at, end)? + 1, end)? + 1 - at,
+        TAG_DB_POINTER => string_size(bytes, at, end)? + 12,
+        TAG_CODE_WITH_SCOPE => read_length(bytes, at, end, 14, 0)?,
+        _ => {
+            refuse(.BadType, at)?
+            0
+        },
+    }
+    if size > end - at { refuse(.Truncated, at)? }
+    size
+}
+
+priv fn string_size(bytes: [u8], at: u64, end: u64) -> u64 fails { Error } {
+    let length = read_length(bytes, at, end, 1, 4)?
+    if bytes[at + 3 + length] != 0 { refuse(.BadTerminator, at)? }
+    4 + length
+}
+
+priv fn document_size(bytes: [u8], at: u64, end: u64) -> u64 fails { Error } {
+    let length = read_length(bytes, at, end, 5, 0)?
+    if bytes[at + length - 1] != 0 { refuse(.BadTerminator, at)? }
+    length
+}
+
+priv fn check_utf8(bytes: [u8], from: u64, to: u64) fails { Error } {
+    if !std.bytes.is_valid_utf8_range(bytes, from, to) { refuse(.BadUtf8, from)? }
+}
+
+/// The text of the BSON string (length, bytes, NUL) filling `from..to`.
+priv fn string_body(bytes: [u8], from: u64, to: u64) -> [u8] fails { Error } {
+    check_utf8(bytes, from + 4, to - 1)?
+    bytes[from + 4..to - 1]
+}
+
+/// Reads the value of type `tag` filling `at..to`, a span `value_size` accepted.
+priv fn read_value(bytes: [u8], tag: u8, at: u64, to: u64) -> RawValue fails { Error } {
+    match tag {
+        TAG_DOUBLE => .Double(std.f64.from_bits(std.bytes.load_u64_le(bytes, at))),
+        TAG_STRING => .String(string_body(bytes, at, to)?),
+        TAG_DOCUMENT => .Document(RawDoc { bytes: bytes[at..to] }),
+        TAG_ARRAY => .Array(RawDoc { bytes: bytes[at..to] }),
+        TAG_BINARY => read_binary(bytes, at, to)?,
+        TAG_UNDEFINED => .Undefined,
+        TAG_OBJECT_ID => .ObjectId(ObjectId.from_bytes(bytes[at..to])?),
+        TAG_BOOL => read_bool(bytes, at)?,
+        TAG_DATE_TIME => .DateTime(read_i64(bytes, at)),
+        TAG_NULL => .Null,
+        TAG_REGEX => read_regex(bytes, at, to)?,
+        TAG_DB_POINTER => .DbPointer {
+            namespace_name: string_body(bytes, at, to - 12)?,
+            id: ObjectId.from_bytes(bytes[to - 12..to])?,
+        },
+        TAG_JAVASCRIPT => .JavaScript(string_body(bytes, at, to)?),
+        TAG_SYMBOL => .Symbol(string_body(bytes, at, to)?),
+        TAG_CODE_WITH_SCOPE => read_code_with_scope(bytes, at, to)?,
+        TAG_INT32 => .Int32(read_i32(bytes, at)),
+        TAG_TIMESTAMP => .Timestamp(Timestamp {
+            time: std.bytes.load_u32_le(bytes, at + 4),
+            increment: std.bytes.load_u32_le(bytes, at),
+        }),
+        TAG_INT64 => .Int64(read_i64(bytes, at)),
+        TAG_DECIMAL128 => .Decimal128(read_decimal128(bytes, at)),
+        TAG_MAX_KEY => .MaxKey,
+        _ => .MinKey,
+    }
+}
+
+priv fn read_bool(bytes: [u8], at: u64) -> RawValue fails { Error } {
+    let b = bytes[at]
+    if b > 1 { refuse(.BadValue, at)? }
+    .Bool(b == 1)
+}
+
+priv fn read_binary(bytes: [u8], at: u64, to: u64) -> RawValue fails { Error } {
+    let subtype = bytes[at + 4]
+    let from = at + 5
+    if subtype != SUBTYPE_OLD_BINARY {
+        return .Binary { subtype, data: bytes[from..to] }
+    }
+    if to - from < 4 || read_i32(bytes, from).to_i64() != (to - from).to_i64() - 4 {
+        refuse(.BadLength, from)?
+    }
+    .Binary { subtype, data: bytes[from + 4..to] }
+}
+
+priv fn read_regex(bytes: [u8], at: u64, to: u64) -> RawValue fails { Error } {
+    let split = cstring_end(bytes, at, to)?
+    check_utf8(bytes, at, split)?
+    check_utf8(bytes, split + 1, to - 1)?
+    .Regex { pattern: bytes[at..split], options: bytes[split + 1..to - 1] }
+}
+
+priv fn read_code_with_scope(bytes: [u8], at: u64, to: u64) -> RawValue fails { Error } {
+    let code_at = at + 4
+    let scope_at = code_at + string_size(bytes, code_at, to)?
+    if document_size(bytes, scope_at, to)? != to - scope_at { refuse(.BadLength, at)? }
+    .CodeWithScope {
+        code: string_body(bytes, code_at, scope_at)?,
+        scope: RawDoc { bytes: bytes[scope_at..to] },
+    }
+}
+
+priv fn read_decimal128(bytes: [u8], at: u64) -> Decimal128 {
+    let raw: [u8; 16] = [0; 16]
+    for i in 0..16 {
+        raw[i] = bytes[at + i]
+    }
+    Decimal128 { raw }
+}
+
+/// Checks the frame of `bytes`: one whole document, no more and no less.
+pub fn RawDoc.new(bytes: [u8]) -> RawDoc fails { Error } {
+    if bytes.len() > MAX_BYTES { refuse(.TooLarge, 0)? }
+    if document_size(bytes, 0, bytes.len())? != bytes.len() { refuse(.BadLength, 0)? }
     RawDoc { bytes }
 }
 
-/// The document at the start of `bytes`, which may be followed by more data.
-pub fn RawDoc.parse_prefix(bytes: [u8]) -> RawDoc from { bytes } fails { Error } {
-    RawDoc.new(bytes)?
+/// The document at the start of `bytes`, which may be followed by more data (as in a MongoDB
+/// message). `as_bytes().len()` says how much it took.
+pub fn RawDoc.parse_prefix(bytes: [u8]) -> RawDoc fails { Error } {
+    let length = document_size(bytes, 0, bytes.len())?
+    if length > MAX_BYTES { refuse(.TooLarge, 0)? }
+    RawDoc { bytes: bytes[0..length] }
 }
 
 /// The encoded bytes, length prefix and final NUL included.
-pub fn RawDoc.as_bytes(d: RawDoc) -> [u8] from { d } {
+pub fn RawDoc.as_bytes(d: RawDoc) -> [u8] {
     d.bytes
 }
 
-pub fn RawDoc.iter(d: RawDoc) -> RawIter from { d } {
+pub fn RawDoc.iter(d: RawDoc) -> RawIter {
     RawIter { bytes: d.bytes, at: 4 }
 }
 
-/// The next element, or `.None` at the end of the document.
-pub fn RawIter.next(mut it: RawIter) -> Option<RawElement> fails { Error } {
-    fail Error { kind: .Unsupported, at: it.at }
+/// Where the next element's key ends and its value spans, or `.None` at the final NUL.
+priv struct Head {
+    priv tag: u8
+    priv key_end: u64
+    priv to: u64
 }
 
-/// The value of the first element named `key`.
+priv fn read_head(bytes: [u8], at: u64) -> Option<Head> fails { Error } {
+    let end = bytes.len() - 1
+    if at >= end { return .None }
+    let tag = bytes[at]
+    // A zero type byte before the last position ends the document too early.
+    if tag == 0 { refuse(.BadTerminator, at)? }
+    let key_end = cstring_end(bytes, at + 1, end)?
+    let to = key_end + 1 + value_size(bytes, tag, key_end + 1, end)?
+    .Some(Head { tag, key_end, to })
+}
+
+/// The next element, or `.None` at the end of the document. After a failure the walk is over:
+/// calling again fails the same way.
+pub fn RawIter.next(mut it: RawIter) -> Option<RawElement> fails { Error } {
+    let .Some(head) = read_head(it.bytes, it.at)? else { return .None }
+    let key_from = it.at + 1
+    check_utf8(it.bytes, key_from, head.key_end)?
+    let value = read_value(it.bytes, head.tag, head.key_end + 1, head.to)?
+    let key = it.bytes[key_from..head.key_end]
+    it.at = head.to
+    .Some(RawElement { key, value })
+}
+
+/// The value of the first element named `key`. Elements before it are skipped by length.
 pub fn RawDoc.find(d: RawDoc, key: str) -> Option<RawValue> fails { Error } {
-    fail Error { kind: .Unsupported }
+    let wanted: [u8] = key
+    let at: u64 = 4
+    loop {
+        let .Some(head) = read_head(d.bytes, at)? else { return .None }
+        if std.bytes.eq(d.bytes[at + 1..head.key_end], wanted) {
+            return .Some(read_value(d.bytes, head.tag, head.key_end + 1, head.to)?)
+        }
+        at = head.to
+    }
 }
 
 /// Follows a dotted path (`"a.b.0.c"`) through documents and arrays.
 pub fn RawDoc.find_path(d: RawDoc, path: str) -> Option<RawValue> fails { Error } {
-    fail Error { kind: .Unsupported }
+    follow_raw(d, path, 0)?
+}
+
+priv fn follow_raw(d: RawDoc, path: str, from: u64) -> Option<RawValue> fails { Error } {
+    let end = segment_end(path, from)
+    let .Some(value) = d.find(path[from..end])? else { return .None }
+    if end == path.len() { return .Some(value) }
+    match value {
+        .Document(inner) | .Array(inner) => follow_raw(inner, path, end + 1)?,
+        _ => .None,
+    }
+}
+
+/// How many elements the document holds (a walk, not a stored count).
+pub fn RawDoc.count(d: RawDoc) -> u64 fails { Error } {
+    let at: u64 = 4
+    let n: u64 = 0
+    while read_head(d.bytes, at)? is .Some(head) {
+        at = head.to
+        n += 1
+    }
+    n
 }
 
 /// Copies the document into an owned `Doc`.
 pub fn RawDoc.to_doc(d: RawDoc) -> Doc fails { Error } {
-    fail Error { kind: .Unsupported }
+    doc_of(d, 1)?
 }
 
 /// Copies an array into owned values, ignoring its keys.
 pub fn RawDoc.to_array(d: RawDoc) -> Vec<Value> fails { Error } {
-    fail Error { kind: .Unsupported }
+    array_of(d, 1)?
 }
 
-/// Checks every element at every depth.
-pub fn RawDoc.validate(d: RawDoc) fails { Error } {
-    fail Error { kind: .Unsupported }
-}
-
+/// Copies one value. The deprecated types follow the BSON corpus: `undefined` becomes `Null`,
+/// a symbol becomes `String`, a DBPointer becomes a `{$ref, $id}` document. Code with scope
+/// has no owned form and fails `Unsupported`.
 pub fn RawValue.to_value(v: RawValue) -> Value fails { Error } {
-    fail Error { kind: .Unsupported }
+    value_of(v, 1)?
+}
+
+/// Checks every element at every depth without building anything.
+pub fn RawDoc.validate(d: RawDoc) fails { Error } {
+    validate_at(d, 1)?
+}
+
+priv fn validate_at(d: RawDoc, depth: u64) fails { Error } {
+    if depth > MAX_DEPTH { refuse(.TooDeep, 0)? }
+    let it = d.iter()
+    while it.next()? is .Some(element) {
+        match element.value {
+            .Document(inner) | .Array(inner) => validate_at(inner, depth + 1)?,
+            .CodeWithScope { scope, .. } => validate_at(scope, depth + 1)?,
+            _ => {},
+        }
+    }
+}
+
+priv fn doc_of(d: RawDoc, depth: u64) -> Doc fails { Error } {
+    if depth > MAX_DEPTH { refuse(.TooDeep, 0)? }
+    let out = Doc.with_capacity(8)
+    let it = d.iter()
+    while it.next()? is .Some(element) {
+        out.push(owned_text(element.key)?, value_of(element.value, depth)?)
+    }
+    out
+}
+
+priv fn array_of(d: RawDoc, depth: u64) -> Vec<Value> fails { Error } {
+    if depth > MAX_DEPTH { refuse(.TooDeep, 0)? }
+    let out: Vec<Value> = []
+    let it = d.iter()
+    while it.next()? is .Some(element) {
+        out.push(value_of(element.value, depth)?)
+    }
+    out
+}
+
+priv fn owned_text(bytes: [u8]) -> str fails { Error } {
+    try { std.text.from_utf8_slice(bytes)? } catch {
+        std.Malformed { at } => fail Error { kind: .BadUtf8, at },
+    }
+}
+
+priv fn owned_bytes(bytes: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    out.push_bytes(bytes)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `depth` is that of the container holding `v`.
+priv fn value_of(v: RawValue, depth: u64) -> Value fails { Error } {
+    match v {
+        .Double(x) => .Double(x),
+        .String(s) | .Symbol(s) => .String(owned_text(s)?),
+        .Document(d) => .Document(doc_of(d, depth + 1)?),
+        .Array(d) => .Array(array_of(d, depth + 1)?),
+        .Binary { subtype, data } => .Binary(Binary { subtype, data: owned_bytes(data) }),
+        .ObjectId(id) => .ObjectId(id),
+        .Bool(b) => .Bool(b),
+        .DateTime(ms) => .DateTime(ms),
+        .Null | .Undefined => .Null,
+        .Regex { pattern, options } => .Regex(Regex { pattern: owned_text(pattern)?, options: owned_text(options)? }),
+        .Int32(n) => .Int32(n),
+        .Timestamp(t) => .Timestamp(t),
+        .Int64(n) => .Int64(n),
+        .Decimal128(x) => .Decimal128(x),
+        .JavaScript(s) => .JavaScript(owned_text(s)?),
+        .MinKey => .MinKey,
+        .MaxKey => .MaxKey,
+        .DbPointer { namespace_name, id } => .Document(Doc.new().with_field("$$ref", .String(owned_text(namespace_name)?)).with_field("$$id", .ObjectId(id))),
+        .CodeWithScope { .. } => {
+            refuse(.Unsupported, 0)?
+            .Null
+        },
+    }
+}
+
+/// The bytes of a `String`, `JavaScript` or `Symbol` value.
+pub fn RawValue.as_str_bytes(v: RawValue) -> Option<[u8]> {
+    match v {
+        .String(s) | .Symbol(s) | .JavaScript(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+/// A copy of the text of a `String` value (no allocation up to 23 bytes).
+pub fn RawValue.as_str(v: RawValue) -> Option<str> {
+    match v {
+        .String(s) | .Symbol(s) => try { .Some(std.text.from_utf8_slice(s)?) } catch { std.Malformed { .. } => .None },
+        _ => .None,
+    }
+}
+
+/// Any number that is an exact signed 64-bit integer.
+pub fn RawValue.as_i64(v: RawValue) -> Option<i64> {
+    match v {
+        .Int32(n) => .Some(n.to_i64()),
+        .Int64(n) => .Some(n),
+        .Double(x) => whole_i64(x),
+        _ => .None,
+    }
+}
+
+pub fn RawValue.as_f64(v: RawValue) -> Option<f64> {
+    match v {
+        .Double(x) => .Some(x),
+        .Int32(n) => .Some(n.to_f64()),
+        .Int64(n) => .Some(n.to_f64()),
+        _ => .None,
+    }
+}
+
+pub fn RawValue.as_bool(v: RawValue) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+pub fn RawValue.as_doc(v: RawValue) -> Option<RawDoc> {
+    match v {
+        .Document(d) => .Some(d),
+        _ => .None,
+    }
+}
+
+pub fn RawValue.as_array(v: RawValue) -> Option<RawDoc> {
+    match v {
+        .Array(d) => .Some(d),
+        _ => .None,
+    }
+}
+
+pub fn RawValue.as_datetime(v: RawValue) -> Option<i64> {
+    match v {
+        .DateTime(ms) => .Some(ms),
+        _ => .None,
+    }
+}
+
+pub fn RawValue.as_object_id(v: RawValue) -> Option<ObjectId> {
+    match v {
+        .ObjectId(id) => .Some(id),
+        _ => .None,
+    }
 }

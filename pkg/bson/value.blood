@@ -100,6 +100,7 @@ pub fn Value.as_i64(v: Value) -> Option<i64> {
     }
 }
 
+/// The i64 equal to `x`, when there is one.
 priv fn whole_i64(x: f64) -> Option<i64> {
     // -2^63 <= x < 2^63 is exactly the range a double can hold and an i64 can take.
     if !(x >= -9223372036854775808.0 && x < 9223372036854775808.0) { return .None }

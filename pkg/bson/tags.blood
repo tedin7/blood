@@ -1,0 +1,28 @@
+/// The wire constants of BSON 1.1, shared by the reader and the writer.
+namespace bson
+
+// The element type bytes of BSON 1.1.
+priv const TAG_DOUBLE: u8 = 0x01
+priv const TAG_STRING: u8 = 0x02
+priv const TAG_DOCUMENT: u8 = 0x03
+priv const TAG_ARRAY: u8 = 0x04
+priv const TAG_BINARY: u8 = 0x05
+priv const TAG_UNDEFINED: u8 = 0x06
+priv const TAG_OBJECT_ID: u8 = 0x07
+priv const TAG_BOOL: u8 = 0x08
+priv const TAG_DATE_TIME: u8 = 0x09
+priv const TAG_NULL: u8 = 0x0A
+priv const TAG_REGEX: u8 = 0x0B
+priv const TAG_DB_POINTER: u8 = 0x0C
+priv const TAG_JAVASCRIPT: u8 = 0x0D
+priv const TAG_SYMBOL: u8 = 0x0E
+priv const TAG_CODE_WITH_SCOPE: u8 = 0x0F
+priv const TAG_INT32: u8 = 0x10
+priv const TAG_TIMESTAMP: u8 = 0x11
+priv const TAG_INT64: u8 = 0x12
+priv const TAG_DECIMAL128: u8 = 0x13
+priv const TAG_MAX_KEY: u8 = 0x7F
+priv const TAG_MIN_KEY: u8 = 0xFF
+
+/// The one binary subtype whose payload repeats its own length.
+priv const SUBTYPE_OLD_BINARY: u8 = 0x02

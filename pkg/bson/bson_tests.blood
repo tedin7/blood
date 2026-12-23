@@ -1,0 +1,266 @@
+/// Behavior of the reader, the writer and the typed lookups.
+namespace bson
+
+// One document holding every current type, encoded by another BSON implementation (PyMongo).
+priv const SAMPLE: str = "e2000000016400000000000000f83f02730006000000686920c3a90003646f63000c0000001061000100000000046172720017000000103000010000000231000400000074776f00000562696e000300000080010203056f6c6400050000000201000000ff076f696400507f1f77bcf86cd79943901108740001097768656e002ecf35646f0100000a6e696c000b726500612e6300696d000d6a73000400000066282900106900fbffffff117473000900000007000000126c00010000000000200013646563000f000000000000000000000000003e30ff6d696e007f6d61780000"
+
+/// The bytes spelled by `text`; empty when it is not hex.
+priv fn unhex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..text.len() / 2 {
+        out.push(0)
+    }
+    let n = std.enc.hex_decode(text, mut out) ?? 0
+    out.truncate(n)
+    out
+}
+
+/// How `decode` refuses `hex`, or `.None` when it accepts it.
+priv fn refusal(hex: str) -> Option<Error.Kind> {
+    let bytes = unhex(hex)
+    try {
+        let _ = decode(bytes)?
+        .None
+    } catch {
+        Error { kind, .. } => .Some(kind),
+    }
+}
+
+priv fn sample() -> Doc {
+    let bytes = unhex(SAMPLE)
+    decode(bytes) ?? Doc.new()
+}
+
+test "decodes the scalar types written by another implementation" {
+    let d = sample()
+    assert d.len() == 18
+    assert d.get_f64("d") == .Some(1.5)
+    assert d.get_str("s") == .Some("hi é")
+    assert d.get_bool("t") == .Some(true)
+    assert d.get_datetime("when") == .Some(1_577_934_245_678)
+    assert d.get_i64("i") == .Some(-5)
+    assert d.get_i64("l") == .Some(9_007_199_254_740_993)
+    assert d.get_view("nil") is .Some(.Null)
+    assert d.get_view("min") is .Some(.MinKey)
+    assert d.get_view("max") is .Some(.MaxKey)
+}
+
+test "decodes containers, binary data and the MongoDB types" {
+    let d = sample()
+    assert d.get_path("doc.a") is .Some(.Int32(1))
+    assert d.get_path("arr.1") is .Some(.String("two"))
+    assert d.get_view("bin") is .Some(.Binary(b)) && b.subtype == 0x80 && std.bytes.eq(b.data, b"\x01\x02\x03")
+    assert d.get_view("old") is .Some(.Binary(o)) && o.subtype == 2 && std.bytes.eq(o.data, b"\xff")
+    assert d.get_view("re") is .Some(.Regex(r)) && r.pattern == "a.c" && r.options == "im"
+    assert d.get_view("js") is .Some(.JavaScript("f()"))
+    assert d.get_view("ts") is .Some(.Timestamp(t)) && t.time == 7 && t.increment == 9
+    assert d.get_view("dec") is .Some(.Decimal128(x)) && x.raw[0] == 15
+    assert (d.get_object_id("oid") ?? ObjectId { raw: [0; 12] }).to_hex() == "507f1f77bcf86cd799439011"
+}
+
+test "encodes a decoded document back to the same bytes" {
+    let bytes = unhex(SAMPLE)
+    let out = encode(sample()) ?? []
+    assert std.bytes.eq(out, bytes)
+}
+
+test "encodes a command document" {
+    let command = Doc.new().with_field("ping", .Int32(1))
+    let out = encode(command) ?? []
+    assert std.bytes.eq(out, unhex("0f0000001070696e67000100000000"))
+}
+
+test "keeps repeated keys and looks up the first" {
+    let d = decode(unhex("13000000106100010000001061000200000000")) ?? Doc.new()
+    assert d.len() == 2
+    assert d.get_i64("a") == .Some(1)
+}
+
+test "insert replaces a field where it stands and appends a new one" {
+    let d = Doc.new()
+    d.insert("a", .Int32(1))
+    d.insert("b", .Int32(2))
+    d.insert("a", .Int32(3))
+    assert d.len() == 2
+    assert d.fields[0].key == "a"
+    assert d.get_i64("a") == .Some(3)
+}
+
+test "a missing path segment, index or type gives nothing" {
+    let d = sample()
+    assert d.get_path("doc.z") is .None
+    assert d.get_path("arr.2") is .None
+    assert d.get_path("arr.x") is .None
+    assert d.get_path("s.a") is .None
+    assert d.get_str("i") is .None
+}
+
+test "as_i64 takes whole doubles that fit and refuses the rest" {
+    assert Value.as_i64(.Double(42.0)) == .Some(42)
+    assert Value.as_i64(.Double(-9223372036854775808.0)) == .Some(std.i64.MIN)
+    assert Value.as_i64(.Double(9223372036854775808.0)) is .None
+    assert Value.as_i64(.Double(1.5)) is .None
+    assert Value.as_i64(.String("1")) is .None
+}
+
+test "reads single fields from the encoded bytes" {
+    let bytes = unhex(SAMPLE)
+    let raw = RawDoc.new(bytes)?
+    assert (raw.find("s")? ?? .Null).as_str() == .Some("hi é")
+    assert (raw.find_path("arr.1")? ?? .Null).as_str() == .Some("two")
+    assert (raw.find_path("doc.a")? ?? .Null).as_i64() == .Some(1)
+    assert raw.find("nope")? is .None
+    assert raw.find_path("s.a")? is .None
+    assert raw.count()? == 18
+}
+
+test "walks the elements in wire order" {
+    let bytes = unhex(SAMPLE)
+    let raw = RawDoc.new(bytes)?
+    let keys: str = ""
+    let it = raw.iter()
+    while it.next()? is .Some(element) {
+        keys.push(std.text.from_utf8_lossy(element.key))
+        keys.push(" ")
+    }
+    assert keys == "d s doc arr bin old oid t when nil re js i ts l dec min max "
+}
+
+test "reads one document from the front of a longer buffer" {
+    let bytes = unhex("0500000000ffffff")
+    let raw = RawDoc.parse_prefix(bytes)?
+    assert raw.as_bytes().len() == 5
+}
+
+test "refuses broken frames with the reason" {
+    assert refusal("") == .Some(.Truncated)
+    assert refusal("04000000") == .Some(.BadLength)
+    assert refusal("0500000001") == .Some(.BadTerminator)
+    assert refusal("050000000000") == .Some(.BadLength)
+    assert refusal("ffffffff00") == .Some(.BadLength)
+    assert refusal("ffffff7f00") == .Some(.Truncated)
+    assert refusal("07000000800000") == .Some(.BadType)
+    assert refusal("0800000010610000") == .Some(.Truncated)
+    assert refusal("060000000000") == .Some(.BadTerminator)
+}
+
+test "refuses broken values with the reason" {
+    // A string without its NUL, a length past the end, bad UTF-8 in a value and in a key,
+    // a boolean that is 2, and a key that never ends.
+    assert refusal("0e00000002610002000000626300") == .Some(.BadTerminator)
+    assert refusal("0e000000026100ffffff7f620000") == .Some(.Truncated)
+    assert refusal("0e00000002610002000000ff0000") == .Some(.BadUtf8)
+    assert refusal("0c00000010ff000100000000") == .Some(.BadUtf8)
+    assert refusal("090000000861000200") == .Some(.BadValue)
+    assert refusal("0700000010616100") == .Some(.BadTerminator)
+    assert refusal("0d000000036100060000000000") == .Some(.Truncated)
+}
+
+priv fn probe(bytes: [u8]) fails { Error } {
+    let raw = RawDoc.new(bytes)?
+    let _ = raw.find_path("arr.1")?
+    raw.validate()?
+}
+
+test "no truncation or single byte change traps" {
+    let good = unhex(SAMPLE)
+    for cut in 0..good.len() {
+        let _ = try decode(good.view_of()[0..cut])
+    }
+    let replacements: [u8; 5] = [0, 1, 0x7f, 0x80, 0xff]
+    for at in 0..good.len() {
+        let original = good[at]
+        for b in replacements {
+            good[at] = b
+            let _ = try decode(good)
+            let _ = try probe(good)
+        }
+        good[at] = original
+    }
+}
+
+/// A document nesting `levels` documents, the root included.
+priv fn nested(levels: u64) -> Doc {
+    let d = Doc.new()
+    for _ in 1..levels {
+        d = Doc.new().with_field("a", .Document(move d))
+    }
+    d
+}
+
+test "accepts nesting up to the limit and refuses one more, both ways" {
+    let deepest = encode(nested(MAX_DEPTH)) ?? []
+    assert (decode(deepest) ?? Doc.new()) == nested(MAX_DEPTH)
+    let kind = try {
+        let _ = encode(nested(MAX_DEPTH + 1))?
+        Error.Kind.BadValue
+    } catch {
+        Error { kind, .. } => kind,
+    }
+    assert kind == .TooDeep
+}
+
+test "refuses to decode or validate deeper nesting than the limit" {
+    // Wraps the deepest legal document once more by hand.
+    let inner = encode(nested(MAX_DEPTH)) ?? []
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(inner.len().to_u32() + 8)
+    out.push_byte(0x03)
+    out.push_str("a")
+    out.push_byte(0)
+    out.push_bytes(inner)
+    out.push_byte(0)
+    let bytes = std.bytes.Bytes.into_vec(move out)
+    let raw = RawDoc.new(bytes)?
+    assert (try raw.to_doc()) is .Err(_)
+    assert (try raw.validate()) is .Err(_)
+}
+
+test "refuses a NUL in a key or a regular expression when encoding" {
+    let bad_key = Doc.new().with_field("a\0b", .Null)
+    assert (try encode(bad_key)) is .Err(_)
+    let bad_regex = Doc.new().with_field("r", .Regex(Regex { pattern: "a\0", options: "" }))
+    assert (try encode(bad_regex)) is .Err(_)
+}
+
+test "refuses to encode past the document size limit" {
+    let data: Vec<u8> = Vec.from_fn(16_777_216) { _ => 0 }
+    let d = Doc.new().with_field("b", .Binary(Binary { subtype: 0, data: move data }))
+    assert (try encode(d)) is .Err(_)
+}
+
+test "converts the deprecated types as the BSON corpus does" {
+    // undefined, symbol "s", DBPointer("c", id).
+    let d = decode(unhex("260000000661000e62000200000073000c630002000000630056e1fc72e0c917e9c471416100")) ?? Doc.new()
+    assert d.get_view("a") is .Some(.Null)
+    assert d.get_view("b") is .Some(.String("s"))
+    assert d.get_path("c.$$ref") is .Some(.String("c"))
+    assert d.get_path("c.$$id") is .Some(.ObjectId(_))
+}
+
+test "reads code with scope raw and refuses it as an owned value" {
+    let bytes = unhex("160000000f61000e0000000100000000050000000000")
+    let raw = RawDoc.new(bytes)?
+    assert raw.find("a")? is .Some(.CodeWithScope { .. })
+    assert refusal("160000000f61000e0000000100000000050000000000") == .Some(.Unsupported)
+}
+
+test "an ObjectId keeps its hex form and creation date" {
+    let id = ObjectId.parse("507F1F77BCF86CD799439011")?
+    assert id.to_hex() == "507f1f77bcf86cd799439011"
+    assert id.millis() == 1_350_508_407_000
+    assert (try ObjectId.parse("507f1f77bcf86cd79943901")) is .Err(_)
+    assert (try ObjectId.parse("507f1f77bcf86cd79943901g")) is .Err(_)
+}
+
+test "generated ObjectIds are stamped with the clock and count up" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        std.sys.Clock.sleep(std.time.seconds(1_700_000_000))
+        let g = ObjectId.Generator.new()?
+        let first = g.next()
+        let second = g.next()
+        assert first.seconds() == 1_700_000_000
+        assert first < second
+        assert std.bytes.eq(first.raw[0..9], second.raw[0..9])
+    }
+}

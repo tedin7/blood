@@ -87,6 +87,7 @@ pub fn Doc.get_path(d: Doc, path: str) -> Option<view Value> {
     follow(d.fields[i].value, path, end)
 }
 
+/// The end of the dotted-path segment that starts at `from`.
 priv fn segment_end(path: str, from: u64) -> u64 {
     for i in from..path.len() {
         if path.byte(i) == '.' { return i }

@@ -1,14 +1,165 @@
 /// Owned documents to bytes.
 namespace bson
 
-/// Encodes `d`. Fails on a NUL inside a key, past `MAX_DEPTH`, or past `MAX_BYTES`.
+/// Encodes `d`. Fails on a NUL inside a key or regular expression, past `MAX_DEPTH`, or past
+/// `MAX_BYTES`.
 pub fn encode(d: Doc) -> Vec<u8> fails { Error } {
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(256)
     encode_into(d, mut out)?
     std.bytes.Bytes.into_vec(move out)
 }
 
 /// Appends the encoding of `d` to `out`. On failure `out` holds a partial document.
 pub fn encode_into(d: Doc, mut out: std.bytes.Bytes) fails { Error } {
-    fail Error { kind: .Unsupported }
+    put_doc(d, mut out, 1)?
+}
+
+/// Reserves a length prefix and returns where the frame starts.
+priv fn open_frame(mut out: std.bytes.Bytes) -> u64 {
+    let start = out.len()
+    out.push_u32_le(0)
+    start
+}
+
+/// Patches the length prefix of the frame opened at `start`.
+priv fn close_frame(mut out: std.bytes.Bytes, start: u64) fails { Error } {
+    let length = out.len() - start
+    if length > MAX_BYTES { fail Error { kind: .TooLarge, at: start } }
+    for i in 0..4 {
+        let shift: u64 = i * 8
+        out.set(start + i, (length >> shift).to_u8())
+    }
+}
+
+priv fn put_cstring(mut out: std.bytes.Bytes, text: str) fails { Error } {
+    let bytes: [u8] = text
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) != bytes.len() {
+        fail Error { kind: .BadKey, at: out.len() }
+    }
+    out.push_str(text)
+    out.push_byte(0)
+}
+
+priv fn put_string(mut out: std.bytes.Bytes, text: str) fails { Error } {
+    if text.len() >= MAX_BYTES { fail Error { kind: .TooLarge, at: out.len() } }
+    out.push_u32_le(text.len().to_u32() + 1)
+    out.push_str(text)
+    out.push_byte(0)
+}
+
+priv fn put_doc(d: Doc, mut out: std.bytes.Bytes, depth: u64) fails { Error } {
+    if depth > MAX_DEPTH { fail Error { kind: .TooDeep, at: out.len() } }
+    let start = open_frame(mut out)
+    for field in d.fields {
+        let tag_at = out.len()
+        out.push_byte(0)
+        put_cstring(mut out, field.key)?
+        put_value(field.value, mut out, tag_at, depth)?
+    }
+    out.push_byte(0)
+    close_frame(mut out, start)?
+}
+
+/// Arrays are documents keyed "0", "1", and so on.
+priv fn put_array(items: [Value], mut out: std.bytes.Bytes, depth: u64) fails { Error } {
+    if depth > MAX_DEPTH { fail Error { kind: .TooDeep, at: out.len() } }
+    let start = open_frame(mut out)
+    for i in 0..items.len() {
+        let tag_at = out.len()
+        out.push_byte(0)
+        out.push_u64(i)
+        out.push_byte(0)
+        put_value(items[i], mut out, tag_at, depth)?
+        // Stop an oversized array early instead of after building all of it.
+        if out.len() - start > MAX_BYTES { fail Error { kind: .TooLarge, at: start } }
+    }
+    out.push_byte(0)
+    close_frame(mut out, start)?
+}
+
+/// Writes the payload of `v` and its type byte at `tag_at`.
+priv fn put_value(v: Value, mut out: std.bytes.Bytes, tag_at: u64, depth: u64) fails { Error } {
+    match v {
+        .Double(x) => {
+            out.set(tag_at, TAG_DOUBLE)
+            out.push_u64_le(x.to_bits())
+        },
+        .String(s) => {
+            out.set(tag_at, TAG_STRING)
+            put_string(mut out, s)?
+        },
+        .Document(d) => {
+            out.set(tag_at, TAG_DOCUMENT)
+            put_doc(d, mut out, depth + 1)?
+        },
+        .Array(items) => {
+            out.set(tag_at, TAG_ARRAY)
+            put_array(items, mut out, depth + 1)?
+        },
+        .Binary(b) => {
+            out.set(tag_at, TAG_BINARY)
+            put_binary(b, mut out)?
+        },
+        .ObjectId(id) => {
+            out.set(tag_at, TAG_OBJECT_ID)
+            out.push_bytes(id.raw)
+        },
+        .Bool(b) => {
+            out.set(tag_at, TAG_BOOL)
+            out.push_byte(if b { 1 } else { 0 })
+        },
+        .DateTime(ms) => {
+            out.set(tag_at, TAG_DATE_TIME)
+            out.push_u64_le(ms.to_u64())
+        },
+        .Null => out.set(tag_at, TAG_NULL),
+        .Regex(r) => {
+            out.set(tag_at, TAG_REGEX)
+            put_cstring(mut out, r.pattern)?
+            put_cstring(mut out, sorted_options(r.options))?
+        },
+        .Int32(n) => {
+            out.set(tag_at, TAG_INT32)
+            out.push_u32_le(n.to_u32())
+        },
+        .Timestamp(t) => {
+            out.set(tag_at, TAG_TIMESTAMP)
+            out.push_u32_le(t.increment)
+            out.push_u32_le(t.time)
+        },
+        .Int64(n) => {
+            out.set(tag_at, TAG_INT64)
+            out.push_u64_le(n.to_u64())
+        },
+        .Decimal128(x) => {
+            out.set(tag_at, TAG_DECIMAL128)
+            out.push_bytes(x.raw)
+        },
+        .JavaScript(s) => {
+            out.set(tag_at, TAG_JAVASCRIPT)
+            put_string(mut out, s)?
+        },
+        .MinKey => out.set(tag_at, TAG_MIN_KEY),
+        .MaxKey => out.set(tag_at, TAG_MAX_KEY),
+    }
+}
+
+priv fn put_binary(b: Binary, mut out: std.bytes.Bytes) fails { Error } {
+    let length = b.data.len()
+    if length > MAX_BYTES { fail Error { kind: .TooLarge, at: out.len() } }
+    let old = b.subtype == SUBTYPE_OLD_BINARY
+    out.push_u32_le(length.to_u32() + if old { 4 } else { 0 })
+    out.push_byte(b.subtype)
+    if old { out.push_u32_le(length.to_u32()) }
+    out.push_bytes(b.data)
+}
+
+/// BSON wants regular expression option letters in alphabetical order.
+priv fn sorted_options(options: str) -> str {
+    let letters: Vec<u8> = []
+    for b in std.bytes.of_str(options) {
+        letters.push(b)
+    }
+    letters.sort()
+    std.text.from_utf8_lossy(letters)
 }

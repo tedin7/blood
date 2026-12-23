@@ -1,7 +1,7 @@
 /// Bytes to an owned document.
 namespace bson
 
-/// Decodes exactly one document.
+/// Decodes exactly one document. Deprecated types are converted as `RawValue.to_value` says.
 pub fn decode(bytes: [u8]) -> Doc fails { Error } {
     let raw = RawDoc.new(bytes)?
     raw.to_doc()?
