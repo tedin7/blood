@@ -4,5 +4,4 @@
 Package {
     name: "bson"
     src: "."
-    caps: [.Clock, .Random]
 }
