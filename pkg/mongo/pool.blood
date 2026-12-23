@@ -150,6 +150,7 @@ priv fn checkout(p: Pool, mut patience: Patience) -> Lease needs { std.sys.Net, 
 
 /// How long one call may wait for a server that is away, over all its attempts. The time runs from
 /// the first failure.
+@derive(Copy)
 priv struct Patience {
     wait_ms: u64,
     until: u64 = 0,
