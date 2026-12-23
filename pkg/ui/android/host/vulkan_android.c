@@ -43,6 +43,7 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <android/native_window.h>
 #endif
 
 #define VK_USE_PLATFORM_ANDROID_KHR
@@ -757,6 +758,11 @@ static bool vk_recreate_swapchain(BloodAndroidRenderer *r) {
         r->recreate_fails++;
         if (!vk_recreate_surface(r)) goto fail;
     }
+#if defined(__ANDROID__)
+    // The last swapchain pinned its buffer size on the window, and `currentExtent` reports that pin,
+    // so a window resized in place (a SurfaceView) would keep the old extent and be stretched.
+    (void)ANativeWindow_setBuffersGeometry(r->window, (int32_t)r->width_px, (int32_t)r->height_px, 0);
+#endif
 
     VkSurfaceCapabilitiesKHR caps;
     VkResult rc = r->vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(r->phys_device, r->surface, &caps);
