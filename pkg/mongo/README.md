@@ -12,7 +12,7 @@ provide { mongo.Db.Live(config) } {
     let books = mongo.collection("books")
     books.insert_one(bson.Doc.new().with_field("title", .String("Dune")).with_field("pages", .Int32(412)))?
     let short = bson.Doc.new().with_field("pages", .Document(bson.Doc.new().with_field("$lte", .Int32(500))))
-    for book in books.find(short, mongo.FindOptions { limit: 20 })? { println(book.to_json(.Simple)) }
+    for book in books.find(short, mongo.FindOptions { limit: 20 })? { std.sys.Stdio.eprintln(book.to_json(.Simple)) }
 }
 ```
 
