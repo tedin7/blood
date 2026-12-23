@@ -55,6 +55,7 @@ priv fn check_spec(spec: Column.Spec) fails { Error } {
     }
     let logical_fits: bool = match spec.logical {
         .Unannotated => true,
+        .Other => false,
         .Utf8 => spec.phys_type == .ByteArray,
         .Int { bits, .. } => (spec.phys_type == .Int32 && (bits == 8 || bits == 16 || bits == 32)) || (spec.phys_type == .Int64 && bits == 64),
     }
@@ -144,7 +145,8 @@ priv fn write_magic(mut w: Writer, mut out: Vec<u8>) {
 /// Append one row group holding every row of `columns` to `out`.
 ///
 /// `columns` follows the order and types given to `Writer.new`, with equal lengths. A refused
-/// call leaves the writer and `out` as they were.
+/// call leaves the writer and `out` as they were. When storing `out` fails, drop the writer: its
+/// footer would name bytes the file does not hold.
 pub fn Writer.write_row_group(mut w: Writer, columns: [Column], mut out: Vec<u8>) fails { Error } {
     let rows: u64 = check_columns(w.specs, columns)?
     write_magic(mut w, mut out)
@@ -168,9 +170,8 @@ pub fn Writer.write_row_group(mut w: Writer, columns: [Column], mut out: Vec<u8>
     })
 }
 
-/// Append the footer and end the file. The writer then starts over: the same columns and options, no
-/// rows and no metadata. A file without row groups is valid and empty.
-pub fn Writer.finish(mut w: Writer, mut out: Vec<u8>) fails { Error } {
+/// Append the footer and end the file. A file without row groups is valid and empty.
+pub fn Writer.finish(move w: Writer, mut out: Vec<u8>) fails { Error } {
     let footer: Vec<u8> = []
     encode_footer(w, mut footer)
     if footer.len() > MAX_FOOTER_BYTES { fail .SizeLimit }
@@ -178,14 +179,11 @@ pub fn Writer.finish(mut w: Writer, mut out: Vec<u8>) fails { Error } {
     out.push_bytes(footer)
     out.push_u32_le(footer.len().to_u32())
     out.push_str("PAR1")
-    w.offset = 0
-    w.num_rows = 0
-    w.row_groups.clear()
-    w.metadata.clear()
 }
 
 /// Spec that writes column `col_idx` the way `meta` describes it: same name, type, nullability and
-/// interpretation, and the encoding family of its first row group.
+/// interpretation, and the encoding family of its first row group. An annotation the writer cannot
+/// store comes back as `.Other`, which `Writer.new` refuses.
 pub fn column_spec(meta: FileMetaData, col_idx: u64) -> Column.Spec fails { Error } {
     check_col_index(meta, col_idx)?
     let leaf: view LeafColumn = meta.leaves[col_idx]
@@ -201,16 +199,8 @@ pub fn column_spec(meta: FileMetaData, col_idx: u64) -> Column.Spec fails { Erro
         name: leaf.name.clone(),
         phys_type: leaf.phys_type,
         type_length: if leaf.phys_type == .FixedLenByteArray { leaf.type_length.to_u64() } else { 0 },
-        logical: logical_from_converted(meta.schema[col_idx + 1].converted_type),
+        logical: meta.schema[col_idx + 1].logical,
         is_optional: leaf.repetition == .Optional,
         encoding,
-    }
-}
-
-priv fn logical_from_converted(code: Option<i32>) -> LogicalType {
-    match code {
-        .Some(0) => .Utf8,
-        .Some(c) if c >= 11 && c <= 18 => .Int { bits: 8u32 << ((c - 11) % 4).to_u32(), is_signed: c >= 15 },
-        _ => .Unannotated,
     }
 }

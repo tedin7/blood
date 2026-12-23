@@ -60,7 +60,8 @@ fn sum_ids(path: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, parqu
 
 `Writer` appends finished bytes to a caller-owned buffer, one row group per call. Store and clear
 the buffer after each call and memory stays at about one row group plus the footer.
-`parquet.io.FileWriter` does this for a file and syncs it in `finish`.
+`parquet.io.FileWriter` does this for a file: it writes under a temporary name beside the target, and
+`finish` syncs it and renames it into place, so the target path never holds a partial file.
 
 ```blood
 fn write_two_groups(path: str) needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
@@ -84,6 +85,9 @@ fn write_two_groups(path: str) needs { std.sys.Fs } fails { std.sys.IoError, par
   `dictionary_bytes` or save nothing.
 - `std.compress.zstd` has one compression level, so `ZSTD` pages cannot trade time for size.
 - A row group that does not match the schema is refused before any byte is written.
+- After a failed write a `FileWriter` stays closed: every later call fails with `WriterClosed`.
+- `column_spec` repeats a column of an existing file. Annotations other than strings and integers
+  come back as `LogicalType.Other`, which the writer refuses.
 
 ## Modules
 
