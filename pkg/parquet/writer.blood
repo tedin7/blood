@@ -57,6 +57,7 @@ priv fn check_spec(spec: Column.Spec) fails { Error } {
         .Unannotated => true,
         .Other => false,
         .Utf8 => spec.phys_type == .ByteArray,
+        .Timestamp { .. } => spec.phys_type == .Int64,
         .Int { bits, .. } => (spec.phys_type == .Int32 && (bits == 8 || bits == 16 || bits == 32)) || (spec.phys_type == .Int64 && bits == 64),
     }
     if !logical_fits {
