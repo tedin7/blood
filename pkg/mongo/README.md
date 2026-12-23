@@ -1,8 +1,8 @@
 # mongo
 
 A MongoDB client in pure Blood: `OP_MSG`, SCRAM-SHA-256 and SCRAM-SHA-1, snappy and zstd wire
-compression, a bounded connection pool, cursors, and bulk writes. It talks to one standalone server
-(MongoDB 4.4 or later).
+compression, a bounded connection pool, cursors, and bulk writes. It talks to one standalone server,
+and is tested with MongoDB 7.0.
 
 > Blood's cryptography is early pre-alpha and unaudited. SCRAM uses `std.crypto`.
 
@@ -125,11 +125,12 @@ characters in the user name and password.
   longer, so the usual outcome is the server's own error 50 and a connection that stays usable.
 - **Broken connections.** A connection serves again only after its whole reply was read and matched to
   the request. After a timeout, a cancellation or a network failure it is closed. Idle connections
-  are checked before use, so a restarted server costs no failed request.
+  are checked before use, so one the server closed in the meantime costs no failed request.
 - **Trying again.** Reads run once more after a network failure, or for as long as
   `serverSelectionTimeoutMS` allows. `find` also starts over once when its cursor is lost, which a
-  cursor you read yourself cannot do. Writes run again only when the server cannot have received them. Otherwise the error is `Network` or `Timeout` with stage `Receive`, and
-  `is_outcome_unknown` is true.
+  cursor you read yourself cannot do. Writes run again only when the server cannot have received
+  them. Otherwise the error is `Network` or `Timeout` with stage `Receive`, and `is_outcome_unknown`
+  is true.
 - **Bulk writes** are divided to fit the server's limits on count and size. When a network failure
   ends a long list, the writes sent before it stay done.
 - **Cancellation.** Cancelling the task scope ends a waiting call with `Cancelled`, and the server
