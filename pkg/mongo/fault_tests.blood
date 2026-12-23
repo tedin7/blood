@@ -1,0 +1,248 @@
+/// What the client does when the connection misbehaves, against a small server that misbehaves on
+/// purpose.
+namespace mongo
+
+/// How the server treats the first command of a connection, after answering `hello`.
+@derive(Copy, Eq)
+priv enum Trick {
+    /// Answers this one and all that follow.
+    Behave,
+    /// Answers, then closes the connection.
+    AnswerOnce,
+    /// Answers a request that was never made.
+    WrongId,
+    /// Sends the first half of the answer and closes.
+    HalfReply,
+    /// Sends the answer twice.
+    Twice,
+    /// Reads the command and says nothing.
+    Silence,
+}
+
+priv fn read_exactly(fd: std.os.Fd, mut into: std.bytes.Bytes, upto: u64) -> bool needs { std.sys.Net } {
+    while into.len() < upto {
+        if (std.sys.Net.recv_upto(fd, mut into, upto - into.len()) ?? 0) == 0 { return false }
+    }
+    true
+}
+
+/// The id of the next request, or `None` when the client has gone.
+priv fn read_request(fd: std.os.Fd) -> Option<u32> needs { std.sys.Net } {
+    let message = std.bytes.Bytes.new()
+    if !read_exactly(fd, mut message, 4) { return .None }
+    let length = std.bytes.load_u32_le(message.view_of(), 0).to_u64()
+    if !read_exactly(fd, mut message, length) { return .None }
+    .Some(std.bytes.load_u32_le(message.view_of(), 4))
+}
+
+priv fn answer(id: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_header(mut out, 1, OP_MSG)
+    out.put_u32_le(8, id)
+    out.push_u32_le(0)
+    out.push_byte(KIND_BODY)
+    let start = open_doc(mut out)
+    push_int32_field(mut out, "maxWireVersion", 21)
+    push_int32_field(mut out, "ok", 1)
+    close_doc(mut out, start)
+    out.put_u32_le(0, out.len().to_u32())
+    out
+}
+
+priv fn say(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } { std.sys.Net.send(fd, bytes) ?? () }
+
+/// Serves one connection and returns how many commands came after `hello`.
+priv fn serve_connection(fd: std.os.Fd, trick: Trick) -> u64 needs { std.sys.Net } {
+    let .Some(hello) = read_request(fd) else { return 0 }
+    say(fd, answer(hello).view_of())
+    let served: u64 = 0
+    while read_request(fd) is .Some(id) {
+        served += 1
+        let reply = answer(id)
+        match trick {
+            .Behave => say(fd, reply.view_of()),
+            .AnswerOnce => {
+                say(fd, reply.view_of())
+                return served
+            }
+            .WrongId => say(fd, answer(id + 100).view_of()),
+            .HalfReply => {
+                say(fd, reply.view_range(0, reply.len() / 2))
+                return served
+            }
+            .Twice => {
+                reply.push_bytes(answer(id).view_of())
+                say(fd, reply.view_of())
+            }
+            .Silence => {}
+        }
+    }
+    served
+}
+
+/// Serves one connection after the other, each with its own trick.
+priv fn serve(listener: std.os.Fd, tricks: Vec<Trick>) -> u64 needs { std.sys.Net } {
+    let served: u64 = 0
+    for trick in tricks {
+        match move (try std.sys.Net.accept(listener)) {
+            .Ok(fd) => {
+                served += serve_connection(fd, trick)
+                std.sys.Net.close_quiet(move fd)
+            }
+            .Err(_) => return served,
+        }
+    }
+    served
+}
+
+priv fn loopback() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+}
+
+test "a reply to another request is an error, and its connection is not used again" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let listener = loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let pool = Pool.open(Config { port: std.sys.Net.local_port(listener)? })?
+        scope {
+            let server = fork { serve(listener, [.WrongId, .Behave]) }
+            provide { Db.Pooled(pool) } {
+                assert (try ping()) is .Err(.Protocol(_))
+                assert (try ping()) is .Ok(_)
+                assert pool.stats().discarded == 1
+            }
+            pool.close()
+            assert server.join_ok() == 2
+        }
+    }
+}
+
+test "a connection with bytes nobody asked for is not used again" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let listener = loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let pool = Pool.open(Config { port: std.sys.Net.local_port(listener)? })?
+        scope {
+            let server = fork { serve(listener, [.Twice, .Behave]) }
+            provide { Db.Pooled(pool) } {
+                match (try ping()) {
+                    .Ok(_) | .Err(.Protocol(_)) => {}
+                    .Err(_) => assert false,
+                }
+                assert (try ping()) is .Ok(_)
+                assert pool.stats().opened == 2
+            }
+            pool.close()
+            assert server.join_ok() == 2
+        }
+    }
+}
+
+test "a read cut off half-way runs again on a new connection" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let listener = loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let pool = Pool.open(Config { port: std.sys.Net.local_port(listener)? })?
+        scope {
+            let server = fork { serve(listener, [.HalfReply, .Behave]) }
+            provide { Db.Pooled(pool) } {
+                assert (try collection("c").estimated_document_count()) is .Ok(_)
+            }
+            pool.close()
+            assert server.join_ok() == 2
+        }
+    }
+}
+
+test "a write cut off half-way is reported as unknown and not sent again" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let listener = loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let pool = Pool.open(Config { port: std.sys.Net.local_port(listener)? })?
+        scope {
+            let server = fork { serve(listener, [.HalfReply]) }
+            provide { Db.Pooled(pool) } {
+                let outcome = try collection("c").delete_many(bson.Doc.new())
+                assert outcome is .Err(e) && e is .Network { stage: .Receive, .. } && e.is_outcome_unknown() && e.is_retryable()
+            }
+            pool.close()
+            assert server.join_ok() == 1
+        }
+    }
+}
+
+test "a write goes through after the server closed the idle connection" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let listener = loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let pool = Pool.open(Config { port: std.sys.Net.local_port(listener)? })?
+        scope {
+            let server = fork { serve(listener, [.AnswerOnce, .Behave]) }
+            provide { Db.Pooled(pool) } {
+                assert (try collection("c").delete_many(bson.Doc.new())) is .Ok(_)
+                std.time.sleep(std.time.millis(50))
+                assert (try collection("c").delete_many(bson.Doc.new())) is .Ok(_)
+            }
+            pool.close()
+            assert server.join_ok() == 2
+        }
+    }
+}
+
+test "a silent server ends in a timeout, and its connection is not used again" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let listener = loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let pool = Pool.open(Config { port: std.sys.Net.local_port(listener)?, socket_timeout_ms: 100 })?
+        scope {
+            let server = fork { serve(listener, [.Silence, .Behave]) }
+            provide { Db.Pooled(pool) } {
+                assert (try ping()) is .Err(.Timeout { stage: .Receive })
+                assert (try ping()) is .Ok(_)
+            }
+            pool.close()
+            assert server.join_ok() == 2
+        }
+    }
+}
+
+test "a caller that finds every connection busy gives up in time" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let listener = loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let pool = Pool.open(Config { port: std.sys.Net.local_port(listener)?, max_pool_size: 1, wait_queue_timeout_ms: 50, socket_timeout_ms: 400 })?
+        scope {
+            let server = fork { serve(listener, [.Silence]) }
+            provide { Db.Pooled(pool) } {
+                scope {
+                    let busy = fork { (try ping()) is .Err(.Timeout { .. }) }
+                    while pool.stats().in_use == 0 { std.time.sleep(std.time.millis(1)) }
+                    assert (try ping()) is .Err(.PoolTimeout)
+                    assert busy.join_ok()
+                }
+            }
+            pool.close()
+            assert server.join_ok() == 1
+        }
+    }
+}
+
+test "cancelling the scope frees a caller that waits for a reply" {
+    provide { std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let listener = loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let pool = Pool.open(Config { port: std.sys.Net.local_port(listener)? })?
+        scope {
+            let server = fork { serve(listener, [.Silence]) }
+            provide { Db.Pooled(pool) } {
+                let started = std.sys.Clock.now()
+                let outcome = try { with_timeout(std.time.millis(100)) { ping() ?? () }; false } catch { _ => true }
+                assert outcome
+                assert std.sys.Clock.now() - started < 2_000_000_000
+                assert pool.stats().discarded == 1
+            }
+            pool.close()
+            assert server.join_ok() == 1
+        }
+    }
+}
