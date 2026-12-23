@@ -88,6 +88,13 @@ test "integer extremes survive delta encoding at every bit width" {
     assert survives(Column.from_i32s(move narrow), .DeltaBinaryPacked)?
 }
 
+test "a value far larger than a page survives" {
+    let c = Column.byte_array()
+    c.push_bytes(Vec.filled(5_000_000, 0u8))
+    c.push_bytes(std.bytes.of_str("tail"))
+    assert survives(c, .Plain)?
+}
+
 test "doubles keep NaN, infinities and the sign of zero" {
     let c = Column.double()
     for v in [std.f64.from_bits(0x7ff8_0000_0000_0001), 1.0 / 0.0, -1.0 / 0.0, 0.0, -0.0, 5e-324] { c.push_f64(v) }
@@ -120,6 +127,17 @@ test "files without rows stay readable" {
     let empty = write_file([spec("n", .Int64, .RleDictionary)], Writer.Options {}, [[Column.int64()]])?
     let sc = QueryScratch.new()
     assert read_column_slice(empty, read_metadata_slice(empty)?, 0, 0, mut sc)?.is_empty()
+}
+
+test "an empty chunk without a data page reads as no rows" {
+    let file = write_file([spec("n", .Int64, .Plain)], Writer.Options {}, [[Column.int64()]])?
+    let meta = read_metadata_slice(file)?
+    let .Some(cm) = meta.row_groups[0].columns[0].meta_data.take() else { assert false; return }
+    cm.data_page_offset = 0
+    meta.row_groups[0].columns[0].meta_data = .Some(move cm)
+    let sc = QueryScratch.new()
+    assert read_column_slice(file, meta, 0, 0, mut sc)?.is_empty()
+    assert sum_column_slice(file, meta, 0)?.count == 0
 }
 
 test "a dictionary is used only when it saves space" {

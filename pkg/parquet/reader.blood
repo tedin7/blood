@@ -151,6 +151,8 @@ priv fn resolve_chunk_loc(
     if nvals != rg_rows {
         fail .InvalidPage
     }
+    // Some writers give an empty chunk no data page, and a data page offset of 0.
+    if nvals == 0 { return (cm.codec, 0, 0, 0) }
     let (start, clen) = column_chunk_span(cm, file_len)?
     (cm.codec, nvals, start, clen)
 }

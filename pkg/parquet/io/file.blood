@@ -9,38 +9,20 @@ pub linear struct FileReader {
     priv scratch: parquet.QueryScratch,
 }
 
-/// Footer and length of the file behind `fd`. Failures of the two kinds stay apart so `open` can
-/// close the descriptor and pass either one on.
-priv fn read_footer(fd: std.os.Fd) -> Result<(parquet.FileMetaData, u64), parquet.Error>
-    needs { std.sys.Fs } fails { std.sys.IoError } {
-    let file_len = std.sys.Fs.size(fd)?
-    if file_len < 12 { return .Err(parquet.Error.Truncated) }
-    let tail = std.sys.Fs.read_exact_at(fd, file_len - 8, 8)?
-    let range: Result<parquet.ByteRange, parquet.Error> = try parquet.footer_range(tail, file_len)
-    match range {
-        .Ok(r) => {
-            let footer = std.sys.Fs.read_exact_at(fd, r.at, r.len)?
-            try { (parquet.parse_footer(footer)?, file_len) }
-        },
-        .Err(e) => .Err(e),
-    }
+priv fn read_footer(fd: std.os.Fd, file_len: u64) -> parquet.FileMetaData
+    needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
+    if file_len < 12 { fail parquet.Error.Truncated }
+    let range = parquet.footer_range(std.sys.Fs.read_exact_at(fd, file_len - 8, 8)?, file_len)?
+    parquet.parse_footer(std.sys.Fs.read_exact_at(fd, range.at, range.len)?)?
 }
 
 /// Open `path` and parse its footer.
 pub fn FileReader.open(path: str) -> FileReader needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
     let fd = std.sys.Fs.open(path, .Read)?
-    let read: Result<Result<(parquet.FileMetaData, u64), parquet.Error>, std.sys.IoError> = try read_footer(fd)
-    match read {
-        .Ok(.Ok((meta, file_len))) => FileReader { fd, file_len, meta, scratch: parquet.QueryScratch.new() },
-        .Ok(.Err(e)) => {
-            std.sys.close_quiet(move fd)
-            fail e
-        },
-        .Err(e) => {
-            std.sys.close_quiet(move fd)
-            fail e
-        },
-    }
+    errdefer std.sys.close_quiet(move fd)
+    let file_len = std.sys.Fs.size(fd)?
+    let meta = read_footer(fd, file_len)?
+    FileReader { fd, file_len, meta, scratch: parquet.QueryScratch.new() }
 }
 
 pub fn FileReader.metadata(r: FileReader) -> view parquet.FileMetaData { r.meta }
