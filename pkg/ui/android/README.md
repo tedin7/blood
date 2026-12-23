@@ -10,6 +10,7 @@ Pure-Blood Android surface driver (`namespace ui.android`; `caps: []`) pairing `
 - `android_tests.blood` — pure unit tests
 - `host/android_renderer.h` — pluggable C23 renderer vtable (`BloodAndroidRendererOps`) and `blood_android_set_renderer_ops` registration hook (defaults to an inert headless fallback when unset)
 - `host/native_activity.c` — C23 `ANativeActivity` host shell (`ALooper`, `AInputQueue`, `AChoreographer`, soft keyboard toggles, Back, instance-state snapshot round-trip, and handle-keyed synchronous `WindowHost` ABI bridge)
+- `host/view_host.c` with `host/java/blood/ui/BloodView.java` — alternative host that puts the surface in an ordinary Android `View` and gives screen readers its nodes (see [Accessibility and embedding in a View](#accessibility-and-embedding-in-a-view)); link it instead of `native_activity.c`
 - `host/bootstrap_android.c` — opt-in `__attribute__((constructor))` translation unit that auto-registers `blood_android_vulkan_renderer_ops()` during `dlopen` for zero-Java `android:hasCode="false"` `NativeActivity` APKs (list it in `c_sources` so `.init_array` is retained; omit for headless or custom registration)
 - `host/vulkan_android.{h,c}`, `host/vulkan_text_android.{h,c}`, `host/shaders_spv.h`, `host/shaders_text_spv.h`, and `host/shaders/{quad,text}.{vert,frag}` — C23 Vulkan 1.1 `VK_KHR_android_surface` quad and text renderer (`blood_android_vulkan_renderer_ops`, `blood_android_vulkan_set_jvm`); dynamically loads `libvulkan.so` on `create` (no `-lvulkan` link dependency), unpacks `QuadInst` with portable IEEE-754 binary16 decoding, uploads dirty rows of a `VK_FORMAT_R8_UNORM` text atlas before the render pass, and draws quads and text interleaved by `(layer, draw_band)`. Call `blood_android_vulkan_set_jvm(vm)` before renderer creation to enable JNI-backed text shaping and metrics (passing `NULL` keeps quad-only mode)
 - `host/text_android.{h,c}` — C23 JNI text measurement, font metrics, and R8 alpha rasterization backend for Android API 28+ (`android.graphics.{Paint,Typeface,Rect,Bitmap,Canvas}`); strictly decodes RFC 3629 UTF-8 to UTF-16 and requires no `-ljnigraphics` link dependency
@@ -98,6 +99,38 @@ llvm-nm -D --defined-only libapp.so
 The dynamic symbol table contains `ANativeActivity_onCreate`. Android `cdylib`s also export `JNI_OnLoad` or `JNI_OnUnload` when your C code defines it. The NDK provides `llvm-nm` under `toolchains/llvm/prebuilt/<host-tag>/bin/`.
 
 `bootstrap_android.c` registers `blood_android_vulkan_renderer_ops()` during `dlopen`, and `ANativeActivity_onCreate` forwards `activity->vm` automatically. For custom registration, omit that source and call `blood_android_vulkan_set_jvm(vm)` and `blood_android_set_renderer_ops(...)`. Without `bootstrap_android.c` or a manual call, the host uses the inert headless fallback.
+
+## Accessibility and embedding in a View
+
+A screen reader can't read a `NativeActivity` app: Android asks a Java `View` for its nodes, and `NativeActivity` has no native hook for that, so `native_activity.c` drops them. If the app needs TalkBack, use `BloodView`, which also lets the surface sit in any activity, dialog or overlay window. It needs Android 11 (API 30) and a Java class in the APK (`android:hasCode` must not be `false`).
+
+It adds:
+
+- one virtual node for each visible Blood node, with its text, role, state, bounds and click action, scrolling, and speech from `Window.a11y_announce`
+- a real `EditText` over the focused field, so suggestions, composition, selection handles and the clipboard work
+- fling, Back through `onBack()`, saved state, and a new renderer after device loss
+
+The app library exports the same four `AndroidApp.h` functions. In `c_sources`, list `android/host/view_host.c` instead of `android/host/native_activity.c`. A Blood `cdylib` hides C symbols, so forward `JNI_OnLoad` from the app, and add it and `blood_android_view_onload` to `ffi.symbols`:
+
+```blood
+pub extern service AndroidView {
+    fn onload(vm: u64) -> i32 = "blood_android_view_onload"
+}
+
+@export("JNI_OnLoad")
+pub fn onload(vm: u64, _reserved: u64) -> i32 {
+    provide { AndroidView } { AndroidView.onload(vm) }
+}
+```
+
+Copy `BloodView.java` into the Android project, call `System.loadLibrary`, then create the view:
+
+```java
+System.loadLibrary("app");
+setContentView(new blood.ui.BloodView(this));
+```
+
+Not covered yet: hardware keys other than Back, window insets (pad the view itself), and nested nodes (the tree is flat, in reading order).
 
 ## Check & test
 
