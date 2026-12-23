@@ -52,14 +52,19 @@ priv fn pike_prev_dl(alpha: Alphabet, d: [u8], pos: u64) -> u64 {
 /// Grow `w`'s reusable arrays only if smaller than required (no-op on warm reuse).
 priv fn pike_ensure_work(prog: PikeProg, mut w: PikeWork, nslots: u64) {
     let nops: u64 = prog.ops.len()
-    if w.seen.len() < nops { w.seen.reserve(nops - w.seen.len()) }
-    while w.seen.len() < nops { w.seen.push(0u32) }
-    if w.nxt_seen.len() < nops { w.nxt_seen.reserve(nops - w.nxt_seen.len()) }
-    while w.nxt_seen.len() < nops { w.nxt_seen.push(0u32) }
-    if w.scratch.len() < nslots { w.scratch.reserve(nslots - w.scratch.len()) }
-    while w.scratch.len() < nslots { w.scratch.push(PIKE_UNSET) }
-    if w.best_slots.len() < nslots { w.best_slots.reserve(nslots - w.best_slots.len()) }
-    while w.best_slots.len() < nslots { w.best_slots.push(PIKE_UNSET) }
+    // At most one thread per instruction. Both sides of the swap get that room at once, so a warm
+    // search never allocates, whichever side it ends on.
+    w.cur_pc.reserve(nops)
+    w.nxt_pc.reserve(nops)
+    if nslots > 0 {
+        w.cur_row.reserve(nops)
+        w.nxt_row.reserve(nops)
+        w.rows.reserve(4 * nslots)
+    }
+    if w.seen.len() < nops { w.seen = std.buf.filled<u32>(nops, 0u32); w.gen = 0u32 }
+    if w.nxt_seen.len() < nops { w.nxt_seen = std.buf.filled<u32>(nops, 0u32); w.nxt_gen = 0u32 }
+    if w.scratch.len() < nslots { w.scratch = std.buf.filled<u64>(nslots, PIKE_UNSET) }
+    if w.best_slots.len() < nslots { w.best_slots = std.buf.filled<u64>(nslots, PIKE_UNSET) }
 }
 
 @inline
@@ -73,27 +78,125 @@ priv fn pike_bump_gen(mut seen: buf<u32>, mut gen: u32) -> u32 {
     gen
 }
 
+/// Drop every thread and every slot row, keeping the buffers.
+@inline
+priv fn pike_clear_threads(mut w: PikeWork) {
+    std.buf.truncate<u32>(mut w.cur_pc, 0)
+    std.buf.truncate<u32>(mut w.cur_row, 0)
+    std.buf.truncate<u32>(mut w.nxt_pc, 0)
+    std.buf.truncate<u32>(mut w.nxt_row, 0)
+    std.buf.truncate<u64>(mut w.rows, 0)
+    std.buf.truncate<u32>(mut w.row_refs, 0)
+    std.buf.truncate<u32>(mut w.row_free, 0)
+}
+
+/// A row nobody else holds, with one reference. The caller fills its slots.
+@inline
+priv fn pike_take_row(mut w: PikeWork, nslots: u64) -> u32 {
+    if w.row_free.len() > 0 {
+        let row: u32 = w.row_free.pop()
+        w.row_refs.set(row.to_u64(), 1u32)
+        return row
+    }
+    let row: u32 = w.row_refs.len().to_u32()
+    w.row_refs.push(1u32)
+    for _s in 0..nslots { w.rows.push(PIKE_UNSET) }
+    row
+}
+
+@inline
+@overflow(wrap)
+priv fn pike_drop_row(mut w: PikeWork, row: u32, nslots: u64) {
+    if nslots == 0 { return }
+    let refs: u32 = w.row_refs.get(row.to_u64()) - 1u32
+    w.row_refs.set(row.to_u64(), refs)
+    if refs == 0u32 { w.row_free.push(row) }
+}
+
+/// Queue instruction `to` for the next position unless a higher-priority thread already did.
+/// Slots are copied only when this path recorded one: `w.undo_slot` holds the pending `Save`s,
+/// and `w.scratch` the slots with them applied. Any other path shares `row`.
+@inline
+@overflow(wrap)
+priv fn pike_queue(mut w: PikeWork, to: u32, row: u32, nslots: u64) {
+    if w.nxt_seen.get(to.to_u64()) == w.nxt_gen { return }
+    w.nxt_seen.set(to.to_u64(), w.nxt_gen)
+    w.nxt_pc.push(to)
+    if nslots == 0 { return }
+    if w.undo_slot.len() == 0 {
+        w.row_refs.set(row.to_u64(), w.row_refs.get(row.to_u64()) + 1u32)
+        w.nxt_row.push(row)
+        return
+    }
+    let own: u32 = pike_take_row(mut w, nslots)
+    let base: u64 = own.to_u64() * nslots
+    for s in 0..nslots { w.rows.set(base + s, w.scratch.get(s)) }
+    w.nxt_row.push(own)
+}
+
+/// Every thread has moved on: free the rows only this position held and make the queue current.
+@inline
+@overflow(wrap)
+priv fn pike_advance(mut w: PikeWork, nslots: u64) {
+    if nslots > 0 {
+        for ti in 0..w.cur_row.len() { pike_drop_row(mut w, w.cur_row.get(ti), nslots) }
+    }
+    let pcs: buf<u32> = move w.cur_pc
+    w.cur_pc = move w.nxt_pc
+    w.nxt_pc = move pcs
+    let rows: buf<u32> = move w.cur_row
+    w.cur_row = move w.nxt_row
+    w.nxt_row = move rows
+    std.buf.truncate<u32>(mut w.nxt_pc, 0)
+    std.buf.truncate<u32>(mut w.nxt_row, 0)
+}
+
 /// A seed is the only writer of group zero's start. Earlier starts have already
 /// completed their closure at this byte; if one reached the entry instruction,
 /// a fresh start cannot win at it. Re-entry *inside* a closure still uses Loop.exit.
+/// Returns the row of the fresh start.
 @inline
-priv fn pike_seed(mut w: PikeWork, entry: u32, at: u64, nslots: u64) -> bool {
-    if w.seen.get(entry.to_u64()) == w.gen { return false }
-    if nslots > 0 {
-        w.scratch.set(0, at)
-        for s in 1..nslots { w.scratch.set(s, PIKE_UNSET) }
+priv fn pike_seed(mut w: PikeWork, entry: u32, at: u64, nslots: u64) -> Option<u32> {
+    if w.seen.get(entry.to_u64()) == w.gen { return .None }
+    if nslots == 0 { return .Some(0u32) }
+    let row: u32 = pike_take_row(mut w, nslots)
+    let base: u64 = row.to_u64() * nslots
+    w.rows.set(base, at)
+    for s in 1..nslots { w.rows.set(base + s, PIKE_UNSET) }
+    .Some(row)
+}
+
+/// Record a pending `Save` in `w.scratch`. The first `Save` of a closure loads `row` there; undoing
+/// a path puts those slots back, so later paths of the same closure do not load it again.
+@inline
+@overflow(wrap)
+priv fn pike_save(mut w: PikeWork, slot: u16, at: u64, row: u32, nslots: u64, mut loaded: bool) {
+    let sl: u64 = slot.to_u64()
+    if sl >= nslots { return }
+    if !loaded {
+        let base: u64 = row.to_u64() * nslots
+        for s in 0..nslots { w.scratch.set(s, w.rows.get(base + s)) }
+        loaded = true
     }
-    true
+    w.undo_slot.push(slot)
+    w.undo_val.push(w.scratch.get(sl))
+    w.stack_pc.push(PIKE_UNDO_TAG)
+    w.scratch.set(sl, at)
 }
 
 /// Only a winning thread needs the end of group zero. An empty-match probe has
 /// no slots at all.
 @inline
-priv fn pike_accept(mut w: PikeWork, at: u64, nslots: u64) {
+@overflow(wrap)
+priv fn pike_accept(mut w: PikeWork, at: u64, row: u32, nslots: u64) {
     if nslots == 0 { return }
-    w.best_slots.set(0, w.scratch.get(0))
+    if w.undo_slot.len() == 0 {
+        let base: u64 = row.to_u64() * nslots
+        for s in 0..nslots { w.best_slots.set(s, w.rows.get(base + s)) }
+    } else {
+        for s in 0..nslots { w.best_slots.set(s, w.scratch.get(s)) }
+    }
     w.best_slots.set(1, at)
-    for s in 2..nslots { w.best_slots.set(s, w.scratch.get(s)) }
 }
 
 @inline
@@ -108,110 +211,106 @@ priv fn pike_accept_longest(mut w: PikeWork, lo: u64, at: u64, nslots: u64) {
 @overflow(wrap)
 priv fn pike_add_thread(
     prog: PikeProg, mut w: PikeWork, ops: [PikeOp], d: [u8],
-    start_pc: u32, at: u64, prev_cls: u64, prev_dl: u64, next_cls: u64,
+    start_pc: u32, row: u32, at: u64, prev_cls: u64, prev_dl: u64, next_cls: u64,
     nslots: u64, full: bool,
 ) -> bool {
     std.buf.truncate<u32>(mut w.stack_pc, 0)
     std.buf.truncate<u16>(mut w.undo_slot, 0)
     std.buf.truncate<u64>(mut w.undo_val, 0)
-    w.stack_pc.push(start_pc)
+    let loaded: bool = false
     let longest: bool = prog.longest && !full && nslots == 2
     let found: bool = false
     let gen: u32 = w.gen
-    while w.stack_pc.len() > 0 {
-        let pc: u32 = w.stack_pc.pop()
-        if pc == PIKE_UNDO_TAG {
-            let sl: u64 = w.undo_slot.pop().to_u64()
-            let old: u64 = w.undo_val.pop()
-            w.scratch.set(sl, old)
-            continue
-        }
+    let pc: u32 = start_pc
+    loop {
         let pcu: u64 = pc.to_u64()
         if w.seen.get(pcu) == gen {
-            if ops[pcu] is PikeOp.Loop { exit } { w.stack_pc.push(exit) }
-            continue
-        }
-        w.seen.set(pcu, gen)
-        match ops[pcu] {
-            PikeOp.Match => {
-                if !full || at == d.len {
-                    if !longest {
-                        pike_accept(mut w, at, nslots)
-                        return true
+            if ops[pcu] is PikeOp.Loop { exit } { pc = exit; continue }
+        } else {
+            w.seen.set(pcu, gen)
+            match ops[pcu] {
+                PikeOp.Match => {
+                    if !full || at == d.len {
+                        if !longest {
+                            pike_accept(mut w, at, row, nslots)
+                            return true
+                        }
+                        found = true
                     }
-                    found = true
-                }
-            },
-            PikeOp.Sym { mask, .. } => {
-                // Only a symbol that matches the scalar at `at` can advance; keep its
-                // capture copy off the dead branch. `seen` was stamped above, so revisits
-                // still collapse identically.
-                if next_cls < 64u64 && ((mask >> next_cls) & 1u64) != 0 {
-                    w.cur_pc.push(pc)
-                    for s in 0..nslots { w.cur_slots.push(w.scratch.get(s)) }
-                }
-            },
-            PikeOp.Fork { first, second } => {
-                w.stack_pc.push(second)
-                w.stack_pc.push(first)
-            },
-            PikeOp.Loop { first, second, .. } => {
-                w.stack_pc.push(second)
-                w.stack_pc.push(first)
-            },
-            PikeOp.Save { slot, to } => {
-                let sl: u64 = slot.to_u64()
-                if sl < nslots {
-                    w.undo_slot.push(slot)
-                    w.undo_val.push(w.scratch.get(sl))
-                    w.stack_pc.push(PIKE_UNDO_TAG)
-                    w.scratch.set(sl, at)
-                }
-                w.stack_pc.push(to)
-            },
-            PikeOp.Assert { kind, to } => {
-                if pike_assertion(kind, d, at) { w.stack_pc.push(to) }
-            },
-            PikeOp.Ahead { mask, inv, to } => {
-                let ok: bool = if next_cls <= prog.eof_cls {
-                    ((mask >> next_cls) & 1u64) != 0
-                } else {
-                    inv
-                }
-                if ok { w.stack_pc.push(to) }
-            },
-            PikeOp.WordBound { mask, kind, unicode, to } => {
-                let pc: u64 = if unicode { prev_dl } else { prev_cls }
-                let pw: bool = pc < prog.eof_cls && ((mask >> pc) & 1u64) != 0
-                let nw: bool = next_cls < prog.eof_cls && ((mask >> next_cls) & 1u64) != 0
-                let ok: bool = match kind {
-                    WordBoundKind.Boundary => pw != nw,
-                    WordBoundKind.NotBoundary => if unicode {
-                        let prev_ok: bool = at == 0 || prev_dl < prog.eof_cls
-                        let next_ok: bool = at == d.len || next_cls < prog.eof_cls
-                        prev_ok && next_ok && pw == nw
+                },
+                PikeOp.Sym { mask, to } => {
+                    // Only a symbol that matches the scalar at `at` can advance. `seen` was stamped
+                    // above, so revisits still collapse identically.
+                    if next_cls < 64u64 && ((mask >> next_cls) & 1u64) != 0 { pike_queue(mut w, to, row, nslots) }
+                },
+                PikeOp.Fork { first, second } | PikeOp.Loop { first, second, .. } => {
+                    if ops[first.to_u64()] is PikeOp.Sym { mask, to } {
+                        if next_cls < 64u64 && ((mask >> next_cls) & 1u64) != 0 { pike_queue(mut w, to, row, nslots) }
+                        pc = second
                     } else {
-                        pw == nw
-                    },
-                    WordBoundKind.Start => !pw && nw,
-                    WordBoundKind.End => pw && !nw,
-                    WordBoundKind.StartHalf => !pw,
-                    WordBoundKind.EndHalf => !nw,
-                }
-                if ok { w.stack_pc.push(to) }
-            },
-            PikeOp.PrevNotWord { mask, inv, to } => {
-                // `PIKE_CLS_NONE` is an ill-formed byte: non-word only where `inv` says so, since
-                // byte-mode (`--no-unicode`) boundaries read raw bytes and Unicode ones refuse them.
-                let ok: bool = at == 0 || (inv && prev_cls == PIKE_CLS_NONE) || (prev_cls < prog.eof_cls && ((mask >> prev_cls) & 1u64) == 0)
-                if ok { w.stack_pc.push(to) }
-            },
-            PikeOp.NextNotWord { mask, inv, to } => {
-                let ok: bool = (inv && next_cls == PIKE_CLS_NONE) || (next_cls <= prog.eof_cls && ((mask >> next_cls) & 1u64) == 0)
-                if ok { w.stack_pc.push(to) }
-            },
-            _ => (),
+                        w.stack_pc.push(second)
+                        pc = first
+                    }
+                    continue
+                },
+                PikeOp.Save { slot, to } => {
+                    pike_save(mut w, slot, at, row, nslots, mut loaded)
+                    pc = to
+                    continue
+                },
+                PikeOp.Assert { kind, to } => {
+                    if pike_assertion(kind, d, at) { pc = to; continue }
+                },
+                PikeOp.Ahead { mask, inv, to } => {
+                    let ok: bool = if next_cls <= prog.eof_cls {
+                        ((mask >> next_cls) & 1u64) != 0
+                    } else {
+                        inv
+                    }
+                    if ok { pc = to; continue }
+                },
+                PikeOp.WordBound { mask, kind, unicode, to } => {
+                    let before: u64 = if unicode { prev_dl } else { prev_cls }
+                    let pw: bool = before < prog.eof_cls && ((mask >> before) & 1u64) != 0
+                    let nw: bool = next_cls < prog.eof_cls && ((mask >> next_cls) & 1u64) != 0
+                    let ok: bool = match kind {
+                        WordBoundKind.Boundary => pw != nw,
+                        WordBoundKind.NotBoundary => if unicode {
+                            let prev_ok: bool = at == 0 || prev_dl < prog.eof_cls
+                            let next_ok: bool = at == d.len || next_cls < prog.eof_cls
+                            prev_ok && next_ok && pw == nw
+                        } else {
+                            pw == nw
+                        },
+                        WordBoundKind.Start => !pw && nw,
+                        WordBoundKind.End => pw && !nw,
+                        WordBoundKind.StartHalf => !pw,
+                        WordBoundKind.EndHalf => !nw,
+                    }
+                    if ok { pc = to; continue }
+                },
+                PikeOp.PrevNotWord { mask, inv, to } => {
+                    // `PIKE_CLS_NONE` is an ill-formed byte: non-word only where `inv` says so, since
+                    // byte-mode (`--no-unicode`) boundaries read raw bytes and Unicode ones refuse them.
+                    let ok: bool = at == 0 || (inv && prev_cls == PIKE_CLS_NONE) || (prev_cls < prog.eof_cls && ((mask >> prev_cls) & 1u64) == 0)
+                    if ok { pc = to; continue }
+                },
+                PikeOp.NextNotWord { mask, inv, to } => {
+                    let ok: bool = (inv && next_cls == PIKE_CLS_NONE) || (next_cls <= prog.eof_cls && ((mask >> next_cls) & 1u64) == 0)
+                    if ok { pc = to; continue }
+                },
+                _ => (),
+            }
         }
+        // This path ends here: undo its saves back to the next waiting one.
+        let resumed: bool = false
+        while w.stack_pc.len() > 0 {
+            pc = w.stack_pc.pop()
+            if pc != PIKE_UNDO_TAG { resumed = true; break }
+            let sl: u64 = w.undo_slot.pop().to_u64()
+            w.scratch.set(sl, w.undo_val.pop())
+        }
+        if !resumed { break }
     }
     found
 }
@@ -293,104 +392,97 @@ priv fn pike_raw_set_matches_at(s: Set, d: [u8], at: u64, raw_ill: bool) -> bool
 @overflow(wrap)
 priv fn pike_add_thread_raw(
     prog: PikeProg, mut w: PikeWork, ops: [PikeOp], d: [u8],
-    start_pc: u32, at: u64, nslots: u64, full: bool,
+    start_pc: u32, row: u32, at: u64, nslots: u64, full: bool,
 ) -> bool {
     std.buf.truncate<u32>(mut w.stack_pc, 0)
     std.buf.truncate<u16>(mut w.undo_slot, 0)
     std.buf.truncate<u64>(mut w.undo_val, 0)
-    w.stack_pc.push(start_pc)
+    let loaded: bool = false
     let longest: bool = prog.longest && !full && nslots == 2
     let found: bool = false
     let gen: u32 = w.gen
-    while w.stack_pc.len() > 0 {
-        let pc: u32 = w.stack_pc.pop()
-        if pc == PIKE_UNDO_TAG {
-            let sl: u64 = w.undo_slot.pop().to_u64()
-            let old: u64 = w.undo_val.pop()
-            w.scratch.set(sl, old)
-            continue
-        }
+    let pc: u32 = start_pc
+    loop {
         let pcu: u64 = pc.to_u64()
         if w.seen.get(pcu) == gen {
-            if ops[pcu] is PikeOp.Loop { exit } { w.stack_pc.push(exit) }
-            continue
-        }
-        w.seen.set(pcu, gen)
-        match ops[pcu] {
-            PikeOp.Match => {
-                if !full || at == d.len {
-                    if !longest {
-                        pike_accept(mut w, at, nslots)
-                        return true
+            if ops[pcu] is PikeOp.Loop { exit } { pc = exit; continue }
+        } else {
+            w.seen.set(pcu, gen)
+            match ops[pcu] {
+                PikeOp.Match => {
+                    if !full || at == d.len {
+                        if !longest {
+                            pike_accept(mut w, at, row, nslots)
+                            return true
+                        }
+                        found = true
                     }
-                    found = true
-                }
-            },
-            PikeOp.ByteSym { set_id, .. } => {
-                // Filter raw-byte branches against `d[at]` before copying capture slots.
-                if at < d.len && byte_mask256_holds(prog.byte_sets.get(set_id.to_u64()), d[at]) {
-                    w.cur_pc.push(pc)
-                    for s in 0..nslots { w.cur_slots.push(w.scratch.get(s)) }
-                }
-            },
-            PikeOp.IllByteSym { set_id, .. } => {
-                if at < d.len && byte_mask256_holds(prog.byte_sets.get(set_id.to_u64()), d[at])
-                    && match_utf8(d, at) == 0 && align_utf8_ceil(d, at) == at
-                {
-                    w.cur_pc.push(pc)
-                    for s in 0..nslots { w.cur_slots.push(w.scratch.get(s)) }
-                }
-            },
-            PikeOp.Fork { first, second } => {
-                w.stack_pc.push(second)
-                w.stack_pc.push(first)
-            },
-            PikeOp.Loop { first, second, .. } => {
-                w.stack_pc.push(second)
-                w.stack_pc.push(first)
-            },
-            PikeOp.Save { slot, to } => {
-                let sl: u64 = slot.to_u64()
-                if sl < nslots {
-                    w.undo_slot.push(slot)
-                    w.undo_val.push(w.scratch.get(sl))
-                    w.stack_pc.push(PIKE_UNDO_TAG)
-                    w.scratch.set(sl, at)
-                }
-                w.stack_pc.push(to)
-            },
-            PikeOp.Assert { kind, to } => {
-                if pike_assertion(kind, d, at) { w.stack_pc.push(to) }
-            },
-            PikeOp.RawNot { set_id, reject_ill, to } => {
-                let bad_utf8: bool = reject_ill && at < d.len && d[at] >= 128u8 && match_utf8(d, at) == 0
-                if !bad_utf8 && !pike_raw_set_matches_at(prog.raw_not_sets.get(set_id.to_u64()), d, at, prog.raw_ill) {
-                    w.stack_pc.push(to)
-                }
-            },
-            PikeOp.RawWordBound { unicode, kind, to } => {
-                let (pv, pw): (bool, bool) = pike_raw_prev_word(d, at, unicode, unicode)
-                let (nv, nw): (bool, bool) = pike_raw_next_word(d, at, unicode)
-                let ok: bool = match kind {
-                    WordBoundKind.Boundary => pw != nw,
-                    WordBoundKind.NotBoundary => if unicode { pv && nv && pw == nw } else { pw == nw },
-                    WordBoundKind.Start => !pw && nw,
-                    WordBoundKind.End => pw && !nw,
-                    WordBoundKind.StartHalf => !pw,
-                    WordBoundKind.EndHalf => !nw,
-                }
-                if ok { w.stack_pc.push(to) }
-            },
-            PikeOp.RawPrevNotWord { unicode, to } => {
-                let (pv, pw): (bool, bool) = pike_raw_prev_word(d, at, unicode, false)
-                if pv && !pw { w.stack_pc.push(to) }
-            },
-            PikeOp.RawNextNotWord { unicode, to } => {
-                let (nv, nw): (bool, bool) = pike_raw_next_word(d, at, unicode)
-                if nv && !nw { w.stack_pc.push(to) }
-            },
-            _ => (),
+                },
+                PikeOp.ByteSym { set_id, to } => {
+                    if at < d.len && byte_mask256_holds(prog.byte_sets.get(set_id.to_u64()), d[at]) {
+                        pike_queue(mut w, to, row, nslots)
+                    }
+                },
+                PikeOp.IllByteSym { set_id, to } => {
+                    if at < d.len && byte_mask256_holds(prog.byte_sets.get(set_id.to_u64()), d[at])
+                        && match_utf8(d, at) == 0 && align_utf8_ceil(d, at) == at
+                    {
+                        pike_queue(mut w, to, row, nslots)
+                    }
+                },
+                PikeOp.Fork { first, second } | PikeOp.Loop { first, second, .. } => {
+                    w.stack_pc.push(second)
+                    pc = first
+                    continue
+                },
+                PikeOp.Save { slot, to } => {
+                    pike_save(mut w, slot, at, row, nslots, mut loaded)
+                    pc = to
+                    continue
+                },
+                PikeOp.Assert { kind, to } => {
+                    if pike_assertion(kind, d, at) { pc = to; continue }
+                },
+                PikeOp.RawNot { set_id, reject_ill, to } => {
+                    let bad_utf8: bool = reject_ill && at < d.len && d[at] >= 128u8 && match_utf8(d, at) == 0
+                    if !bad_utf8 && !pike_raw_set_matches_at(prog.raw_not_sets.get(set_id.to_u64()), d, at, prog.raw_ill) {
+                        pc = to
+                        continue
+                    }
+                },
+                PikeOp.RawWordBound { unicode, kind, to } => {
+                    let (pv, pw): (bool, bool) = pike_raw_prev_word(d, at, unicode, unicode)
+                    let (nv, nw): (bool, bool) = pike_raw_next_word(d, at, unicode)
+                    let ok: bool = match kind {
+                        WordBoundKind.Boundary => pw != nw,
+                        WordBoundKind.NotBoundary => if unicode { pv && nv && pw == nw } else { pw == nw },
+                        WordBoundKind.Start => !pw && nw,
+                        WordBoundKind.End => pw && !nw,
+                        WordBoundKind.StartHalf => !pw,
+                        WordBoundKind.EndHalf => !nw,
+                    }
+                    if ok { pc = to; continue }
+                },
+                PikeOp.RawPrevNotWord { unicode, to } => {
+                    let (pv, pw): (bool, bool) = pike_raw_prev_word(d, at, unicode, false)
+                    if pv && !pw { pc = to; continue }
+                },
+                PikeOp.RawNextNotWord { unicode, to } => {
+                    let (nv, nw): (bool, bool) = pike_raw_next_word(d, at, unicode)
+                    if nv && !nw { pc = to; continue }
+                },
+                _ => (),
+            }
         }
+        // This path ends here: undo its saves back to the next waiting one.
+        let resumed: bool = false
+        while w.stack_pc.len() > 0 {
+            pc = w.stack_pc.pop()
+            if pc != PIKE_UNDO_TAG { resumed = true; break }
+            let sl: u64 = w.undo_slot.pop().to_u64()
+            w.scratch.set(sl, w.undo_val.pop())
+        }
+        if !resumed { break }
     }
     found
 }
@@ -403,12 +495,10 @@ priv fn pike_exec_raw(
     if from > d.len || prog.ops.len() == 0 { return false }
     if (prog.anchored || full) && from > 0 { return false }
     if d.len - from < prog.min_bytes { return false }
+    pike_clear_threads(mut w)
     pike_ensure_work(prog, mut w, nslots)
-    std.buf.truncate<u32>(mut w.raw_cur_pc, 0)
-    std.buf.truncate<u64>(mut w.raw_cur_slots, 0)
     for s in 0..nslots { w.best_slots.set(s, PIKE_UNSET) }
     let ops: [PikeOp] = prog.ops.slice(0, prog.ops.len())
-    let bsets: [ByteMask256] = prog.byte_sets.slice(0, prog.byte_sets.len())
     let anchored: bool = prog.anchored || full || start_only
     let use_inner: bool = !anchored && inner_ready(prog.inner, d, from)
     let use_lead: bool = !anchored && !use_inner && !(prog.lead is LeadSkip.None)
@@ -420,7 +510,7 @@ priv fn pike_exec_raw(
     let matched: bool = false
     let at: u64 = from
     loop {
-        if !anchored && !matched && w.raw_cur_pc.len() == 0 && at < d.len {
+        if !anchored && !matched && w.cur_pc.len() == 0 && at < d.len {
             let jump: u64 = at
             if prog.teddy is .Some(td) {
                 jump = td.find_candidate_at(d, at)
@@ -442,16 +532,14 @@ priv fn pike_exec_raw(
             if d.len - at < prog.min_bytes { break }
         }
         w.gen = pike_bump_gen(mut w.seen, mut w.gen)
-        std.buf.truncate<u32>(mut w.cur_pc, 0)
-        std.buf.truncate<u64>(mut w.cur_slots, 0)
+        w.nxt_gen = pike_bump_gen(mut w.nxt_seen, mut w.nxt_gen)
         let longest: bool = prog.longest && !full && nslots == 2
-        let nraw: u64 = w.raw_cur_pc.len()
+        let nraw: u64 = w.cur_pc.len()
         for ti in 0..nraw {
-            let base: u64 = ti * nslots
-            let lo: u64 = if longest { w.raw_cur_slots.get(base) } else { 0 }
+            let row: u32 = if nslots == 0 { 0u32 } else { w.cur_row.get(ti) }
+            let lo: u64 = if longest { w.rows.get(row.to_u64() * nslots) } else { 0 }
             if longest && matched && lo > w.best_slots.get(0) { break }
-            for s in 0..nslots { w.scratch.set(s, w.raw_cur_slots.get(base + s)) }
-            if pike_add_thread_raw(prog, mut w, ops, d, w.raw_cur_pc.get(ti), at, nslots, full) {
+            if pike_add_thread_raw(prog, mut w, ops, d, w.cur_pc.get(ti), row, at, nslots, full) {
                 if !longest {
                     matched = true
                     break
@@ -466,49 +554,17 @@ priv fn pike_exec_raw(
         // an empty match between continuation bytes, even on the byte machine.
         if !matched && (!anchored || at == from)
             && ((raw_from && !prog.raw_ill) || prog.byte_mode || align_utf8_ceil(d, at) == at)
-            && pike_seed(mut w, prog.start, at, nslots) {
-            if pike_add_thread_raw(prog, mut w, ops, d, prog.start, at, nslots, full) {
+            && pike_seed(mut w, prog.start, at, nslots) is .Some(row) {
+            if pike_add_thread_raw(prog, mut w, ops, d, prog.start, row, at, nslots, full) {
                 if longest { pike_accept_longest(mut w, at, at, nslots) }
                 matched = true
             }
+            pike_drop_row(mut w, row, nslots)
         }
         if matched && nslots == 0 { return true }
         if at >= d.len { break }
+        pike_advance(mut w, nslots)
         if w.cur_pc.len() == 0 && (matched || anchored) { break }
-        std.buf.truncate<u32>(mut w.raw_nxt_pc, 0)
-        std.buf.truncate<u64>(mut w.raw_nxt_slots, 0)
-        w.nxt_gen = pike_bump_gen(mut w.nxt_seen, mut w.nxt_gen)
-        let ngen: u32 = w.nxt_gen
-        let cur_b: u8 = d[at]
-        let ncur: u64 = w.cur_pc.len()
-        for ti in 0..ncur {
-            match ops[w.cur_pc.get(ti).to_u64()] {
-                PikeOp.ByteSym { set_id, to } => {
-                    if byte_mask256_holds(bsets[set_id.to_u64()], cur_b) && w.nxt_seen.get(to.to_u64()) != ngen {
-                        w.nxt_seen.set(to.to_u64(), ngen)
-                        w.raw_nxt_pc.push(to)
-                        let base: u64 = ti * nslots
-                        for s in 0..nslots { w.raw_nxt_slots.push(w.cur_slots.get(base + s)) }
-                    }
-                },
-                PikeOp.IllByteSym { to, .. } => {
-                    if w.nxt_seen.get(to.to_u64()) != ngen {
-                        w.nxt_seen.set(to.to_u64(), ngen)
-                        w.raw_nxt_pc.push(to)
-                        let base: u64 = ti * nslots
-                        for s in 0..nslots { w.raw_nxt_slots.push(w.cur_slots.get(base + s)) }
-                    }
-                },
-                _ => (),
-            }
-        }
-        let tmp_pc: buf<u32> = move w.raw_cur_pc
-        w.raw_cur_pc = move w.raw_nxt_pc
-        w.raw_nxt_pc = move tmp_pc
-        let tmp_sl: buf<u64> = move w.raw_cur_slots
-        w.raw_cur_slots = move w.raw_nxt_slots
-        w.raw_nxt_slots = move tmp_sl
-        if w.raw_cur_pc.len() == 0 && (matched || anchored) { break }
         at = at + 1
     }
     matched
@@ -773,6 +829,66 @@ priv fn pike_find_lit(d: [u8], from: u64, to: u64, lit: [u8; 16], llen: u64) -> 
     if llen == 1u64 { std.bytes.find_byte(d, from, to, lit[0]) } else { std.bytes.find(d, from, to, lit[0..llen]) }
 }
 
+/// Classes on which a thread waiting at `pc` only goes round: the loop there takes the symbol and
+/// its way out does not. `0` when that is not certain from the next few instructions.
+@inline
+priv fn pike_stay_mask(ops: [PikeOp], pc: u32) -> u64 {
+    let PikeOp.Loop { first, second, .. } = ops[pc.to_u64()] else { return 0 }
+    let round: u64 = 0
+    let out: u32 = second
+    if ops[first.to_u64()] is PikeOp.Sym { mask, to } && to == pc {
+        round = mask
+    } else if ops[second.to_u64()] is PikeOp.Sym { mask, to } && to == pc {
+        round = mask
+        out = first
+    } else {
+        return 0
+    }
+    for _i in 0..6 {
+        match ops[out.to_u64()] {
+            PikeOp.Save { to, .. } => { out = to },
+            PikeOp.Sym { mask, .. } => return round & ~mask,
+            _ => return 0,
+        }
+    }
+    0
+}
+
+/// Classes on which this position is known to change nothing: every thread waits at a loop
+/// `pike_stay_mask` recognises, and no new start can live. `0` when any of that is uncertain, which
+/// includes a program that opens with an assertion while starts are still tried.
+priv fn pike_idle_mask(w: PikeWork, ops: [PikeOp], first: Option<u64>, seeds: bool) -> u64 {
+    let idle: u64 = std.u64.MAX
+    if seeds {
+        let .Some(mask) = first else { return 0 }
+        idle = ~mask
+    }
+    for ti in 0..w.cur_pc.len() {
+        idle = idle & pike_stay_mask(ops, w.cur_pc.get(ti))
+        if idle == 0 { return 0 }
+    }
+    idle
+}
+
+/// Classes a match can start with, when the program opens with one symbol (after any `Save`s).
+priv fn pike_first_mask(ops: [PikeOp], start: u32) -> Option<u64> {
+    let pc: u32 = start
+    for _i in 0..8 {
+        match ops[pc.to_u64()] {
+            PikeOp.Save { to, .. } => { pc = to },
+            PikeOp.Sym { mask, .. } => return .Some(mask),
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+/// Whether a thread started at the scalar `step` would die on it.
+@inline(always)
+priv fn pike_no_start(first: Option<u64>, step: WideStep) -> bool {
+    first is .Some(mask) && (step.width == 0 || ((mask >> (step.cls & 63u64)) & 1u64) == 0u64)
+}
+
 /// Core linear-time `O(m * n)` PikeVM simulation over `d` starting at byte `from`.
 /// When `full` is true, matches only the entire slice `0..d.len`.
 /// When `start_only` is true, seeds `prog.start` only at `at == from` (DFA-prefiltered capture).
@@ -799,9 +915,8 @@ priv fn pike_exec(
     let start: u64 = if (raw_from && !alpha.raw_ill) || prog.byte_mode { from } else { align_utf8_ceil(d, from) }
     if start_only && start != from { return false }
     if d.len - start < prog.min_bytes { return false }
+    pike_clear_threads(mut w)
     pike_ensure_work(prog, mut w, nslots)
-    std.buf.truncate<u32>(mut w.raw_cur_pc, 0)
-    std.buf.truncate<u64>(mut w.raw_cur_slots, 0)
     for s in 0..nslots { w.best_slots.set(s, PIKE_UNSET) }
     let ops: [PikeOp] = prog.ops.slice(0, prog.ops.len())
     let anchored: bool = prog.anchored || full || start_only
@@ -818,11 +933,12 @@ priv fn pike_exec(
     let matched: bool = false
     let start_line: bool = ops[prog.start.to_u64()] is PikeOp.Assert { kind: .StartLine { crlf: false }, .. }
     let nl_cls: u64 = alpha.ascii[10].to_u64()
+    let first: Option<u64> = pike_first_mask(ops, prog.start)
     let prev_cls: u64 = pike_prev_cls(alpha, d, start)
     let prev_dl: u64 = pike_prev_dl(alpha, d, start)
     let at: u64 = start
     loop {
-        if !anchored && !matched && w.raw_cur_pc.len() == 0 && at < d.len {
+        if !anchored && !matched && w.cur_pc.len() == 0 && at < d.len {
             let jump: u64 = at
             if prog.teddy is .Some(td) {
                 jump = td.find_candidate_at(d, at)
@@ -852,14 +968,14 @@ priv fn pike_exec(
                 prev_cls = nl_cls; prev_dl = nl_cls
                 continue
             }
-        } else if prog.accel_kind != 0u8 && w.raw_cur_pc.len() == 1u64 && w.raw_cur_pc.get(0) == prog.accel_pc
+        } else if prog.accel_kind != 0u8 && w.cur_pc.len() == 1u64 && w.cur_pc.get(0) == prog.accel_pc
             && !matched && !full && !prog.longest && at >= accel_until && at < d.len
         {
             let ak: u8 = prog.accel_kind
             if ak == 1u8 && nslots <= 2u64 {
                 let nl: u64 = std.bytes.find_byte(d, at, d.len, 10u8)
                 if nl == at || std.bytes.is_ascii(d[at..nl]) {
-                    if nslots >= 2u64 { w.best_slots.set(0u64, w.raw_cur_slots.get(0)); w.best_slots.set(1u64, nl) }
+                    if nslots >= 2u64 { w.best_slots.set(0u64, w.rows.get(w.cur_row.get(0).to_u64() * nslots)); w.best_slots.set(1u64, nl) }
                     return true
                 }
                 accel_until = if nl < d.len { nl + 1u64 } else { d.len }
@@ -869,7 +985,7 @@ priv fn pike_exec(
                 if stop < d.len && (stop == at || std.bytes.is_ascii(d[at..stop]))
                     && (ak == 3u8 || std.bytes.find_byte(d, at, stop, 10u8) == stop)
                 {
-                    if nslots >= 2u64 { w.best_slots.set(0u64, w.raw_cur_slots.get(0)); w.best_slots.set(1u64, stop + llen) }
+                    if nslots >= 2u64 { w.best_slots.set(0u64, w.rows.get(w.cur_row.get(0).to_u64() * nslots)); w.best_slots.set(1u64, stop + llen) }
                     return true
                 }
                 accel_until = if stop < d.len { stop + 1u64 } else { d.len }
@@ -885,8 +1001,7 @@ priv fn pike_exec(
                 let stop: u64 = pike_find_lit(d, at, lim, prog.accel_lit, llen)
                 if stop >= lim {
                     if anchored || lim >= d.len { break }
-                    std.buf.truncate<u32>(mut w.raw_cur_pc, 0)
-                    std.buf.truncate<u64>(mut w.raw_cur_slots, 0)
+                    pike_clear_threads(mut w)
                     at = lim + 1u64; prev_cls = nl_cls; prev_dl = nl_cls
                     continue
                 }
@@ -900,22 +1015,32 @@ priv fn pike_exec(
                 }
             }
         }
+        let seeds: bool = !matched && !anchored
+        // At `start` itself the first seed has not been tried yet, anchored or not.
+        if at > start && at < d.len {
+            let idle: u64 = pike_idle_mask(w, ops, first, seeds)
+            while idle != 0 && at < d.len {
+                let s: WideStep = pike_step(alpha, d, at)
+                if s.width == 0 || ((idle >> (s.cls & 63u64)) & 1u64) == 0u64 { break }
+                at = at + s.width
+                prev_cls = s.cls
+                prev_dl = s.cls
+            }
+        }
         let step: WideStep = if at < d.len {
             pike_step(alpha, d, at)
         } else {
             WideStep { width: 0, cls: prog.eof_cls }
         }
         w.gen = pike_bump_gen(mut w.seen, mut w.gen)
-        std.buf.truncate<u32>(mut w.cur_pc, 0)
-        std.buf.truncate<u64>(mut w.cur_slots, 0)
+        w.nxt_gen = pike_bump_gen(mut w.nxt_seen, mut w.nxt_gen)
         let longest: bool = prog.longest && !full && nslots == 2
-        let nraw: u64 = w.raw_cur_pc.len()
+        let nraw: u64 = w.cur_pc.len()
         for ti in 0..nraw {
-            let base: u64 = ti * nslots
-            let lo: u64 = if longest { w.raw_cur_slots.get(base) } else { 0 }
+            let row: u32 = if nslots == 0 { 0u32 } else { w.cur_row.get(ti) }
+            let lo: u64 = if longest { w.rows.get(row.to_u64() * nslots) } else { 0 }
             if longest && matched && lo > w.best_slots.get(0) { break }
-            for s in 0..nslots { w.scratch.set(s, w.raw_cur_slots.get(base + s)) }
-            if pike_add_thread(prog, mut w, ops, d, w.raw_cur_pc.get(ti), at, prev_cls, prev_dl, step.cls, nslots, full) {
+            if pike_add_thread(prog, mut w, ops, d, w.cur_pc.get(ti), row, at, prev_cls, prev_dl, step.cls, nslots, full) {
                 if !longest {
                     matched = true
                     break
@@ -926,47 +1051,25 @@ priv fn pike_exec(
                 matched = true
             }
         }
-        if !matched && (!anchored || at == start) && (!start_line || at == 0u64 || d[at - 1u64] == 10u8) && pike_seed(mut w, prog.start, at, nslots) {
-            if pike_add_thread(prog, mut w, ops, d, prog.start, at, prev_cls, prev_dl, step.cls, nslots, full) {
+        if !matched && (!anchored || at == start) && (!start_line || at == 0u64 || d[at - 1u64] == 10u8)
+            && !pike_no_start(first, step) && pike_seed(mut w, prog.start, at, nslots) is .Some(row)
+        {
+            if pike_add_thread(prog, mut w, ops, d, prog.start, row, at, prev_cls, prev_dl, step.cls, nslots, full) {
                 if longest { pike_accept_longest(mut w, at, at, nslots) }
                 matched = true
             }
+            pike_drop_row(mut w, row, nslots)
         }
         if matched && nslots == 0 { return true }
         if at >= d.len { break }
+        pike_advance(mut w, nslots)
         if w.cur_pc.len() == 0 && (matched || anchored) { break }
-        std.buf.truncate<u32>(mut w.raw_nxt_pc, 0)
-        std.buf.truncate<u64>(mut w.raw_nxt_slots, 0)
         if step.width == 0 {
-            if matched || anchored { break }
-            std.buf.truncate<u32>(mut w.raw_cur_pc, 0)
-            std.buf.truncate<u64>(mut w.raw_cur_slots, 0)
             prev_cls = PIKE_CLS_NONE
             at = at + 1
             prev_dl = pike_prev_dl(alpha, d, at)
             continue
         }
-        w.nxt_gen = pike_bump_gen(mut w.nxt_seen, mut w.nxt_gen)
-        let ngen: u32 = w.nxt_gen
-        let cls_bit: u64 = 1u64 << step.cls
-        let ncur: u64 = w.cur_pc.len()
-        for ti in 0..ncur {
-            if ops[w.cur_pc.get(ti).to_u64()] is PikeOp.Sym { mask, to } {
-                if (mask & cls_bit) != 0 && w.nxt_seen.get(to.to_u64()) != ngen {
-                    w.nxt_seen.set(to.to_u64(), ngen)
-                    w.raw_nxt_pc.push(to)
-                    let base: u64 = ti * nslots
-                    for s in 0..nslots { w.raw_nxt_slots.push(w.cur_slots.get(base + s)) }
-                }
-            }
-        }
-        let tmp_pc: buf<u32> = move w.raw_cur_pc
-        w.raw_cur_pc = move w.raw_nxt_pc
-        w.raw_nxt_pc = move tmp_pc
-        let tmp_sl: buf<u64> = move w.raw_cur_slots
-        w.raw_cur_slots = move w.raw_nxt_slots
-        w.raw_nxt_slots = move tmp_sl
-        if w.raw_cur_pc.len() == 0 && (matched || anchored) { break }
         prev_cls = step.cls
         prev_dl = step.cls
         at = at + step.width

@@ -61,9 +61,11 @@ priv fn pike_matches_empty_at(prog: PikeProg, alpha: Alphabet, d: [u8], at: u64)
     let w: PikeWork = pike_work_for(prog)
     pike_ensure_work(prog, mut w, 0)
     w.gen = pike_bump_gen(mut w.seen, mut w.gen)
+    w.nxt_gen = pike_bump_gen(mut w.nxt_seen, mut w.nxt_gen)
+    pike_clear_threads(mut w)
     let ops: [PikeOp] = prog.ops.slice(0, prog.ops.len())
     if prog.raw_bytes {
-        return pike_add_thread_raw(prog, mut w, ops, d, prog.start, at, 0, false)
+        return pike_add_thread_raw(prog, mut w, ops, d, prog.start, 0, at, 0, false)
     }
     let prev_cls: u64 = pike_prev_cls(alpha, d, at)
     let prev_dl: u64 = pike_prev_dl(alpha, d, at)
@@ -73,7 +75,7 @@ priv fn pike_matches_empty_at(prog: PikeProg, alpha: Alphabet, d: [u8], at: u64)
         let step: WideStep = pike_step(alpha, d, at)
         if step.width == 0 { PIKE_CLS_NONE } else { step.cls }
     }
-    pike_add_thread(prog, mut w, ops, d, prog.start, at, prev_cls, prev_dl, next_cls, 0, false)
+    pike_add_thread(prog, mut w, ops, d, prog.start, 0, at, prev_cls, prev_dl, next_cls, 0, false)
 }
 
 priv fn pike_find_all_first(prog: PikeProg, alpha: Alphabet, mut w: PikeWork, d: [u8], byte_step: bool) -> buf<Span> {

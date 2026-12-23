@@ -56,7 +56,7 @@ pub fn Matcher.captures_at(m: Matcher, hay: str, from: u64) -> Option<Captures> 
         let w: PikeWork = pike_work_empty()
         return prelocate_capture_one(m, hay, start, direct_win, mut w)
     }
-    let w: PikeWork = pike_work_for(m.prog)
+    let w: PikeWork = pike_work_empty()
     pike_captures_bytes(m.prog, m.alphabet, mut w, hay, start)
 }
 

@@ -1540,3 +1540,57 @@ test "(?!X) keeps the inner symbol unicode flag across nested groups and trailin
     assert is_match_bytes(m_raw_ff, b"a\xfe") && find_bytes(m_raw_ff, b"a\xfe") is Option.Some { value: Span { lo: 0, hi: 1 } }
     assert !is_match_bytes(m_raw_ff, b"a\xff") && find_bytes(m_raw_ff, b"a\xff") is Option.None
 }
+
+priv fn pk_groups(m: Matcher, s: str) -> str {
+    let .Some(c) = m.captures(s) else { return "none" }
+    let out: str = ""
+    for g in 0..c.len() {
+        out.push(if c.text(s, g) is .Some(t) { "[$t]" } else { "-" })
+    }
+    out
+}
+
+test "pike: text where no thread moves is passed over without changing a capture" {
+    // Each gap is a run on which every live thread only goes round its own loop.
+    let gaps: [str; 6] = ["", "x", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "xéx日x", "ééééééééé", "x x  x"]
+    let lazy: Matcher = Matcher.compile("^(\\S+) (.*?)\\[([^\\]]+)\\] \"([^\"]*)\"(z)?", CompileOptions {})?
+    let free: Matcher = Matcher.compile("<(.*?)>(\\d)", CompileOptions {})?
+    let lines: Matcher = Matcher.compile("(?m)^(\\w+)=(.*?);", CompileOptions {})?
+    for g in gaps {
+        assert pk_groups(lazy, "ab ${g}[k${g}] \"${g}q\"") == "[ab ${g}[k${g}] \"${g}q\"][ab][$g][k$g][${g}q]-"
+        assert pk_groups(lazy, "ab ${g}[k${g} \"${g}q\"") == "none"
+        assert pk_groups(free, "$g<$g>-$g>7") == "[<$g>-$g>7][$g>-$g][7]"
+        assert pk_groups(lines, "$g=\n-\nkey=$g;") == "[key=$g;][key][$g]"
+    }
+    // An ill-formed byte ends every thread, wherever the run was.
+    let vm: Pike = pike_unicode("<(.*?)>")?
+    let w: PikeWork = vm.work()
+    assert captures_bytes(vm, mut w, b"<aaaa\xffaaaa>", 0) is .None
+    assert captures_bytes(vm, mut w, b"<aaaa\xffaa<b>", 0) is .Some(c) && c.get(1) is .Some(Span { lo: 9, hi: 10 })
+}
+
+test "pike: threads that split keep their own capture slots" {
+    let cases: [(str, str, str); 7] = [
+        ("^(a+?)(a*)(b)?$", "aaa", "[aaa][a][aa]-"),
+        ("^(?:(a)|(b)|(ab))*?$", "abab", "[abab][a][b]-"),
+        ("((a)*)*", "aa", "[aa][aa][a]"),
+        ("((a)?)*b", "aab", "[aab][a][a]"),
+        ("(a|ab)(c|bcd)(d*)$", "abcd", "[abcd][a][bcd][]"),
+        ("(.*?)(\\d+)(.*?)(\\d+)$", "x12y34", "[x12y34][x][12][y][34]"),
+        ("(a)(b)(c)(d)(e)(f)(g)(h)(.*?)(z)", "abcdefgh-z", "[abcdefgh-z][a][b][c][d][e][f][g][h][-][z]"),
+    ]
+    for (pat, s, want) in cases {
+        assert "$pat ${pk_groups(Matcher.compile(pat, CompileOptions {})?, s)}" == "$pat $want"
+    }
+}
+
+test "pike: a warm search of many capture groups never allocates" {
+    let vm: Pike = pike_unicode("^(\\S+) .*?\\[([^\\]]+)\\] (?:(a)|(b)|(c))*?(z)$")?
+    let w: PikeWork = vm.work()
+    // Odd and even lengths, so the two thread lists end a search on either side.
+    let texts: [str; 3] = ["k v [x] abcz", "k v [x] abcaz", "k vvvv [xx] z"]
+    for t in texts { assert captures(vm, mut w, t) is .Some(_) }
+    let before: u64 = std.perf.heap_allocs()
+    for _r in 0..5 { for t in texts { assert captures(vm, mut w, t) is .Some(_) } }
+    assert std.perf.heap_allocs() == before
+}

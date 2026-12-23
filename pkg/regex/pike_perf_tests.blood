@@ -355,3 +355,33 @@ test "pike_perf: run_skip_pair boundaries, lanes, byte extremes, captured cutoff
     assert find_all_lead_byte_into(m_tag, abc, mut empty_out) == 4u64
     assert empty_out.len() == 0u64
 }
+
+/// Fastest of `rounds` whole-text searches with `vm`: all capture groups, or the span alone.
+priv fn pp_best_ns(vm: Pike, mut w: PikeWork, text: str, groups: bool, rounds: u64) -> u64 {
+    let best: u64 = std.u64.MAX
+    for _r in 0..rounds {
+        let t0: u64 = std.perf.now_ns()
+        let hit: bool = if groups { captures(vm, mut w, text) is .Some(_) } else { find_first_bytes(vm, mut w, text, 0) is .Some(_) }
+        let ns: u64 = std.perf.now_ns() - t0
+        assert hit
+        if ns < best { best = ns }
+    }
+    best
+}
+
+test "pike_perf: groups that open and die at every position do not each copy the slot row" {
+    // Every `(xq)` records its start at each letter and dies on the next one. Work per position is one
+    // row load however many groups open, so `captures` stays within a
+    // small factor of `find`, which has two slots (2 to 6 times; one copy per group is over 30).
+    for unicode in [true, false] {
+        let pat: str = "^(?:"
+        for i in 0..400u64 { pat.push("(${"abcdefghijklmnopqrstuvwxyz"[i % 26..i % 26 + 1]}${i}q)|") }
+        pat.push("[a-z ])*$")
+        let vm: Pike = if unicode { pike_from_parsed(parse_runtime(pat)?)? } else { pike_from_parsed(parse_runtime_bytes(pat)?)? }
+        let w: PikeWork = vm.work()
+        let text: str = pp_rep("foo bar ", 12)
+        let span: u64 = pp_best_ns(vm, mut w, text, false, 5)
+        let all: u64 = pp_best_ns(vm, mut w, text, true, 5)
+        assert all < span * 20
+    }
+}

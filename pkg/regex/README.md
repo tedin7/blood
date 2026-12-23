@@ -63,8 +63,11 @@ engine never backtracks.
   carry the earliest live start per state. Otherwise runtime compilation can fall back to
   the ordered Pike VM. Once an earlier start has reached the entry instruction at this
   byte, a lower-priority fresh start adds no new paths. Pike keeps one winning thread per
-  instruction per input position, with additional work for capture slots. The built-in
-  runtime dialect can also lower more than 63 scalar classes to UTF-8 byte instructions
+  instruction per input position. A thread gets its own copy of the capture slots when it
+  records one; threads that split and recorded nothing since share a row. When it steps by
+  scalar, Pike can pass over a run of text in one loop while every live thread only goes round a
+  one-symbol loop that another symbol ends (`.*?x`, `\S+ `) and no new start can live.
+  The built-in runtime dialect can also lower more than 63 scalar classes to UTF-8 byte instructions
   while retaining scalar search boundaries.
 
 ## Language and limits

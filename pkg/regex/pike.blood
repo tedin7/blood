@@ -169,12 +169,16 @@ pub struct Pike {
 
 /// Reusable scratch buffers for zero-allocation warm PikeVM execution.
 pub struct PikeWork {
-    priv raw_cur_pc: buf<u32>,
-    priv raw_cur_slots: buf<u64>,
-    priv raw_nxt_pc: buf<u32>,
-    priv raw_nxt_slots: buf<u64>,
+    /// Live threads in priority order: instruction, and the row of `rows` holding its capture slots.
     priv cur_pc: buf<u32>,
-    priv cur_slots: buf<u64>,
+    priv cur_row: buf<u32>,
+    priv nxt_pc: buf<u32>,
+    priv nxt_row: buf<u32>,
+    /// Capture slots, `nslots` to a row. Threads that recorded nothing since they split share a row;
+    /// `row_refs` counts them and `row_free` lists the rows nobody holds.
+    priv rows: buf<u64>,
+    priv row_refs: buf<u32>,
+    priv row_free: buf<u32>,
     priv seen: buf<u32>,
     priv nxt_seen: buf<u32>,
     priv gen: u32,
@@ -265,12 +269,13 @@ pub fn pike_from_parsed(parsed: Parsed) -> Pike fails { Refused } {
 /// Empty reusable `PikeWork` (zero heap allocations; grows lazily in `pike_ensure_work`).
 priv fn pike_work_empty() -> PikeWork {
     PikeWork {
-        raw_cur_pc: std.buf.new<u32>(),
-        raw_cur_slots: std.buf.new<u64>(),
-        raw_nxt_pc: std.buf.new<u32>(),
-        raw_nxt_slots: std.buf.new<u64>(),
         cur_pc: std.buf.new<u32>(),
-        cur_slots: std.buf.new<u64>(),
+        cur_row: std.buf.new<u32>(),
+        nxt_pc: std.buf.new<u32>(),
+        nxt_row: std.buf.new<u32>(),
+        rows: std.buf.new<u64>(),
+        row_refs: std.buf.new<u32>(),
+        row_free: std.buf.new<u32>(),
         seen: std.buf.new<u32>(),
         nxt_seen: std.buf.new<u32>(),
         gen: 0u32,
@@ -288,12 +293,13 @@ priv fn pike_work_for(prog: PikeProg) -> PikeWork {
     let nops: u64 = prog.ops.len()
     let nslots: u64 = (prog.captures + 1) * 2
     PikeWork {
-        raw_cur_pc: std.buf.new<u32>(),
-        raw_cur_slots: std.buf.new<u64>(),
-        raw_nxt_pc: std.buf.new<u32>(),
-        raw_nxt_slots: std.buf.new<u64>(),
         cur_pc: std.buf.new<u32>(),
-        cur_slots: std.buf.new<u64>(),
+        cur_row: std.buf.new<u32>(),
+        nxt_pc: std.buf.new<u32>(),
+        nxt_row: std.buf.new<u32>(),
+        rows: std.buf.new<u64>(),
+        row_refs: std.buf.new<u32>(),
+        row_free: std.buf.new<u32>(),
         seen: std.buf.filled<u32>(nops, 0u32),
         nxt_seen: std.buf.filled<u32>(nops, 0u32),
         gen: 0u32,
