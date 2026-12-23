@@ -102,7 +102,10 @@ test "the value limit of a chunk counts all its pages before any of them is expa
     for rows in [1u64, 2048u64] {
         sc.raw.clear()
         sc.raw.push_byte(1)
-        encode_rle_u32(Vec.filled(rows, 0u32), 1, mut sc.raw)
+        // The second page names an entry the dictionary lacks. Reporting the size instead shows
+        // that the page was refused before anything of it was decoded or expanded.
+        let code: u32 = if rows == 1 { 0 } else { 1 }
+        encode_rle_u32(Vec.filled(rows, code), 1, mut sc.raw)
         let _ = write_data_page(rows, 0, .RleDictionary, .Zstd, mut sc, mut chunk)
     }
     let .Some(cm) = meta.row_groups[0].columns[0].meta_data.take() else { assert false; return }
