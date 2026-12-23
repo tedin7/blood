@@ -10,6 +10,7 @@ Pure-Blood Android surface driver (`namespace ui.android`; `caps: []`) pairing `
 - `android_tests.blood` — pure unit tests
 - `host/android_renderer.h` — pluggable C23 renderer vtable (`BloodAndroidRendererOps`) and `blood_android_set_renderer_ops` registration hook (defaults to an inert headless fallback when unset)
 - `host/native_activity.c` — C23 `ANativeActivity` host shell (`ALooper`, `AInputQueue`, `AChoreographer`, soft keyboard toggles, instance-state snapshot round-trip, and handle-keyed synchronous `WindowHost` ABI bridge)
+- `host/view_host.c` with `host/java/blood/ui/BloodView.java` — alternative host that puts the surface in an ordinary Android `View` (see [Embedding in a View](#embedding-in-a-view)); link it instead of `native_activity.c`
 - `host/bootstrap_android.c` — opt-in `__attribute__((constructor))` translation unit that auto-registers `blood_android_vulkan_renderer_ops()` during `dlopen` for zero-Java `android:hasCode="false"` `NativeActivity` APKs (link directly as an `.o` or under `-Wl,--whole-archive` so `.init_array` is retained; omit for headless or custom registration)
 - `host/vulkan_android.{h,c}`, `host/vulkan_text_android.{h,c}`, `host/shaders_spv.h`, `host/shaders_text_spv.h`, and `host/shaders/{quad,text}.{vert,frag}` — C23 Vulkan 1.1 `VK_KHR_android_surface` quad and text renderer (`blood_android_vulkan_renderer_ops`, `blood_android_vulkan_set_jvm`); dynamically loads `libvulkan.so` on `create` (no `-lvulkan` link dependency), unpacks `QuadInst` with portable IEEE-754 binary16 decoding, uploads dirty rows of a `VK_FORMAT_R8_UNORM` text atlas before the render pass, and draws quads and text interleaved by `(layer, draw_band)`. Call `blood_android_vulkan_set_jvm(vm)` before renderer creation to enable JNI-backed text shaping and metrics (passing `NULL` keeps quad-only mode)
 - `host/text_android.{h,c}` — C23 JNI text measurement, font metrics, and R8 alpha rasterization backend for Android API 28+ (`android.graphics.{Paint,Typeface,Rect,Bitmap,Canvas}`); strictly decodes RFC 3629 UTF-8 to UTF-16 and requires no `-ljnigraphics` link dependency
@@ -29,6 +30,30 @@ done
 ```
 
 Replace `aarch64-linux-android28-clang` with `x86_64-linux-android28-clang` for 64-bit x86 emulators, and `<host-tag>` with your NDK prebuilt host directory (for example `linux-x86_64` or `darwin-x86_64`).
+
+## Embedding in a View
+
+`NativeActivity` has no `InputConnection`, exposes nothing to accessibility services and cannot share a window. `blood.ui.BloodView` is a `FrameLayout` for any activity, dialog or overlay window. Blood lays out and paints into a `SurfaceView`; Android supplies what only it can:
+
+- a real `EditText` over the focused field: suggestions, composition, selection handles, clipboard
+- a virtual accessibility tree built from Blood's own nodes
+- insets (keyboard animation included), font scale and theme, as `BLOOD_ANDROID_EV_ENVIRONMENT`
+- fling, Back through `onBack()`, saved state, and a new renderer after device loss
+
+The app library exports the `AndroidApp.h` functions, and forwards `JNI_OnLoad` to `blood_android_view_onload` because a Blood `cdylib` hides C symbols:
+
+```blood
+pub extern service AndroidView {
+    fn onload(vm: u64) -> i32 = "blood_android_view_onload"
+}
+
+@export("JNI_OnLoad")
+pub fn onload(vm: u64, _reserved: u64) -> i32 {
+    provide { AndroidView } { AndroidView.onload(vm) }
+}
+```
+
+List the C sources in the app package's `ffi` link block, copy `BloodView.java` into the Android project, and load the library with `System.loadLibrary` before creating a view.
 
 ## Check & test
 

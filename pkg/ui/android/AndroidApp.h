@@ -37,12 +37,22 @@ extern "C" {
 #define BLOOD_ANDROID_EV_COMMIT      16u
 #define BLOOD_ANDROID_EV_A11Y_ACTION 17u
 #define BLOOD_ANDROID_EV_KEY_UP      18u
+// Sent only by host/view_host.c, numbered apart from the shared HostEvent kinds. An app decodes
+// them before `ui.android.route`, which does not know them.
+// ENVIRONMENT text: six little-endian int32: left, top, right, bottom insets (keyboard included)
+// in 1/16 dp, font scale in thousandths, 1 for a dark theme.
+#define BLOOD_ANDROID_EV_ENVIRONMENT 32u
+// MESSAGE text: UTF-8 posted by the embedding app through BloodView.post.
+#define BLOOD_ANDROID_EV_MESSAGE     33u
 
 // Request bitfield returned by blood_android_event (matching ui.android.Surface.requests).
 // Bits 8..31 carry the active editor's UTF-8 byte budget (0 closes the IME session).
 #define BLOOD_ANDROID_REQ_WANTS_FRAME    1u
 #define BLOOD_ANDROID_REQ_WANTS_KEYBOARD 2u
 #define BLOOD_ANDROID_REQ_SNAPSHOT       4u
+// Read only by host/view_host.c.
+#define BLOOD_ANDROID_REQ_HANDLED        8u   // the app consumed this key (Back included)
+#define BLOOD_ANDROID_REQ_MESSAGE        16u  // blood_android_take_message has a message
 #define BLOOD_ANDROID_EDITOR_BYTES_SHIFT 8u
 #define BLOOD_ANDROID_MAX_EDITOR_BYTES   0x00FFFFFFu
 
@@ -72,6 +82,10 @@ uint32_t blood_android_event(
 // query the required byte length. Returns the required byte length (if > cap, resize `out`
 // and retry), or 0 on error.
 uint64_t blood_android_snapshot(uint64_t handle, uint8_t *out, size_t cap);
+
+// Optional, for host/view_host.c: write the oldest UTF-8 message for the embedding app into
+// `out[0..cap]` and return its length, or 0 when there is none or it does not fit.
+uint64_t blood_android_take_message(uint64_t handle, uint8_t *out, size_t cap);
 
 // Thread-local trap record emitted by Blood cdylibs: 1-based trap kind, or 0 for none
 // (inspect after a 0 handle or failed call; cleared on the next trap-checked entrypoint).
