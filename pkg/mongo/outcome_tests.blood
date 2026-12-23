@@ -1,0 +1,151 @@
+/// What an error says about a write that may have been carried out, and how long a caller waits.
+namespace mongo
+
+/// Refuses to go back to waiting for input after a send that filled the socket.
+priv layer RearmFails: std.sys.Poll needs { std.sys.Poll } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.Poll.open()? }
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } { std.sys.Poll.register(mut p, fd, token, interest)? }
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        if interest.contains(.Readable) { fail std.sys.io_of(std.os.ENOMEM, "epoll_ctl") }
+        std.sys.Poll.modify(mut p, fd, token, interest)?
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } { std.sys.Poll.deregister(mut p, fd)? }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } { std.sys.Poll.wait(mut p, mut out, timeout_ns)? }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } { std.sys.Poll.close(mut p)? }
+}
+
+test "a failure after the last byte was sent leaves the outcome unknown, and the write is not repeated" {
+    provide { std.sys.Host, std.tasks.PoolTasks, RearmFails } {
+        let listener = loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let pool = Pool.open(Config { port: std.sys.Net.local_port(listener)?, connect_timeout_ms: 1_000 })?
+        scope {
+            let server = fork { serve(listener, [.Behave]) }
+            provide { Db.Pooled(pool) } {
+                let big = [bson.Doc.new().with_field("text", .String(std.text.repeat("x", 15_000_000))) for _ in 0u64..3]
+                let outcome = try collection("c").insert_many(big)
+                assert outcome is .Err(e) && e is .Network { .. } && e.is_outcome_unknown()
+                assert pool.stats().opened == 1
+            }
+            pool.close()
+            assert server.join_ok() == 1
+        }
+    }
+}
+
+test "a write the server interrupted has an unknown outcome" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let pool = Pool.open(Config { port: std.sys.Net.local_port(listener)? })?
+        scope {
+            let server = fork { serve(listener, [.Stopping]) }
+            provide { Db.Pooled(pool) } {
+                let outcome = try collection("c").delete_many(bson.Doc.new())
+                assert outcome is .Err(e) && e is .Server(_) && e.is_outcome_unknown()
+            }
+            pool.close()
+            assert server.join_ok() == 1
+        }
+    }
+}
+
+test "a write whose reply cannot be read has an unknown outcome" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let pool = Pool.open(Config { port: std.sys.Net.local_port(listener)? })?
+        scope {
+            let server = fork { serve(listener, [.Garbled]) }
+            provide { Db.Pooled(pool) } {
+                let outcome = try collection("c").delete_many(bson.Doc.new())
+                assert outcome is .Err(e) && e.is_outcome_unknown()
+            }
+            pool.close()
+            assert server.join_ok() == 1
+        }
+    }
+}
+
+test "a bulk write cut short says what was done before" {
+    provide { Db.Scripted } {
+        let writes: Vec<WriteModel> = [.InsertOne(one("_id", 1)), .DeleteOne { filter: one("_id", 2) }, .InsertOne(one("_id", 3))]
+        Script.reply(one("n", 1))
+        Script.fail_with(Error.Network { stage: .Connect, detail: "refused" })
+        let outcome = try collection("c").bulk_write(writes)
+        assert outcome is .Err(e) && !e.is_retryable() && !e.is_outcome_unknown() && e is .Write(w) && w.done.inserted == 1
+        assert Script.sent().len() == 2
+    }
+}
+
+test "commands that need an answer ask for it although the client's default is w: 0" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let pool = Pool.open(Config { port: std.sys.Net.local_port(listener)?, write_concern: .Unacknowledged })?
+        scope {
+            let server = fork { serve(listener, [.Stopping, .Stopping, .Stopping, .Stopping]) }
+            provide { Db.Pooled(pool) } {
+                let c = collection("c")
+                assert (try c.drop()) is .Err(.Server(_))
+                assert (try c.create_indexes([Index { keys: one("a", 1) }])) is .Err(.Server(_))
+                assert (try c.find_one_and_update(one("a", 1), one("$$set", 1))) is .Err(.Server(_))
+                assert (try c.aggregate([bson.Doc.new().with_field("$$out", .String("d"))])) is .Err(.Server(_))
+            }
+            pool.close()
+            assert server.join_ok() == 4
+        }
+    }
+}
+
+test "a command that needs an answer keeps the client's journal setting" {
+    let command = Command { body: one("drop", 1), kind: .Write, write_concern: .Some(.Unacknowledged), wants_reply: true }
+    assert concern_of(command, .Acknowledged { journal: true }) == .Some(.Acknowledged { journal: true })
+    assert concern_of(command, .Unacknowledged) == .Some(.Acknowledged { journal: false })
+}
+
+test "without a wait an unreachable server is dialed once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let pool = Pool.open(Config { port: std.sys.Net.local_port(listener)?, connect_timeout_ms: 1_000 })?
+        scope {
+            let server = fork { serve(listener, [.HangUp]) }
+            provide { Db.Pooled(pool) } { assert (try ping()) is .Err(.Network { stage: .Connect, .. }) }
+            assert pool.stats().opened == 1
+            pool.close()
+            assert server.join_ok() == 0
+        }
+    }
+}
+
+/// A port nobody listens on.
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = loopback()?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+test "the wait for a server that stays away is not longer than asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pool = Pool.open(Config { port: free_port()?, server_wait_ms: 2_000 })?
+        defer pool.close()
+        let started = std.sys.Clock.now()
+        provide { Db.Pooled(pool) } { assert (try ping()) is .Err(.Network { stage: .Connect, .. }) }
+        assert std.sys.Clock.now() - started < 3_500_000_000
+    }
+}
+
+test "a server that stops during the login is waited for" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let pool = Pool.open(Config { port: std.sys.Net.local_port(listener)?, server_wait_ms: 10_000 })?
+        scope {
+            let server = fork { serve(listener, [.StoppingHello, .Behave]) }
+            provide { Db.Pooled(pool) } { assert (try collection("c").delete_many(bson.Doc.new())) is .Ok(_) }
+            pool.close()
+            assert server.join_ok() == 1
+        }
+    }
+}

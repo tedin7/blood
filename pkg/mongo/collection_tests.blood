@@ -103,6 +103,34 @@ test "a reply that reports a failure becomes a server error with its code and na
     }
 }
 
+test "a failed write concern is reported by every command that writes" {
+    provide { Db.Scripted } {
+        let c = collection("c")
+        let unsure = bson.Doc.new().with_field("code", .Int32(64)).with_field("codeName", .String("WriteConcernFailed")).with_field("errmsg", .String("late"))
+        Script.reply(bson.Doc.new().with_field("writeConcernError", .Document(unsure.clone())))
+        assert (try c.create_indexes([Index { keys: one("a", 1) }])) is .Err(.Write(w)) && w.concern is .Some(e) && e.code == 64
+        Script.reply(bson.Doc.new().with_field("writeConcernError", .Document(unsure.clone())))
+        assert (try c.drop()) is .Err(.Write(w)) && w.concern is .Some(e) && e.code == 64
+        let empty = bson.Doc.new().with_field("firstBatch", .Array([])).with_field("id", .Int64(0)).with_field("ns", .String("test.d"))
+        Script.reply(bson.Doc.new().with_field("cursor", .Document(empty)).with_field("writeConcernError", .Document(unsure)))
+        assert (try c.aggregate([bson.Doc.new().with_field("$$out", .String("d"))])) is .Err(.Write(w)) && w.concern is .Some(e) && e.code == 64
+    }
+}
+
+test "a reply with an impossible ok or cursor id breaks the protocol" {
+    provide { Db.Scripted } {
+        for ok in [1.5f64, std.f64.NAN, 1e300] {
+            Script.reply(bson.Doc.new().with_field("ok", .Double(ok)))
+            assert (try ping()) is .Err(.Protocol(_))
+        }
+        for id in [0.5f64, std.f64.NAN] {
+            let head = bson.Doc.new().with_field("firstBatch", .Array([])).with_field("id", .Double(id)).with_field("ns", .String("test.c"))
+            Script.reply(bson.Doc.new().with_field("cursor", .Document(head)))
+            assert (try collection("c").find(bson.Doc.new())) is .Err(.Protocol(_))
+        }
+    }
+}
+
 test "only failures that a second try can cure are retryable" {
     assert Error.Network { stage: .Receive, detail: "" }.is_retryable()
     assert Error.Network { stage: .Receive, detail: "" }.is_outcome_unknown()

@@ -33,6 +33,8 @@ pub struct Command {
     pub limits_server: bool = true,
     /// `None` for commands that take no write concern.
     pub write_concern: Option<WriteConcern> = .None,
+    /// Asks for an answer even where the write concern in force is `Unacknowledged`.
+    pub wants_reply: bool = false,
 }
 
 pub fn Sequence.new(field: str) -> Sequence {
@@ -79,14 +81,17 @@ priv fn reply_bytes(r: Reply) -> [u8] from { r } { r.bytes.view_range(r.start, r
 /// document of nearly that size; a [[Cursor]] reads those too.
 pub fn Reply.raw(r: Reply) -> bson.RawDoc from { r } fails { Error } {
     if r.is_silent() { fail Error.Protocol("the server was not asked for a reply") }
-    bson.RawDoc.new(reply_bytes(r)) catch { e => fail bson_failure(e) }
+    bson.RawDoc.new(reply_bytes(r)) catch { e => fail unreadable(e) }
 }
 
 /// The reply as an owned document.
 pub fn Reply.to_doc(r: Reply) -> bson.Doc fails { Error } {
     let raw = r.raw()?
-    raw.to_doc() catch { e => fail bson_failure(e) }
+    raw.to_doc() catch { e => fail unreadable(e) }
 }
+
+/// The server did answer, so the command may well have been carried out.
+priv fn unreadable(e: bson.Error) -> Error { .Protocol("unreadable reply: ${std.text.show(e)}") }
 
 priv fn bson_failure(e: bson.Error) -> Error { .Bson(std.text.show(e)) }
 
@@ -95,8 +100,11 @@ priv fn check_ok(r: Reply) fails { Error } {
     if r.is_silent() { return }
     let bytes = reply_bytes(r)
     let .Some(ok) = find_span(bytes, 0, "ok")? else { fail Error.Protocol("the reply has no ok field") }
-    if span_int(bytes, ok) == .Some(1) { return }
-    fail Error.Server(server_error(r.to_doc()?))
+    match span_int(bytes, ok) {
+        .Some(1) => {}
+        .Some(0) => fail Error.Server(server_error(r.to_doc()?)),
+        _ => fail Error.Protocol("the reply's ok field is neither 0 nor 1"),
+    }
 }
 
 priv fn server_error(d: bson.Doc) -> ServerError {

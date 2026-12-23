@@ -60,9 +60,8 @@ priv fn dial_tcp(config: Config, deadline: u64) -> std.os.Fd needs { std.sys.Net
 }
 
 /// Opens a connection that is ready for commands.
-priv fn dial(config: Config, mut keys: Option<ScramKeys>) -> (Link, Limits) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn dial(config: Config, mut keys: Option<ScramKeys>, deadline: u64) -> (Link, Limits) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     check_cancelled(.Connect)?
-    let deadline = deadline_after(config.connect_timeout_ms)
     let link = link_open(dial_tcp(config, deadline)?)?
     match move (try greet(mut link, config, mut keys, deadline)) {
         .Ok(limits) => (move link, limits),
@@ -171,7 +170,9 @@ priv fn sasl_step(mut link: Link, config: Config, move body: bson.Doc, terms: Te
     match move (try link_run(mut link, Command { body: move body }, config.auth_source, terms)) {
         .Ok(reply) => reply.to_doc()?,
         .Err(e) => {
-            if e is .Server(refusal) { fail Error.Auth(refusal.message.clone()) }
+            if e is .Server(refusal) {
+                if !is_server_stopping(e) { fail Error.Auth(refusal.message.clone()) }
+            }
             fail e
         }
     }

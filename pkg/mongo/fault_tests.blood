@@ -9,6 +9,10 @@ priv enum Trick {
     Behave,
     /// Hangs up before `hello`, like a server that is still starting.
     HangUp,
+    /// Answers `hello` that the server is shutting down.
+    StoppingHello,
+    /// Answers with a document that breaks the format.
+    Garbled,
     /// Answers, then closes the connection.
     AnswerOnce,
     /// Answers a request that was never made.
@@ -47,6 +51,10 @@ priv fn answer(id: u32) -> std.bytes.Bytes {
     message(id, bson.Doc.new().with_field("maxWireVersion", .Int32(21)).with_field("ok", .Int32(1)))
 }
 
+priv fn stopping(id: u32) -> std.bytes.Bytes {
+    message(id, bson.Doc.new().with_field("ok", .Int32(0)).with_field("code", .Int32(11600)))
+}
+
 priv fn cursor_answer(id: u32, cursor: i64) -> std.bytes.Bytes {
     let part = bson.Doc.new()
         .with_field("id", .Int64(cursor))
@@ -72,13 +80,17 @@ priv fn say(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } { std.sys.Net.send
 priv fn serve_connection(fd: std.os.Fd, trick: Trick) -> u64 needs { std.sys.Net } {
     if trick == .HangUp { return 0 }
     let .Some(hello) = read_request(fd) else { return 0 }
+    if trick == .StoppingHello {
+        say(fd, stopping(hello).view_of())
+        return 0
+    }
     say(fd, answer(hello).view_of())
     let served: u64 = 0
     while read_request(fd) is .Some(id) {
         served += 1
         let reply = answer(id)
         match trick {
-            .Behave | .HangUp => say(fd, reply.view_of()),
+            .Behave | .HangUp | .StoppingHello => say(fd, reply.view_of()),
             .AnswerOnce => {
                 say(fd, reply.view_of())
                 return served
@@ -93,7 +105,13 @@ priv fn serve_connection(fd: std.os.Fd, trick: Trick) -> u64 needs { std.sys.Net
                 say(fd, reply.view_of())
             }
             .Silence => {}
-            .Stopping => say(fd, message(id, bson.Doc.new().with_field("ok", .Int32(0)).with_field("code", .Int32(11600))).view_of()),
+            .Stopping => say(fd, stopping(id).view_of()),
+            .Garbled => {
+                let broken = message(id, bson.Doc.new().with_field("ok", .Int32(1)).with_field("flag", .Bool(true)))
+                // Neither true nor false.
+                broken.set(broken.len() - 2, 7)
+                say(fd, broken.view_of())
+            }
             .LoseCursor => {
                 if served == 2 { return served }
                 say(fd, cursor_answer(id, 5).view_of())
@@ -284,7 +302,8 @@ test "a caller that finds every connection busy gives up in time" {
         scope {
             let server = fork { serve(listener, [.Behave]) }
             provide { Db.Pooled(pool) } {
-                match move (try checkout(pool)) {
+                let patience = Patience { wait_ms: 0 }
+                match move (try checkout(pool, mut patience)) {
                     .Ok(busy) => {
                         assert (try ping()) is .Err(.PoolTimeout)
                         checkin(pool, move busy)

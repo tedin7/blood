@@ -33,8 +33,11 @@ priv struct BulkRun {
     done: BulkResult = BulkResult {},
     errors: Vec<WriteError> = [],
     concern: Option<WriteConcernError> = .None,
-    /// An ordered run met a refusal: nothing more may be sent.
+    /// An ordered run met a refusal, or a message failed: nothing more may be sent.
     stopped: bool = false,
+    /// Messages sent without a failure.
+    sent: u64 = 0,
+    cut_short: Option<CutShort> = .None,
 }
 
 priv fn bulk_start(c: Collection, options: BulkOptions) -> BulkRun needs { Db } {
@@ -56,8 +59,21 @@ priv fn new_batch(kind: StepKind) -> Batch {
     Batch { kind, sequence: Sequence.new(field) }
 }
 
-/// Queues a write, sending what is queued already when there is no room for more.
+/// Queues a write, and sends what is queued already when there is no room for more.
 priv fn bulk_add(mut run: BulkRun, position: u64, step: Step) needs { Db } fails { Error } {
+    let queued = try queue_step(mut run, position, step)
+    if queued is .Err(e) { bulk_stop(mut run, e)? }
+}
+
+/// Ends the run because of `e`. Once a message was carried out, `e` alone would tell the caller that
+/// it is safe to start over, so the failure is kept to be reported along with what was done.
+priv fn bulk_stop(mut run: BulkRun, e: Error) fails { Error } {
+    if run.sent == 0 { fail e.clone() }
+    run.stopped = true
+    run.cut_short = .Some(CutShort { outcome_unknown: e.is_outcome_unknown(), timed_out: e.is_timeout(), code: e.code(), reason: std.text.show(e) })
+}
+
+priv fn queue_step(mut run: BulkRun, position: u64, step: Step) needs { Db } fails { Error } {
     let slot = run_slot(mut run, kind_of(step))?
     if run.stopped { return }
     let before = run.batches[slot].sequence.bytes.len()
@@ -132,8 +148,8 @@ priv fn run_flush(mut run: BulkRun, slot: u64) needs { Db } fails { Error } {
         max_time_ms: run.options.max_time_ms,
         write_concern: .Some(run.collection.write_concern),
     })?
-    if reply.is_silent() { return }
-    count_reply(mut run, kind, positions, reply.to_doc()?)
+    if !reply.is_silent() { count_reply(mut run, kind, positions, reply.to_doc()?) }
+    run.sent += 1
 }
 
 /// Adds one reply to the totals.
@@ -178,6 +194,18 @@ priv fn write_error(entry: bson.Doc, positions: [u64]) -> WriteError {
     WriteError { index: position_of(positions, entry), code: error_code(entry), message: text_field(entry, "errmsg") }
 }
 
+/// Fails when the reply to a command that is not a list of writes names a write that went wrong.
+priv fn check_writes(reply: bson.Doc) fails { Error } {
+    let errors: Vec<WriteError> = []
+    if reply.get_array("writeErrors") is .Some(items) {
+        for i in 0..items.len() {
+            if items[i].as_doc() is .Some(e) { errors.push(write_error(e, [])) }
+        }
+    }
+    let concern = concern_failure(reply)
+    if !errors.is_empty() || concern is .Some(_) { fail Error.Write(WriteFailure { done: BulkResult {}, errors, concern }) }
+}
+
 priv fn concern_failure(reply: bson.Doc) -> Option<WriteConcernError> {
     let .Some(e) = reply.get_doc("writeConcernError") else { return .None }
     .Some(WriteConcernError { code: error_code(e), name: text_field(e, "codeName"), message: text_field(e, "errmsg") })
@@ -186,11 +214,13 @@ priv fn concern_failure(reply: bson.Doc) -> Option<WriteConcernError> {
 /// Sends what is still queued and reports the totals, or everything that was refused.
 priv fn bulk_finish(move run: BulkRun) -> BulkResult needs { Db } fails { Error } {
     for slot in 0..run.batches.len() {
-        if !run.stopped { run_flush(mut run, slot)? }
+        if run.stopped { break }
+        let flushed = try run_flush(mut run, slot)
+        if flushed is .Err(e) { bulk_stop(mut run, e)? }
     }
-    let BulkRun { done, errors, concern, .. } = move run
-    if errors.is_empty() && concern is .None { return done }
+    let BulkRun { done, errors, concern, cut_short, .. } = move run
+    if errors.is_empty() && concern is .None && cut_short is .None { return done }
     errors.sort_by { a, b => std.Ord.cmp(a.index, b.index) }
     done.upserted.sort_by { a, b => std.Ord.cmp(a.index, b.index) }
-    fail Error.Write(WriteFailure { done, errors, concern })
+    fail Error.Write(WriteFailure { done, errors, concern, cut_short })
 }

@@ -120,6 +120,7 @@ priv fn send_some(fd: std.os.Fd, out: std.bytes.Bytes, from: u64) -> Option<u64>
     }
 }
 
+/// Sends all of `out`. A failure with stage `Send` means the server got only a part, which it ignores.
 priv fn send_all(mut link: Link, out: std.bytes.Bytes, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
     let sent: u64 = 0
     let writing = false
@@ -134,7 +135,8 @@ priv fn send_all(mut link: Link, out: std.bytes.Bytes, deadline: u64) needs { st
         }
         wait_ready(mut link, deadline, .Send)?
     }
-    if writing { watch(mut link, .Readable, .Send)? }
+    // The server has the whole request by now, so from here on it may be carrying it out.
+    if writing { watch(mut link, .Readable, .Receive)? }
 }
 
 /// Appends what the socket holds, up to `most` bytes. `None` means nothing has arrived yet.

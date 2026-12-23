@@ -96,14 +96,10 @@ pub fn Collection.aggregate_cursor(c: Collection, pipeline: [bson.Doc], options:
         body,
         kind: if writes { .Write } else { .Read },
         max_time_ms: options.max_time_ms,
-        write_concern: if writes { .Some(acknowledged(c.write_concern)) } else { .None },
+        write_concern: if writes { .Some(c.write_concern) } else { .None },
+        wants_reply: true,
     }
     open_cursor(command, options.batch_size)?
-}
-
-/// A command that must answer cannot go out unacknowledged.
-priv fn acknowledged(concern: WriteConcern) -> WriteConcern {
-    if concern is .Unacknowledged { .Acknowledged { journal: false } } else { concern }
 }
 
 /// Every result of `pipeline`, in memory at once.

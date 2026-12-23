@@ -217,7 +217,7 @@ priv fn address_part(uri: str) -> str {
 pub fn Config.from_uri(uri: str) -> Config fails { Error } {
     if uri.starts_with("mongodb+srv://") { fail Error.Unsupported("mongodb+srv:// addresses") }
     if address_part(uri).contains(",") { fail Error.Unsupported("more than one host") }
-    let parsed: std.url.View = std.url.parse_view(uri) catch {
+    let parsed = std.url.parse_view(uri) catch {
         std.Malformed { .. } => fail Error.Config("invalid MongoDB URI (is the password percent-encoded?)")
     }
     if parsed.scheme != "mongodb" { fail Error.Config("the URI must start with mongodb://") }

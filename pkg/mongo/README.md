@@ -86,11 +86,13 @@ Collection.drop(c)
 enum Error { Config, Usage, Unsupported, Network { stage, detail }, Timeout { stage }, PoolTimeout,
              Cancelled { stage }, Closed, Auth, Protocol, Bson, Server(ServerError), Write(WriteFailure) }
 Error.is_retryable(e) -> bool            // the same call may succeed if made again
-Error.is_outcome_unknown(e) -> bool      // the server may have done it although no answer came
+Error.is_outcome_unknown(e) -> bool      // the server may have done it, or part of it, without saying so
 Error.is_duplicate_key(e) -> bool
 Error.is_timeout(e) -> bool
 Error.code(e) -> Option<i32>
 WriteFailure.is_only_duplicates(w) -> bool
+struct WriteFailure { done: BulkResult, errors: Vec<WriteError>, concern: Option<WriteConcernError>, cut_short: Option<CutShort> }
+struct CutShort { outcome_unknown: bool, timed_out: bool, code: Option<i32>, reason: str }
 ```
 
 `= {}` stands for the options struct with every field at its default. An empty document or `0` in an
@@ -109,7 +111,7 @@ characters in the user name and password.
 | `maxIdleTimeMS` | close a connection idle for this long | never |
 | `waitQueueTimeoutMS` | longest wait for a free connection | 10000 |
 | `connectTimeoutMS` | dialing and login together | 10000 |
-| `serverSelectionTimeoutMS` | keep trying for this long while the server restarts | 0: fail at once |
+| `serverSelectionTimeoutMS` | keep trying for this long, in all, while the server restarts | 0: fail at once |
 | `timeoutMS` | time limit of operations that set none | none |
 | `socketTimeoutMS` | longest wait for a reply when no time limit applies | 300000 |
 | `compressors` | `snappy`, `zstd`, in order of preference | none |
@@ -131,8 +133,11 @@ characters in the user name and password.
   cursor you read yourself cannot do. Writes run again only when the server cannot have received
   them. Otherwise the error is `Network` or `Timeout` with stage `Receive`, and `is_outcome_unknown`
   is true.
-- **Bulk writes** are divided to fit the server's limits on count and size. When a network failure
-  ends a long list, the writes sent before it stay done.
+- **Bulk writes** are divided to fit the server's limits on count and size. When a failure ends the
+  list after its first message, the error is `Write`: `done` counts what was carried out and
+  `cut_short` says what went wrong, and whether the message that failed may have been carried out.
+- **`w=0`** applies to inserts, updates, replacements and deletes. Commands that are useless without
+  an answer (`find_one_and_update`, `$out` and `$merge`, `create_indexes`, `drop`) always ask for one.
 - **Cancellation.** Cancelling the task scope ends a waiting call with `Cancelled`, and the server
   stops the operation when it sees the connection close.
 

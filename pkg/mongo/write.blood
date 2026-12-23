@@ -120,7 +120,8 @@ pub fn Collection.find_one_and_update(c: Collection, filter: bson.Doc, update: b
         body,
         kind: .Write,
         max_time_ms: options.max_time_ms,
-        write_concern: .Some(acknowledged(c.write_concern)),
+        write_concern: .Some(c.write_concern),
+        wants_reply: true,
     })?.to_doc()?
     if concern_failure(reply) is .Some(concern) {
         fail Error.Write(WriteFailure { done: BulkResult { modified: 1 }, errors: [], concern: .Some(concern) })

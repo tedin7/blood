@@ -58,12 +58,12 @@ priv fn find_span(bytes: [u8], doc_at: u64, key: str) -> Option<FieldSpan> fails
     .None
 }
 
-/// The number in `span`, or `None` for any other type.
+/// The whole number in `span`, or `None` for a fraction, NaN or any other type.
 priv fn span_int(bytes: [u8], span: FieldSpan) -> Option<i64> {
     match span.kind {
         TYPE_INT32 => .Some(std.bytes.load_i32_le(bytes, span.start).to_i64()),
         TYPE_INT64 => .Some(std.bytes.load_i64_le(bytes, span.start)),
-        TYPE_DOUBLE => .Some(std.f64.from_bits(std.bytes.load_u64_le(bytes, span.start)).to_i64()),
+        TYPE_DOUBLE => bson.RawValue.Double(std.f64.from_bits(std.bytes.load_u64_le(bytes, span.start))).as_i64(),
         _ => .None,
     }
 }

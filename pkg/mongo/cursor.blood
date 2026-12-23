@@ -45,9 +45,10 @@ priv fn cursor_head(reply: Reply, batch_name: str) -> CursorHead fails { Error }
     let .Some(id) = find_span(bytes, part.start, "id")? else { fail Error.Protocol("the cursor has no id") }
     let .Some(batch) = find_span(bytes, part.start, batch_name)? else { fail Error.Protocol("the cursor has no $batch_name") }
     if batch.kind != TYPE_ARRAY { fail Error.Protocol("the cursor's batch is not an array") }
+    let .Some(cursor_id) = span_int(bytes, id) else { fail Error.Protocol("the cursor's id is not a whole number") }
     let namespace_name = if find_span(bytes, part.start, "ns")? is .Some(ns) { span_text(bytes, ns) } else { "" }
     CursorHead {
-        id: span_int(bytes, id) ?? 0,
+        id: cursor_id,
         collection: after_dot(namespace_name),
         batch: BatchWalk { start: 0, stop: 0, next: batch.start + 4, end: doc_end(bytes, batch.start)? },
     }
@@ -63,6 +64,7 @@ priv fn after_dot(name: str) -> str {
 /// Sends `command`, whose reply opens a cursor.
 priv fn open_cursor(command: Command, batch_size: u64) -> Cursor needs { Db } fails { Error } {
     let reply = Db.run(command)?
+    if command.write_concern is .Some(_) { check_writes(reply.to_doc()?)? }
     let head = cursor_head(reply, "firstBatch")?
     Cursor {
         database: command.database.clone(),

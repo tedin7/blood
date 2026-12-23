@@ -47,6 +47,19 @@ pub struct WriteFailure {
     /// Refused writes in ascending `index` order. Empty when only `concern` failed.
     pub errors: Vec<WriteError>,
     pub concern: Option<WriteConcernError> = .None,
+    /// Set when a list of writes ended early although part of it had been sent.
+    pub cut_short: Option<CutShort> = .None,
+}
+
+/// The failure that ended a list of writes after its first message. The writes that follow those in
+/// `done` and `errors` were not carried out, unless `outcome_unknown` is set: then the message that
+/// failed may have been.
+@derive(Eq, Show)
+pub struct CutShort {
+    pub outcome_unknown: bool,
+    pub timed_out: bool,
+    pub code: Option<i32>,
+    pub reason: str,
 }
 
 /// Every failure a client operation reports.
@@ -70,7 +83,7 @@ pub enum Error {
     Auth(str),
     /// The server broke the wire protocol.
     Protocol(str),
-    /// A document could not be encoded or decoded.
+    /// A document of the caller could not be encoded, or a stored one could not be decoded.
     Bson(str),
     Server(ServerError),
     Write(WriteFailure),
@@ -85,6 +98,16 @@ pub const CURSOR_NOT_FOUND: i32 = 43
 
 /// Codes that mean "not now": the server is stopping, starting, or dropped the connection.
 priv const RETRYABLE_CODES: [i32; 13] = [6, 7, 89, 91, 134, 189, 262, 9001, 10107, 11600, 11602, 13435, 13436]
+
+/// Codes that end an operation at any point, possibly after it changed something.
+priv const INTERRUPTED_CODES: [i32; 10] = [6, 7, 50, 89, 91, 262, 9001, 11600, 11601, 11602]
+
+priv fn is_interrupted_code(code: i32) -> bool {
+    for c in INTERRUPTED_CODES {
+        if c == code { return true }
+    }
+    false
+}
 
 /// Codes a server gives while it stops. It closes the connection soon after.
 priv const STOPPING_CODES: [i32; 2] = [91, 11600]
@@ -111,13 +134,16 @@ pub fn Error.is_retryable(e: Error) -> bool {
     }
 }
 
-/// True when the server may have carried out the operation although no answer arrived.
+/// True when the server may have carried out the operation, all or part of it, although it did not
+/// say so: no usable answer arrived, or the server was interrupted while it worked.
 pub fn Error.is_outcome_unknown(e: Error) -> bool {
     match e {
         .Network { stage, .. } => stage is .Receive,
         .Timeout { stage } => stage is .Receive,
         .Cancelled { stage } => stage is .Receive,
         .Protocol(_) => true,
+        .Server(s) => is_interrupted_code(s.code),
+        .Write(w) => (w.cut_short is .Some(c) && c.outcome_unknown) || w.errors.any { x => is_interrupted_code(x.code) },
         _ => false,
     }
 }
@@ -134,7 +160,7 @@ pub fn Error.is_duplicate_key(e: Error) -> bool {
 /// True when every refused write was a duplicate key and nothing else went wrong: the usual
 /// outcome of an unordered insert that skips what is already stored.
 pub fn WriteFailure.is_only_duplicates(w: WriteFailure) -> bool {
-    w.concern is .None && !w.errors.is_empty() && w.errors.all { x => x.code == DUPLICATE_KEY }
+    w.concern is .None && w.cut_short is .None && !w.errors.is_empty() && w.errors.all { x => x.code == DUPLICATE_KEY }
 }
 
 /// True when the client or the server ran out of time.
@@ -142,6 +168,7 @@ pub fn Error.is_timeout(e: Error) -> bool {
     match e {
         .Timeout { .. } | .PoolTimeout => true,
         .Server(s) => s.code == MAX_TIME_EXPIRED,
+        .Write(w) => w.cut_short is .Some(c) && c.timed_out,
         _ => false,
     }
 }
@@ -153,6 +180,7 @@ pub fn Error.code(e: Error) -> Option<i32> {
         .Write(w) => {
             if !w.errors.is_empty() { return .Some(w.errors[0].code) }
             if w.concern is .Some(c) { return .Some(c.code) }
+            if w.cut_short is .Some(c) { return c.code }
             .None
         }
         _ => .None,

@@ -2,7 +2,8 @@
 namespace mongo
 
 /// Sends any database command and returns its reply. The command's name must be the first field.
-/// It is sent once: run again only if it cannot have reached the server.
+/// It is sent once: run again only if it cannot have reached the server. Look for `writeErrors` and
+/// `writeConcernError` in the reply of a command that writes.
 pub fn run_command(body: bson.Doc, database: str = "", max_time_ms: u64 = 0) -> bson.Doc needs { Db } fails { Error } {
     if body.is_empty() { fail Error.Usage("empty command") }
     Db.run(Command { database: database.clone(), body: body.clone(), kind: .Write, max_time_ms })?.to_doc()?
@@ -75,12 +76,14 @@ pub fn Collection.create_indexes(c: Collection, indexes: [Index]) -> Vec<str> ne
         names.push(name)
     }
     let body = command_on(c, "createIndexes").with_field("indexes", doc_array(docs))
-    let _ = Db.run(Command {
+    let reply = Db.run(Command {
         database: c.database.clone(),
         body,
         kind: .Write,
-        write_concern: .Some(acknowledged(c.write_concern)),
+        write_concern: .Some(c.write_concern),
+        wants_reply: true,
     })?
+    check_writes(reply.to_doc()?)?
     names
 }
 
@@ -99,9 +102,11 @@ pub fn Collection.drop(c: Collection) needs { Db } fails { Error } {
         database: c.database.clone(),
         body: command_on(c, "drop"),
         kind: .Write,
-        write_concern: .Some(acknowledged(c.write_concern)),
+        write_concern: .Some(c.write_concern),
+        wants_reply: true,
     })
-    if outcome is .Err(e) {
-        if e.code() != .Some(NAMESPACE_NOT_FOUND) { fail e.clone() }
+    match move outcome {
+        .Ok(reply) => check_writes(reply.to_doc()?)?,
+        .Err(e) => if e.code() != .Some(NAMESPACE_NOT_FOUND) { fail e },
     }
 }

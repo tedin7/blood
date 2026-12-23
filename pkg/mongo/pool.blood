@@ -123,7 +123,7 @@ priv fn pop_link(mut st: PoolState, now: u64) -> (Result<pool.AcquireOutcome<Lin
 }
 
 /// Checks out a connection: an idle one that is still quiet, or a new one.
-priv fn checkout(p: Pool) -> Lease needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn checkout(p: Pool, mut patience: Patience) -> Lease needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     take_permit(p)?
     while true {
         let now = std.sys.Clock.now()
@@ -138,7 +138,7 @@ priv fn checkout(p: Pool) -> Lease needs { std.sys.Net, std.sys.Dns, std.sys.Pol
                 link_close(move link)
                 drop_ticket(p, move ticket)
             }
-            .Ok(.Create { ticket }) => return dial_lease(p, move ticket)?,
+            .Ok(.Create { ticket }) => return dial_lease(p, move ticket, mut patience)?,
             .Err(_) => {
                 give_permit(p)
                 fail Error.Closed
@@ -148,24 +148,39 @@ priv fn checkout(p: Pool) -> Lease needs { std.sys.Net, std.sys.Dns, std.sys.Pol
     fail Error.Closed
 }
 
-/// Dials, and while `server_wait_ms` lasts dials again when the network is what failed.
-priv fn dial_patiently(config: Config, mut keys: Option<ScramKeys>) -> (Link, Limits) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    let started = std.sys.Clock.now()
+/// How long one call may wait for a server that is away, over all its attempts. The time runs from
+/// the first failure.
+priv struct Patience {
+    wait_ms: u64,
+    until: u64 = 0,
+}
+
+/// True when there is time for a pause and another attempt.
+priv fn may_wait(mut p: Patience) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if p.until == 0 { p.until = std.u64.saturating_add(now, std.u64.saturating_mul(p.wait_ms, NS_PER_MS)) }
+    std.u64.saturating_add(now, REDIAL_PAUSE_MS.to_u64() * NS_PER_MS) < p.until
+}
+
+/// Dials, and while `patience` lasts dials again when the network failed or the server is stopping.
+priv fn dial_patiently(config: Config, mut keys: Option<ScramKeys>, mut patience: Patience) -> (Link, Limits) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline = deadline_after(config.connect_timeout_ms)
     loop {
-        match move (try dial(config, mut keys)) {
+        match move (try dial(config, mut keys, deadline)) {
             .Ok(ready) => return move ready,
             .Err(e) => {
-                let waited = (std.sys.Clock.now() - started) / NS_PER_MS
-                if !(e is .Network { .. }) || waited >= config.server_wait_ms { fail e }
+                let can_pass = e is .Network { .. } || is_server_stopping(e)
+                if !may_wait(mut patience) || !can_pass { fail e }
                 std.time.sleep(std.time.millis(REDIAL_PAUSE_MS))
+                deadline = std.num.min<u64>(deadline_after(config.connect_timeout_ms), patience.until)
             }
         }
     }
 }
 
-priv fn dial_lease(p: Pool, move ticket: pool.LeaseTicket) -> Lease needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn dial_lease(p: Pool, move ticket: pool.LeaseTicket, mut patience: Patience) -> Lease needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let keys = std.sync.Shared.with_mutex<PoolState, Option<ScramKeys>>(p.state, |mut st: PoolState| -> Option<ScramKeys> { st.keys.clone() })
-    match move (try dial_patiently(p.config, mut keys)) {
+    match move (try dial_patiently(p.config, mut keys, mut patience)) {
         .Ok((link, limits)) => {
             std.sync.Shared.with_mutex<PoolState, ()>(p.state, |mut st: PoolState| {
                 st.keys = keys.clone()
@@ -204,8 +219,9 @@ pub fn Pool.warm(p: Pool) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll,
     let before = p.stats().opened
     let held: Vec<Lease> = []
     let failure: Option<Error> = .None
+    let patience = Patience { wait_ms: p.config.server_wait_ms }
     for _ in 0..p.config.min_pool_size {
-        match move (try checkout(p)) {
+        match move (try checkout(p, mut patience)) {
             .Ok(lease) => held.push(move lease),
             .Err(e) => {
                 failure = .Some(e)
@@ -218,15 +234,20 @@ pub fn Pool.warm(p: Pool) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll,
     p.stats().opened - before
 }
 
-priv fn run_once(p: Pool, command: Command) -> Reply needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    let lease = checkout(p)?
+/// The write concern `command` goes out with.
+priv fn concern_of(command: Command, configured: WriteConcern) -> Option<WriteConcern> {
+    let .Some(own) = command.write_concern else { return .None }
+    let asked = if own is .ServerDefault { configured } else { own }
+    if !command.wants_reply || !(asked is .Unacknowledged) { return .Some(asked) }
+    // Without an answer the command would be useless, so it falls back to the client's own terms.
+    .Some(if configured is .Unacknowledged { .Acknowledged { journal: false } } else { configured })
+}
+
+priv fn run_once(p: Pool, command: Command, mut patience: Patience) -> Reply needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let lease = checkout(p, mut patience)?
     let limit = if command.max_time_ms > 0 { command.max_time_ms } else { p.config.timeout_ms }
-    let patience = if limit > 0 { std.u64.saturating_add(limit, REPLY_GRACE_MS) } else { p.config.socket_timeout_ms }
-    let concern: Option<WriteConcern> = match command.write_concern {
-        .Some(.ServerDefault) => .Some(p.config.write_concern),
-        other => other,
-    }
-    let terms = Terms { max_time_ms: limit, concern, deadline: deadline_after(patience), max_reply_bytes: p.config.max_reply_bytes }
+    let reply_wait = if limit > 0 { std.u64.saturating_add(limit, REPLY_GRACE_MS) } else { p.config.socket_timeout_ms }
+    let terms = Terms { max_time_ms: limit, concern: concern_of(command, p.config.write_concern), deadline: deadline_after(reply_wait), max_reply_bytes: p.config.max_reply_bytes }
     let database = if command.database.is_empty() { p.config.database.clone() } else { command.database.clone() }
     let outcome = try link_run(mut lease.link, command, database, terms)
     if outcome is .Err(e) && is_server_stopping(e) { lease.link.healthy = false }
@@ -237,6 +258,8 @@ priv fn run_once(p: Pool, command: Command) -> Reply needs { std.sys.Net, std.sy
 /// Whether a second try can help and cannot do anything twice.
 priv fn may_run_again(e: Error, kind: Command.Kind, retry_reads: bool) -> bool {
     match e {
+        // Dialing was already repeated for as long as it may be.
+        .Network { stage: .Connect, .. } => false,
         .Network { .. } => !e.is_outcome_unknown() || (kind is .Read && retry_reads),
         .Server(_) => kind is .Read && retry_reads && e.is_retryable(),
         _ => false,
@@ -245,15 +268,15 @@ priv fn may_run_again(e: Error, kind: Command.Kind, retry_reads: bool) -> bool {
 
 /// Runs `command`, a second time when that is safe, and more often while `server_wait_ms` lasts.
 priv fn pool_run(p: Pool, command: Command) -> Reply needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    let started = std.sys.Clock.now()
+    let patience = Patience { wait_ms: p.config.server_wait_ms }
     let tries: u64 = 0
     loop {
-        match move (try run_once(p, command)) {
+        match move (try run_once(p, command, mut patience)) {
             .Ok(reply) => return move reply,
             .Err(e) => {
                 tries += 1
-                let waited = (std.sys.Clock.now() - started) / NS_PER_MS
-                if !may_run_again(e, command.kind, p.config.retry_reads) || (tries > 1 && waited >= p.config.server_wait_ms) { fail e }
+                let has_time = may_wait(mut patience)
+                if !may_run_again(e, command.kind, p.config.retry_reads) || (tries > 1 && !has_time) { fail e }
                 if tries > 1 { std.time.sleep(std.time.millis(REDIAL_PAUSE_MS)) }
             }
         }
