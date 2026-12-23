@@ -52,8 +52,8 @@ pub struct Config {
     pub wait_queue_timeout_ms: u64 = 10_000,
     /// Keep trying for this long while the server restarts: dial again when it refuses connections, and
     /// repeat reads it answers with "shutting down". The time runs from the first failure, and an
-    /// attempt to connect started near its end still gets one second. `0` reports the first failure at
-    /// once.
+    /// attempt to connect started near its end still gets one second. `0` waits for nothing: a
+    /// server's refusal is reported at once, and only `retry_reads` applies to a lost connection.
     pub server_wait_ms: u64 = 0,
     /// Covers dialing, `hello` and authentication together.
     pub connect_timeout_ms: u64 = 10_000,

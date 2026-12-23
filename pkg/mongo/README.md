@@ -111,7 +111,7 @@ characters in the user name and password.
 | `maxIdleTimeMS` | close a connection idle for this long | never |
 | `waitQueueTimeoutMS` | longest wait for a free connection | 10000 |
 | `connectTimeoutMS` | dialing and login together | 10000 |
-| `serverSelectionTimeoutMS` | keep trying for this long, in all, while the server restarts | 0: fail at once |
+| `serverSelectionTimeoutMS` | keep trying for this long, in all, while the server restarts | 0: no waiting |
 | `timeoutMS` | time limit of operations that set none | none |
 | `socketTimeoutMS` | longest wait for a reply when no time limit applies | 300000 |
 | `compressors` | `snappy`, `zstd`, in order of preference | none |
@@ -130,8 +130,9 @@ characters in the user name and password.
   are checked before use, so one the server closed in the meantime costs no failed request.
 - **Trying again.** Reads run once more after a network failure, or for as long as
   `serverSelectionTimeoutMS` allows, counted from the first failure; an attempt to connect started
-  near the end of that time still gets one second. `find` also starts over once when its cursor is lost, which a
-  cursor you read yourself cannot do. Writes run again only when the server cannot have received
+  near the end of that time still gets one second. A server that answers that it is shutting down is
+  asked again only within that time, so never when it is 0. `find` also starts over once when its
+  cursor is lost, which a cursor you read yourself cannot do. Writes run again only when the server cannot have received
   them. When it may have carried one out without saying so, `is_outcome_unknown` is true: no answer
   came (stage `Receive`), the answer could not be read, or the server was interrupted while it worked
   (a `Server` or `Write` error with a code such as 50 or 11600).

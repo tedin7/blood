@@ -287,7 +287,9 @@ priv fn pool_run(p: Pool, command: Command) -> Reply needs { std.sys.Net, std.sy
             .Err(e) => {
                 tries += 1
                 let has_time = may_wait(mut patience)
-                if !may_run_again(e, command.kind, p.config.retry_reads) || (tries > 1 && !has_time) { fail e }
+                // With no time left a lost connection still gets its one other try, a refusal does not.
+                let needs_time = tries > 1 || e is .Server(_)
+                if !may_run_again(e, command.kind, p.config.retry_reads) || (needs_time && !has_time) { fail e }
                 if tries > 1 { std.time.sleep(std.time.millis(REDIAL_PAUSE_MS)) }
             }
         }

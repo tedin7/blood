@@ -167,3 +167,18 @@ test "a new attempt at a silent server ends with the wait that was asked for" {
         }
     }
 }
+
+test "with no wait, a server that is shutting down is not asked again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let pool = Pool.open(Config { port: std.sys.Net.local_port(listener)?, connect_timeout_ms: 1_000 })?
+        scope {
+            let server = fork { serve(listener, [.Stopping]) }
+            provide { Db.Pooled(pool) } { assert (try collection("c").estimated_document_count()) is .Err(.Server(_)) }
+            assert pool.stats().opened == 1
+            pool.close()
+            assert server.join_ok() == 1
+        }
+    }
+}
