@@ -62,11 +62,12 @@ priv fn load_dictionary_payload(
             sc.dict_str_off.push(sc.dict_str_data.len())
         }
     } else if pt == .FixedLenByteArray && width > 0 {
-        if count > payload.len() / width {
+        // Any other length means the values have another width than the schema says.
+        if payload.len() != count * width {
             fail .InvalidDictionary
         }
         sc.dict_str_data.clear()
-        sc.dict_str_data.push_bytes(payload[0..count * width])
+        sc.dict_str_data.push_bytes(payload)
     } else {
         fail .UnsupportedType { code: physical_type_code(pt) }
     }
