@@ -44,13 +44,15 @@ fetches `footer_range` and `column_chunk_range` instead of the whole file and de
 `parse_footer` and `read_column_chunk`. `parquet.io.FileReader` does exactly that:
 
 ```blood
-fn print_ids(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, parquet.Error } {
+fn sum_ids(path: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError, parquet.Error } {
     let r = parquet.io.FileReader.open(path)?
     defer parquet.io.FileReader.close(move r)
     let id = parquet.find_column(r.metadata(), "id")?
+    let total: i64 = 0
     for g in 0..r.num_row_groups() {
-        for v in r.read_column(g, id)?.i64s() { std.sys.Stdio.println("$v") }
+        for v in r.read_column(g, id)?.i64s() { total += v }
     }
+    total
 }
 ```
 
