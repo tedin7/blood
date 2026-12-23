@@ -743,7 +743,7 @@ test "allocation bomb negative controls" {
     // 8. BYTE_ARRAY dictionary claiming 1_000_000 entries in a 4-byte payload -> InvalidDictionary.
     let sc = QueryScratch.new()
     let pay4: [u8; 4] = [0u8; 4]
-    let rdict: Result<bool, Error> = try { load_dictionary_payload(.ByteArray, 1000000, pay4, mut sc)?; .Ok(true) } catch { e => .Err(e) }
+    let rdict: Result<bool, Error> = try { load_dictionary_payload(.ByteArray, 0, 1000000, pay4, mut sc)?; .Ok(true) } catch { e => .Err(e) }
     assert_err_eq(rdict, .InvalidDictionary)
 
     // 9. key_value_metadata > MAX_KV_METADATA (65_537) -> SizeLimit.

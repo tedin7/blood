@@ -1,0 +1,257 @@
+/// Row-group column reads: decode one column chunk into an owned, row-aligned `Column`.
+namespace parquet
+
+/// Column storage for a leaf, or the reason it cannot be read.
+priv fn column_for_leaf(leaf: LeafColumn) -> Column fails { Error } {
+    match leaf.phys_type {
+        .Int32 => Column.int32(),
+        .Int64 => Column.int64(),
+        .Double => Column.double(),
+        .ByteArray => Column.byte_array(),
+        .FixedLenByteArray => {
+            if leaf.type_length <= 0 || leaf.type_length.to_u64() > MAX_PAGE_BYTES {
+                fail .UnsupportedSchema { msg: "FIXED_LEN_BYTE_ARRAY column without a valid type_length" }
+            }
+            Column.fixed(leaf.type_length.to_u64())
+        },
+        _ => fail .UnsupportedType { code: physical_type_code(leaf.phys_type) },
+    }
+}
+
+/// Append `count` `PLAIN` values from `src` as consecutive entries.
+priv fn append_plain(mut col: Column, src: [u8], count: u64) fails { Error } {
+    let min_size: u64 = if col.phys_type == .ByteArray { 4 } else { col.width }
+    if count > src.len() / min_size { fail .Truncated }
+    match col.phys_type {
+        .Int32 => {
+            col.i32s.reserve(count)
+            for i in 0..count { col.i32s.push(std.bytes.load_i32_le(src, i * 4)) }
+        },
+        .Int64 => {
+            col.i64s.reserve(count)
+            for i in 0..count { col.i64s.push(std.bytes.load_i64_le(src, i * 8)) }
+        },
+        .Double => {
+            col.f64s.reserve(count)
+            for i in 0..count { col.f64s.push(std.f64.from_bits(std.bytes.load_u64_le(src, i * 8))) }
+        },
+        .ByteArray => {
+            let pos: u64 = 0
+            col.offsets.reserve(count)
+            for _ in 0..count {
+                if src.len() - pos < 4 { fail .Truncated }
+                let len: u64 = std.bytes.load_u32_le(src, pos).to_u64()
+                pos += 4
+                if len > src.len() - pos { fail .Truncated }
+                col.data.push_bytes(src[pos..pos + len])
+                pos += len
+                col.offsets.push(col.data.len())
+            }
+        },
+        _ => col.data.push_bytes(src[0..count * col.width]),
+    }
+}
+
+/// Append the dictionary entries named by `sc.codes[0..count]` as consecutive entries.
+priv fn append_dictionary(mut col: Column, sc: QueryScratch, count: u64, dict_len: u64) fails { Error } {
+    let codes: [u32] = sc.codes[0..count]
+    for code in codes {
+        if code.to_u64() >= dict_len { fail .InvalidDictionary }
+    }
+    match col.phys_type {
+        .Int32 => {
+            col.i32s.reserve(count)
+            for code in codes { col.i32s.push(sc.dict_i32[code.to_u64()]) }
+        },
+        .Int64 => {
+            col.i64s.reserve(count)
+            for code in codes { col.i64s.push(sc.dict_i64[code.to_u64()]) }
+        },
+        .Double => {
+            col.f64s.reserve(count)
+            for code in codes { col.f64s.push(sc.dict_f64[code.to_u64()]) }
+        },
+        .ByteArray => {
+            col.offsets.reserve(count)
+            for code in codes {
+                let c: u64 = code.to_u64()
+                col.data.push_bytes(sc.dict_str_data[sc.dict_str_off[c]..sc.dict_str_off[c + 1]])
+                if col.data.len() > MAX_COLUMN_BYTES { fail .SizeLimit }
+                col.offsets.push(col.data.len())
+            }
+        },
+        _ => {
+            let w: u64 = col.width
+            if count > MAX_COLUMN_BYTES / w { fail .SizeLimit }
+            for code in codes {
+                let c: u64 = code.to_u64()
+                col.data.push_bytes(sc.dict_str_data[c * w..(c + 1) * w])
+            }
+        },
+    }
+}
+
+/// Append `count` `DELTA_BINARY_PACKED` integers.
+priv fn append_delta(mut col: Column, src: [u8], count: u64, mut sc: QueryScratch) fails { Error } {
+    let is_i32: bool = col.phys_type == .Int32
+    if !is_i32 && col.phys_type != .Int64 {
+        fail .UnsupportedEncoding { code: encoding_code(.DeltaBinaryPacked) }
+    }
+    decode_delta_binary_packed_i64(src, count, is_i32, mut sc.delta_vals)?
+    if is_i32 {
+        col.i32s.reserve(count)
+        for v in sc.delta_vals { col.i32s.push(v.to_i32()) }
+    } else {
+        col.i64s.append_copy(sc.delta_vals)
+    }
+}
+
+@inline(always)
+priv fn copy_of<T: std.Copy>(x: T) -> T { x }
+
+/// Move the last `count` entries of `v` to the rows whose bit is set and put `zero` at the others.
+priv fn spread_values<T: std.Copy>(mut v: Vec<T>, bits: [u64], rows: u64, count: u64, zero: T) {
+    let base: u64 = v.len() - count
+    v.reserve(rows - count)
+    for _ in count..rows { v.push(copy_of(zero)) }
+    let left: u64 = count
+    let row: u64 = rows
+    // Once `row == left`, every remaining row is valid and already in place.
+    while row > left {
+        row -= 1
+        if bitset_test(bits, row) {
+            left -= 1
+            let x: T = copy_of(v[base + left])
+            v[base + row] = x
+        } else {
+            v[base + row] = copy_of(zero)
+        }
+    }
+}
+
+/// `spread_values` for the end offsets of a `BYTE_ARRAY` column: a null row ends where it starts.
+priv fn spread_offsets(mut v: Vec<u64>, bits: [u64], rows: u64, count: u64) {
+    let base: u64 = v.len() - count
+    v.reserve(rows - count)
+    for _ in count..rows { v.push(0) }
+    let left: u64 = count
+    let row: u64 = rows
+    while row > left {
+        row -= 1
+        v[base + row] = v[base + left - 1]
+        if bitset_test(bits, row) { left -= 1 }
+    }
+}
+
+/// `spread_values` for values of `width` bytes.
+priv fn spread_fixed(mut v: Vec<u8>, width: u64, bits: [u64], rows: u64, count: u64) {
+    let base: u64 = v.len() - count * width
+    v.resize_u8(base + rows * width, 0)
+    let left: u64 = count
+    let row: u64 = rows
+    while row > left {
+        row -= 1
+        let at: u64 = base + row * width
+        if bitset_test(bits, row) {
+            left -= 1
+            v.copy_within(at, base + left * width, width)
+        } else {
+            for i in at..at + width { v[i] = 0 }
+        }
+    }
+}
+
+/// Record the validity of `rows` appended rows: all valid, or as `bits` says.
+priv fn append_validity(mut col: Column, bits: [u64], rows: u64, all_valid: bool) {
+    if all_valid && col.valid.is_empty() { return }
+    start_validity(mut col.valid, col.len)
+    grow_bits(mut col.valid, col.len + rows)
+    let words: u64 = col.valid.len()
+    if all_valid {
+        bitset_set_range(mut col.valid.slice_mut(0, words), col.len, rows)
+        return
+    }
+    let at: u64 = col.len / 64
+    let shift: u64 = col.len % 64
+    for i in 0..bitset_words(rows) {
+        col.valid[at + i] = col.valid[at + i] | (bits[i] << shift)
+        if shift > 0 && at + i + 1 < words {
+            col.valid[at + i + 1] = col.valid[at + i + 1] | (bits[i] >> (64 - shift))
+        }
+    }
+}
+
+/// Decode the values of one prepared data page and append its rows to `col`.
+priv fn append_page(mut col: Column, p: PreparedPage, body: [u8], dict_len: Option<u64>, mut sc: QueryScratch) fails { Error } {
+    let count: u64 = p.non_null
+    let src: [u8] = if p.in_page_buf { sc.page_buf[p.val_start..p.val_start + p.val_len] } else { body[p.val_start..p.val_start + p.val_len] }
+    if count > 0 {
+        match p.encoding {
+            .Plain => append_plain(mut col, src, count)?,
+            .PlainDictionary | .RleDictionary => {
+                let .Some(entries) = dict_len else { fail .InvalidDictionary }
+                if src.is_empty() { fail .Truncated }
+                let _ = decode_rle_u32(src[1..], src[0].to_u64(), count, mut sc.codes)?
+                append_dictionary(mut col, sc, count, entries)?
+            },
+            .DeltaBinaryPacked => append_delta(mut col, src, count, mut sc)?,
+            _ => fail .UnsupportedEncoding { code: encoding_code(p.encoding) },
+        }
+    }
+    let rows: u64 = p.num_values
+    if !p.all_valid {
+        match col.phys_type {
+            .Int32 => spread_values(mut col.i32s, sc.def_bits, rows, count, 0),
+            .Int64 => spread_values(mut col.i64s, sc.def_bits, rows, count, 0),
+            .Double => spread_values(mut col.f64s, sc.def_bits, rows, count, 0.0),
+            .ByteArray => spread_offsets(mut col.offsets, sc.def_bits, rows, count),
+            _ => {
+                if rows > MAX_COLUMN_BYTES / col.width { fail .SizeLimit }
+                spread_fixed(mut col.data, col.width, sc.def_bits, rows, count)
+            },
+        }
+    }
+    append_validity(mut col, sc.def_bits, rows, p.all_valid)
+    col.len += rows
+    col.null_count += rows - count
+    if col.data.len() > MAX_COLUMN_BYTES { fail .SizeLimit }
+}
+
+/// File range holding column `col_idx` of row group `rg_idx`: the only bytes `read_column_chunk`
+/// needs, so a caller with positioned reads never loads the rest of the file.
+pub fn column_chunk_range(meta: FileMetaData, rg_idx: u64, col_idx: u64, file_len: u64) -> ByteRange fails { Error } {
+    let (_, _, start, len) = resolve_chunk_loc(meta, rg_idx, col_idx, file_len)?
+    ByteRange { at: start, len }
+}
+
+/// Decode one column chunk from exactly the bytes `column_chunk_range` names.
+pub fn read_column_chunk(chunk: [u8], meta: FileMetaData, rg_idx: u64, col_idx: u64, mut sc: QueryScratch) -> Column fails { Error } {
+    check_col_index(meta, col_idx)?
+    // The chunk's own length was checked against the file when its range was computed.
+    let (codec, total, _, clen) = resolve_chunk_loc(meta, rg_idx, col_idx, std.u64.MAX)?
+    if chunk.len() != clen { fail .Truncated }
+    let col = column_for_leaf(meta.leaves[col_idx])?
+    let is_optional: bool = meta.leaves[col_idx].repetition == .Optional
+    let dict_len: Option<u64> = .None
+    let pos: u64 = 0
+    while col.len < total {
+        let (hdr, body_at) = parse_page_header(chunk, pos)?
+        pos = body_at + hdr.compressed_page_size.to_u64()
+        let body: [u8] = chunk[body_at..pos]
+        if hdr.page_type == .IndexPage { continue }
+        if hdr.page_type == .DictionaryPage {
+            dict_len = .Some(load_dictionary_page(hdr, body, codec, col.phys_type, col.width, mut sc)?)
+            continue
+        }
+        if data_page_num_values(hdr)? > total - col.len { fail .InvalidPage }
+        let page = prepare_data_page(hdr, body, codec, is_optional, mut sc)?
+        append_page(mut col, page, body, dict_len, mut sc)?
+    }
+    col
+}
+
+/// Decode column `col_idx` of row group `rg_idx` from an in-memory or memory-mapped file.
+pub fn read_column_slice(file: [u8], meta: FileMetaData, rg_idx: u64, col_idx: u64, mut sc: QueryScratch) -> Column fails { Error } {
+    let range = column_chunk_range(meta, rg_idx, col_idx, file.len())?
+    read_column_chunk(file[range.at..range.at + range.len], meta, rg_idx, col_idx, mut sc)?
+}
