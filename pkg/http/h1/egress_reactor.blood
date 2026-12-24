@@ -2410,13 +2410,17 @@ priv struct BatchRun {
     priv ring: bool,
     /// The active waiters may hold the batch's park flag.
     priv attached: bool,
+    /// How long the next leading turn may poll: set with [[BatchStep.Lead]].
+    priv lead_timeout_ns: Option<u64> = Option.None,
 }
 
 /// What the driving thread does next, decided under the hub mutex and run outside it.
 priv enum BatchStep {
     Refill { drop_core: Option<ClientReactorCore> },
     Finished { drop_core: Option<ClientReactorCore> },
-    Lead { core: ClientReactorCore, timeout_ns: Option<u64> },
+    /// One field on purpose: an arm that also binds a second one copies the whole `core`, with
+    /// every connection slot, on every round. The wait limit travels in [[BatchRun.lead_timeout_ns]].
+    Lead { core: ClientReactorCore },
     /// `cancelable` is false when cancelling the batch's scope must not end the park.
     Park { flag: std.sync.Shared<std.sync.WaitFlag>, cancelable: bool, waker: Option<std.sys.Waker> },
 }
@@ -2873,7 +2877,8 @@ priv fn batch_step_leading(
     batch_detach_flag(mut h, mut run, mut drops)
     h.has_leader = true
     let queued: bool = h.hi_cmds.len() > 0u64 || h.read_cmds.len() > 0u64 || h.open_cmds.len_linear() > 0u64
-    BatchStep.Lead { core: move core, timeout_ns: if queued { Option.Some(0u64) } else { Option.None } }
+    run.lead_timeout_ns = if queued { Option.Some(0u64) } else { Option.None }
+    BatchStep.Lead { core: move core }
 }
 
 /// Drives the batch while another caller leads: collects what it finished, and parks only when
@@ -3151,8 +3156,8 @@ priv fn batch_drive(
                 reactor_ring_waker(move waker)
                 reactor_park(move parked, cancelable, reactor_cancel_cap(tok, cancelable))
             },
-            BatchStep.Lead { core, timeout_ns } => {
-                let poll_cap: Option<u64> = reactor_min_timeout(timeout_ns, reactor_cancel_cap(tok, !cancelled_now))
+            BatchStep.Lead { core } => {
+                let poll_cap: Option<u64> = reactor_min_timeout(run.lead_timeout_ns, reactor_cancel_cap(tok, !cancelled_now))
                 batch_lead(hub, mut run, move core, poll_cap, mut wakes)
             },
         }

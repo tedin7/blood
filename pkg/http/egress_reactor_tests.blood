@@ -3564,6 +3564,7 @@ test "batch_on_open rejects a foreign BodyHandle and settles the item without le
                 core_ready: false,
                 ring: false,
                 attached: false,
+                lead_timeout_ns: Option.None,
             }
             let resp: OpenedResponse = OpenedResponse.new(200u16, move headers, BodyHandle.mint(foreign, 0u32, 1u32))
             let kept: bool = batch_on_open(mut h, mut run, req, 0u64, WaitOutcome.Opened { response: move resp })
