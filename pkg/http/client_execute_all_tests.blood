@@ -944,35 +944,23 @@ priv fn ea_copies_of_six(hub: std.sync.Mutex<ReactorHub>, listener: std.os.Fd, b
         let before: u64 = std.perf.buffer_copies()
         let got: EaRun = ea_hub_run(hub, er_cfg_local(), reqs.view_of(), 1u64, 1u64, 0u64)
         let copies: u64 = std.perf.buffer_copies() - before
+        let peak: u64 = std.tasks.Task.join_ok<u64>(move srv)
         assert got.outcomes == ea_times("200 ok", 6u64)
-        assert std.tasks.Task.join_ok<u64>(move srv) == 1u64
+        assert peak == 1u64
         copies
     }
 }
 
-test "a batch on a reactor that has held many connections copies no more than on a fresh one" {
+test "a batch copies no buffer while it drives its requests" {
     if std.perf.steps() != 0u64 { return }
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, LiteralLookup, std.sys.TlsRoots.Empty } {
         let listener: std.os.Fd = ea_listen()?
         defer std.sys.Net.close_quiet(move listener)
         let port: u16 = std.sys.Net.local_port(listener)?
-        let base: str = "http://127.0.0.1:${port}"
-        let fresh: std.sync.Mutex<ReactorHub> = reactor_hub_new()
-        defer reactor_hub_shutdown(move fresh)
-        let used: std.sync.Mutex<ReactorHub> = reactor_hub_new()
-        defer reactor_hub_shutdown(move used)
+        let hub: std.sync.Mutex<ReactorHub> = reactor_hub_new()
+        defer reactor_hub_shutdown(move hub)
 
-        let many: Vec<ClientRequest> = ea_twos(base, 16u64)
-        scope {
-            let srv = fork { ea_serve_groups(listener, 16u64, 16u64) }
-            let got: EaRun = ea_hub_run(used, er_cfg_local(), many.view_of(), 16u64, 16u64, 0u64)
-            assert got.outcomes == ea_times("200 ok", 16u64)
-            assert std.tasks.Task.join_ok<u64>(move srv) == 16u64
-        }
-
-        let few: u64 = ea_copies_of_six(fresh, listener, base)
-        let lots: u64 = ea_copies_of_six(used, listener, base)
-        assert lots <= few * 2u64
+        assert ea_copies_of_six(hub, listener, "http://127.0.0.1:${port}") == 0u64
     }
 }
 

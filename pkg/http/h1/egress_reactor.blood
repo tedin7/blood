@@ -2418,8 +2418,9 @@ priv struct BatchRun {
 priv enum BatchStep {
     Refill { drop_core: Option<ClientReactorCore> },
     Finished { drop_core: Option<ClientReactorCore> },
-    /// One field on purpose: an arm that also binds a second one copies the whole `core`, with
-    /// every connection slot, on every round. The wait limit travels in [[BatchRun.lead_timeout_ns]].
+    /// One field on purpose. This enum is linear (`Park` holds a handle), and compiler 0.0.19 then
+    /// copies the whole `core`, with every connection slot, when an arm also binds a second field.
+    /// The wait limit travels in [[BatchRun.lead_timeout_ns]].
     Lead { core: ClientReactorCore },
     /// `cancelable` is false when cancelling the batch's scope must not end the park.
     Park { flag: std.sync.Shared<std.sync.WaitFlag>, cancelable: bool, waker: Option<std.sys.Waker> },
