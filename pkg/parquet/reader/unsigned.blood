@@ -55,7 +55,7 @@ priv fn scan_unsigned_chunk(
         let body = chunk[off..pos]
         if hdr.page_type == .IndexPage { continue }
         if hdr.page_type == .DictionaryPage {
-            dict_len = load_dictionary_page(hdr, body, codec, pt, mut sc)?
+            dict_len = load_dictionary_page(hdr, body, codec, pt, 0, mut sc)?
             continue
         }
         let n = data_page_num_values(hdr)?
