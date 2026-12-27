@@ -446,6 +446,8 @@ static BloodAndroidRetiredNode *blood_android_pop_retired(BloodAndroidHost *host
     return node;
 }
 
+static void blood_android_dispatch_edges_pinned(BloodAndroidHost *host, const ARect *fallback_rect);
+
 static void blood_android_configure_window_pinned(BloodAndroidHost *host, bool force_resize);
 static bool blood_android_dispatch_pinned(
     BloodAndroidHost *host, uint32_t kind, uint32_t mods, int32_t a, int32_t b,
@@ -1244,6 +1246,7 @@ static void blood_android_configure_window_pinned(BloodAndroidHost *host, bool f
             NULL,
             0,
             true);
+        blood_android_dispatch_edges_pinned(host, NULL);
     }
     ANativeWindow_release(win);
     return;
@@ -2426,9 +2429,118 @@ static void blood_android_on_input_queue_destroyed(ANativeActivity *activity, AI
     }
 }
 
+// Wire event kind matching ui.android.EV_EDGES (pkg/ui/android/view.blood).
+#define BLOOD_ANDROID_EV_EDGES 257u
+
+static void blood_android_pack_u32_le(uint8_t *dst, uint32_t v) {
+    dst[0] = (uint8_t)(v & 0xFFu);
+    dst[1] = (uint8_t)((v >> 8u) & 0xFFu);
+    dst[2] = (uint8_t)((v >> 16u) & 0xFFu);
+    dst[3] = (uint8_t)((v >> 24u) & 0xFFu);
+}
+
+static void blood_android_pack_edge_px(
+    uint8_t *dst, int32_t l, int32_t t, int32_t r, int32_t b, float scale) {
+    int32_t vals[4] = { l > 0 ? l : 0, t > 0 ? t : 0, r > 0 ? r : 0, b > 0 ? b : 0 };
+    for (int i = 0; i < 4; i++) {
+        int32_t q = blood_android_fixed16_px((float)vals[i], scale);
+        blood_android_pack_u32_le(dst + (size_t)i * 4u, q > 0 ? (uint32_t)q : 0u);
+    }
+}
+
+static bool blood_android_read_insets_type(
+    JNIEnv *env, jobject wi, jmethodID m_get, jint mask,
+    uint8_t *dst, float scale) {
+    jobject ins = (*env)->CallObjectMethod(env, wi, m_get, mask);
+    if (blood_android_jni_clear_exception(env) || ins == NULL) {
+        blood_android_jni_delete_local(env, ins);
+        return false;
+    }
+    jclass icls = (*env)->GetObjectClass(env, ins);
+    if (blood_android_jni_clear_exception(env) || icls == NULL) {
+        blood_android_jni_delete_local(env, icls);
+        blood_android_jni_delete_local(env, ins);
+        return false;
+    }
+    jfieldID fl = (*env)->GetFieldID(env, icls, "left", "I");
+    jfieldID ft = (*env)->GetFieldID(env, icls, "top", "I");
+    jfieldID fr = (*env)->GetFieldID(env, icls, "right", "I");
+    jfieldID fb = (*env)->GetFieldID(env, icls, "bottom", "I");
+    bool ok = !blood_android_jni_clear_exception(env) && fl && ft && fr && fb;
+    if (ok) {
+        int32_t l = (*env)->GetIntField(env, ins, fl);
+        int32_t t = (*env)->GetIntField(env, ins, ft);
+        int32_t r = (*env)->GetIntField(env, ins, fr);
+        int32_t b = (*env)->GetIntField(env, ins, fb);
+        blood_android_pack_edge_px(dst, l, t, r, b, scale);
+    }
+    blood_android_jni_delete_local(env, icls);
+    blood_android_jni_delete_local(env, ins);
+    return ok;
+}
+
+static bool blood_android_query_window_insets(
+    ANativeActivity *activity, float scale, uint8_t out_edges[64]) {
+    memset(out_edges, 0, 64u);
+    if (activity == NULL || activity->clazz == NULL) return false;
+    bool attached = false;
+    JNIEnv *env = blood_android_jni_env(activity, &attached);
+    if (env == NULL) return false;
+    bool ok = false;
+    jobject window = NULL, decor = NULL, wi = NULL;
+    jmethodID m_win = blood_android_jni_method(env, activity->clazz, "getWindow", "()Landroid/view/Window;");
+    if (m_win == NULL) goto done;
+    window = (*env)->CallObjectMethod(env, activity->clazz, m_win);
+    if (blood_android_jni_clear_exception(env) || window == NULL) goto done;
+    jmethodID m_dec = blood_android_jni_method(env, window, "getDecorView", "()Landroid/view/View;");
+    if (m_dec == NULL) goto done;
+    decor = (*env)->CallObjectMethod(env, window, m_dec);
+    if (blood_android_jni_clear_exception(env) || decor == NULL) goto done;
+    jmethodID m_rwi = blood_android_jni_method(env, decor, "getRootWindowInsets", "()Landroid/view/WindowInsets;");
+    if (m_rwi == NULL) goto done;
+    wi = (*env)->CallObjectMethod(env, decor, m_rwi);
+    if (blood_android_jni_clear_exception(env) || wi == NULL) goto done;
+    // API 30+: WindowInsets.getInsets(int typeMask)
+    // statusBars()=1, navigationBars()=2, ime()=8, displayCutout()=128.
+    jmethodID m_get = blood_android_jni_method(env, wi, "getInsets", "(I)Landroid/graphics/Insets;");
+    if (m_get == NULL) goto done;
+    bool s_ok = blood_android_read_insets_type(env, wi, m_get, 1, out_edges + 0u, scale);
+    bool n_ok = blood_android_read_insets_type(env, wi, m_get, 2, out_edges + 16u, scale);
+    bool c_ok = blood_android_read_insets_type(env, wi, m_get, 128, out_edges + 32u, scale);
+    bool i_ok = blood_android_read_insets_type(env, wi, m_get, 8, out_edges + 48u, scale);
+    ok = s_ok || n_ok || c_ok || i_ok;
+done:
+    blood_android_jni_delete_local(env, wi);
+    blood_android_jni_delete_local(env, decor);
+    blood_android_jni_delete_local(env, window);
+    if (attached) (void)(*activity->vm)->DetachCurrentThread(activity->vm);
+    return ok;
+}
+
+static void blood_android_dispatch_edges_pinned(BloodAndroidHost *host, const ARect *fallback_rect) {
+    if (host == NULL || host->destroyed || host->trapped || host->handle == 0uLL) return;
+    uint8_t edges[64];
+    bool have = blood_android_query_window_insets(host->activity, host->scale, edges);
+    if (!have && fallback_rect != NULL && host->width_px > 0 && host->height_px > 0) {
+        int32_t right_inset = host->width_px - fallback_rect->right;
+        int32_t bottom_inset = host->height_px - fallback_rect->bottom;
+        blood_android_pack_edge_px(
+            edges + 0u, fallback_rect->left, fallback_rect->top, right_inset, 0, host->scale);
+        blood_android_pack_edge_px(
+            edges + 16u, 0, 0, 0, bottom_inset, host->scale);
+        have = true;
+    }
+    if (!have) return;
+    (void)blood_android_dispatch_pinned(
+        host, BLOOD_ANDROID_EV_EDGES, 0u, 1000, 0, blood_android_mono_ns(), edges, sizeof(edges), false);
+}
+
 static void blood_android_on_content_rect_changed(ANativeActivity *activity, const ARect *rect) {
-    (void)activity;
-    (void)rect;
+    BloodAndroidHost *host = blood_android_host(activity);
+    if (host == NULL || host->destroyed) return;
+    blood_android_pin(host);
+    blood_android_dispatch_edges_pinned(host, rect);
+    (void)blood_android_unpin(host);
 }
 
 static void blood_android_on_configuration_changed(ANativeActivity *activity) {
