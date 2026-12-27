@@ -57,6 +57,7 @@ pub const SLOT_CALL_LONG_METHOD_A: u64 = 54;
 pub const SLOT_CALL_VOID_METHOD_A: u64 = 63;
 pub const SLOT_GET_FIELD_ID: u64 = 94;
 pub const SLOT_GET_OBJECT_FIELD: u64 = 95;
+pub const SLOT_GET_BOOLEAN_FIELD: u64 = 96;
 pub const SLOT_GET_INT_FIELD: u64 = 100;
 pub const SLOT_GET_LONG_FIELD: u64 = 101;
 pub const SLOT_GET_STATIC_METHOD_ID: u64 = 113;
@@ -256,6 +257,7 @@ pub shareable extern service JniCall {
     @indirect priv fn put_bool(fp: u64, env: u64, obj: u64, field: u64, value: u8);
     @indirect priv fn obj_field(fp: u64, env: u64, obj: u64, field: u64) -> u64;
     @indirect priv fn i32_field(fp: u64, env: u64, cls: u64, field: u64) -> i32;
+    @indirect priv fn i64_field(fp: u64, env: u64, target: u64, field: u64) -> i64;
     @indirect priv fn object_array(fp: u64, env: u64, count: i32, cls: u64, initial: u64) -> u64;
     @indirect priv fn i32_1(fp: u64, env: u64) -> i32;
     @indirect priv fn i32_2(fp: u64, env: u64, a: u64) -> i32;
@@ -264,8 +266,10 @@ pub shareable extern service JniCall {
     @indirect priv fn u8_3(fp: u64, env: u64, a: u64, b: u64) -> u8;
     @indirect priv fn v_1(fp: u64, env: u64);
     @indirect priv fn v_2(fp: u64, env: u64, a: u64);
+    @indirect priv fn v_3(fp: u64, env: u64, a: u64, b: u64);
     @indirect priv fn u64_1(fp: u64, env: u64) -> u64;
     @indirect priv fn u64_2(fp: u64, env: u64, a: u64) -> u64;
+    @indirect priv fn u64_3(fp: u64, env: u64, a: u64, b: u64) -> u64;
     @indirect priv fn u64_1_i32(fp: u64, env: u64, a: i32) -> u64;
     @indirect priv fn u64_1_cstr(fp: u64, env: u64, @ptr s: [u8]) -> u64;
     @indirect priv fn u64_2_cstr2(fp: u64, env: u64, cls: u64, @ptr name: [u8], @ptr sig: [u8]) -> u64;
@@ -326,6 +330,77 @@ priv fn to_cstr_bytes(bytes: [u8]) -> Vec<u8> fails { JniError } {
     }
     out.push(0)
     out
+}
+
+priv fn is_utf8_cont(b: u8) -> bool {
+    (b & 0xC0) == 0x80
+}
+
+/// Decodes JNI Modified UTF-8 bytes (JVMS 4.4.7) into a valid UTF-8 `str`.
+/// Maps `0xC0 0x80` to `U+0000` and 6-byte surrogate pairs to 4-byte UTF-8 scalars; rejects raw
+/// `0x00`, overlong encodings, lone surrogates, truncated sequences, and raw 4-byte UTF-8 with
+/// `JniError.InvalidUtf8`.
+priv fn decode_modified_utf8(bytes: [u8]) -> str fails { JniError } {
+    let n = bytes.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b0 = bytes[i]
+        if b0 == 0 {
+            fail JniError.InvalidUtf8
+        } else if b0 < 0x80 {
+            out.push(b0)
+            i += 1
+        } else if b0 == 0xC0 {
+            if i + 1 >= n || bytes[i + 1] != 0x80 {
+                fail JniError.InvalidUtf8
+            }
+            out.push(0)
+            i += 2
+        } else if b0 >= 0xC2 && b0 <= 0xDF {
+            if i + 1 >= n { fail JniError.InvalidUtf8 }
+            let b1 = bytes[i + 1]
+            if !is_utf8_cont(b1) { fail JniError.InvalidUtf8 }
+            out.push(b0)
+            out.push(b1)
+            i += 2
+        } else if b0 >= 0xE0 && b0 <= 0xEF {
+            if i + 2 >= n { fail JniError.InvalidUtf8 }
+            let b1 = bytes[i + 1]
+            let b2 = bytes[i + 2]
+            if !is_utf8_cont(b1) || !is_utf8_cont(b2) { fail JniError.InvalidUtf8 }
+            if b0 == 0xE0 && b1 < 0xA0 { fail JniError.InvalidUtf8 }
+            if b0 == 0xED && b1 >= 0xA0 {
+                if b1 > 0xAF || i + 5 >= n { fail JniError.InvalidUtf8 }
+                let b3 = bytes[i + 3]
+                let b4 = bytes[i + 4]
+                let b5 = bytes[i + 5]
+                if b3 != 0xED || b4 < 0xB0 || b4 > 0xBF || !is_utf8_cont(b5) {
+                    fail JniError.InvalidUtf8
+                }
+                let u: u32 = (((b1 & 0x0F).to_u32()) << 16)
+                    | (((b2 & 0x3F).to_u32()) << 10)
+                    | (((b4 & 0x0F).to_u32()) << 6)
+                    | (b5 & 0x3F).to_u32()
+                let cp: u32 = 0x1_0000 + u
+                out.push_bytes([
+                    (0xF0 | ((cp >> 18) & 0x07)).to_u8(),
+                    (0x80 | ((cp >> 12) & 0x3F)).to_u8(),
+                    (0x80 | ((cp >> 6) & 0x3F)).to_u8(),
+                    (0x80 | (cp & 0x3F)).to_u8(),
+                ])
+                i += 6
+            } else {
+                out.push(b0)
+                out.push(b1)
+                out.push(b2)
+                i += 3
+            }
+        } else {
+            fail JniError.InvalidUtf8
+        }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? fail JniError.InvalidUtf8
 }
 
 priv fn require_nonnull(raw: u64) -> u64 fails { JniError } {
@@ -568,6 +643,37 @@ pub fn get_string_utf_length(env: JniEnv, s: JString) -> i32 needs { std.Unsafe,
     JniCall.i32_2(fp, env.raw, s.raw)
 }
 
+/// Reads a Java `String` via `GetStringUTFLength`, `GetStringUTFChars`, and
+/// `ReleaseStringUTFChars`, decoding JNI Modified UTF-8 (including `0xC0 0x80` NUL and 6-byte
+/// supplementary surrogate pairs) into a valid UTF-8 `str`. Always releases the JNI char buffer
+/// via `defer`. Callers must check `exception_check` after any JNI call that may throw before
+/// invoking further JNI operations.
+pub fn read_string_utf(env: JniEnv, s: JString) -> str needs { std.Unsafe, JniCall } fails { JniError } {
+    require_env(env)?
+    let _ = require_nonnull(s.raw)?
+    let fp_len = vtable_slot(env, SLOT_GET_STRING_UTF_LENGTH)?
+    let fp_chars = vtable_slot(env, SLOT_GET_STRING_UTF_CHARS)?
+    let fp_release = vtable_slot(env, SLOT_RELEASE_STRING_UTF_CHARS)?
+    let n_i32 = JniCall.i32_2(fp_len, env.raw, s.raw)
+    if n_i32 < 0 { fail JniError.Failed { code: JNI_ERR } }
+    if n_i32 == 0 { return "" }
+    let n = n_i32.to_u64()
+    let raw_bytes: Vec<u8> = Vec.with_capacity(n)
+    {
+        let chars_raw = require_nonnull(JniCall.u64_3(fp_chars, env.raw, s.raw, 0))?
+        defer {
+            JniCall.v_3(fp_release, env.raw, s.raw, chars_raw)
+        }
+        let ptr = std.ffi.Ptr.from_raw<u8>(chars_raw)
+        let i: u64 = 0
+        while i < n {
+            raw_bytes.push(ptr.read_at(i))
+            i += 1
+        }
+    }
+    decode_modified_utf8(raw_bytes.view_of())?
+}
+
 pub fn get_array_length(env: JniEnv, arr: JByteArray) -> i32 needs { std.Unsafe, JniCall } fails { JniError } {
     require_env(env)?
     let _ = require_nonnull(arr.raw)?
@@ -602,12 +708,26 @@ pub fn set_byte_array_region(env: JniEnv, arr: JByteArray, start: i32, data: [u8
     JniCall.v_set_bytes(fp, env.raw, arr.raw, start, n.to_i32(), data)
 }
 
-pub fn get_static_int_field(env: JniEnv, cls: JClass, field: JFieldId) -> i32 needs { std.Unsafe, JniCall } fails { JniError } {
+priv fn static_field_slot(env: JniEnv, cls: JClass, field: JFieldId, slot: u64) -> u64 needs { std.Unsafe } fails { JniError } {
     require_env(env)?
     let _ = require_nonnull(cls.raw)?
     let _ = require_nonnull(field.raw)?
-    let fp = vtable_slot(env, SLOT_GET_STATIC_INT_FIELD)?
+    vtable_slot(env, slot)?
+}
+
+pub fn get_static_object_field(env: JniEnv, cls: JClass, field: JFieldId) -> JObject needs { std.Unsafe, JniCall } fails { JniError } {
+    let fp = static_field_slot(env, cls, field, SLOT_GET_STATIC_OBJECT_FIELD)?
+    JObject.from_raw(JniCall.obj_field(fp, env.raw, cls.raw, field.raw))
+}
+
+pub fn get_static_int_field(env: JniEnv, cls: JClass, field: JFieldId) -> i32 needs { std.Unsafe, JniCall } fails { JniError } {
+    let fp = static_field_slot(env, cls, field, SLOT_GET_STATIC_INT_FIELD)?
     JniCall.i32_field(fp, env.raw, cls.raw, field.raw)
+}
+
+pub fn get_static_long_field(env: JniEnv, cls: JClass, field: JFieldId) -> i64 needs { std.Unsafe, JniCall } fails { JniError } {
+    let fp = static_field_slot(env, cls, field, SLOT_GET_STATIC_LONG_FIELD)?
+    JniCall.i64_field(fp, env.raw, cls.raw, field.raw)
 }
 
 pub const SLOT_NEW_OBJECT_ARRAY: u64 = 172;
@@ -634,9 +754,19 @@ pub fn get_object_field(env: JniEnv, obj: JObject, field: JFieldId) -> JObject n
     JObject.from_raw(JniCall.obj_field(fp, env.raw, obj.raw, field.raw))
 }
 
+pub fn get_boolean_field(env: JniEnv, obj: JObject, field: JFieldId) -> bool needs { std.Unsafe, JniCall } fails { JniError } {
+    let fp = field_slot(env, obj, field, SLOT_GET_BOOLEAN_FIELD)?
+    JniCall.u8_3(fp, env.raw, obj.raw, field.raw) != JNI_FALSE
+}
+
 pub fn get_int_field(env: JniEnv, obj: JObject, field: JFieldId) -> i32 needs { std.Unsafe, JniCall } fails { JniError } {
     let fp = field_slot(env, obj, field, SLOT_GET_INT_FIELD)?
     JniCall.i32_field(fp, env.raw, obj.raw, field.raw)
+}
+
+pub fn get_long_field(env: JniEnv, obj: JObject, field: JFieldId) -> i64 needs { std.Unsafe, JniCall } fails { JniError } {
+    let fp = field_slot(env, obj, field, SLOT_GET_LONG_FIELD)?
+    JniCall.i64_field(fp, env.raw, obj.raw, field.raw)
 }
 
 pub fn set_int_field(env: JniEnv, obj: JObject, field: JFieldId, value: i32) needs { std.Unsafe, JniCall } fails { JniError } {

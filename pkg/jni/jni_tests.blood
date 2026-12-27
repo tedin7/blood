@@ -127,6 +127,7 @@ test "JniEnv.null fails with NullEnv without dereferencing across wrappers" {
         let s = JString.from_raw(0x30)
         let arr = JByteArray.from_raw(0x40)
         let mid = JMethodId.from_raw(0x50)
+        let fid = JFieldId.from_raw(0x58)
         provide { JniCall } {
             assert (try { get_version(env)? }) is .Err(.NullEnv)
             assert (try { exception_check(env)? }) is .Err(.NullEnv)
@@ -160,6 +161,11 @@ test "JniEnv.null fails with NullEnv without dereferencing across wrappers" {
             assert (try { call_static_void_method_a(env, cls, mid, empty_args)? }) is .Err(.NullEnv)
             assert (try { new_string_utf(env, "hello")? }) is .Err(.NullEnv)
             assert (try { get_string_utf_length(env, s)? }) is .Err(.NullEnv)
+            assert (try { read_string_utf(env, s)? }) is .Err(.NullEnv)
+            assert (try { get_boolean_field(env, obj, fid)? }) is .Err(.NullEnv)
+            assert (try { get_long_field(env, obj, fid)? }) is .Err(.NullEnv)
+            assert (try { get_static_object_field(env, cls, fid)? }) is .Err(.NullEnv)
+            assert (try { get_static_long_field(env, cls, fid)? }) is .Err(.NullEnv)
             assert (try { get_array_length(env, arr)? }) is .Err(.NullEnv)
             assert (try { new_byte_array(env, 8)? }) is .Err(.NullEnv)
             assert (try { get_byte_array_region(env, arr, 0, mut buf)? }) is .Err(.NullEnv)
@@ -243,7 +249,7 @@ test "JNI 1.6 constants and vtable slot indices match the specification" {
     assert SLOT_CALL_INT_METHOD_A == 51 && SLOT_CALL_LONG_METHOD_A == 54 && SLOT_CALL_VOID_METHOD_A == 63
     assert SLOT_CALL_STATIC_OBJECT_METHOD_A == 116 && SLOT_CALL_STATIC_BOOLEAN_METHOD_A == 119
     assert SLOT_CALL_STATIC_INT_METHOD_A == 131 && SLOT_CALL_STATIC_LONG_METHOD_A == 134 && SLOT_CALL_STATIC_VOID_METHOD_A == 143
-    assert SLOT_GET_OBJECT_FIELD == 95 && SLOT_GET_INT_FIELD == 100 && SLOT_GET_LONG_FIELD == 101
+    assert SLOT_GET_OBJECT_FIELD == 95 && SLOT_GET_BOOLEAN_FIELD == 96 && SLOT_GET_INT_FIELD == 100 && SLOT_GET_LONG_FIELD == 101
     assert SLOT_GET_STATIC_OBJECT_FIELD == 145 && SLOT_GET_STATIC_INT_FIELD == 150 && SLOT_GET_STATIC_LONG_FIELD == 151
     assert SLOT_NEW_STRING_UTF == 167 && SLOT_GET_STRING_UTF_LENGTH == 168
     assert SLOT_GET_STRING_UTF_CHARS == 169 && SLOT_RELEASE_STRING_UTF_CHARS == 170
@@ -343,5 +349,91 @@ test "Android field and object array guards run before vtable access" {
             assert (try new_object_array(e, 1, JClass.null(), JObject.null())) is .Err(.NullRef)
             assert (try new_object_array(e, -1, c, JObject.null())) is .Err(_)
         }
+    }
+}
+
+test "read_string_utf and field read guards run before vtable access" {
+    provide { std.Unsafe } {
+        provide { JniCall } {
+            let fake_env = JniEnv.from_raw(0x1000)
+            let cls = JClass.from_raw(0x10)
+            let obj = JObject.from_raw(0x20)
+            let fid = JFieldId.from_raw(0x30)
+
+            assert (try read_string_utf(fake_env, JString.null())) is .Err(.NullRef)
+            assert (try get_boolean_field(fake_env, JObject.null(), fid)) is .Err(.NullRef)
+            assert (try get_boolean_field(fake_env, obj, JFieldId.null())) is .Err(.NullRef)
+            assert (try get_long_field(fake_env, JObject.null(), fid)) is .Err(.NullRef)
+            assert (try get_long_field(fake_env, obj, JFieldId.null())) is .Err(.NullRef)
+            assert (try get_static_object_field(fake_env, JClass.null(), fid)) is .Err(.NullRef)
+            assert (try get_static_object_field(fake_env, cls, JFieldId.null())) is .Err(.NullRef)
+            assert (try get_static_long_field(fake_env, JClass.null(), fid)) is .Err(.NullRef)
+            assert (try get_static_long_field(fake_env, cls, JFieldId.null())) is .Err(.NullRef)
+        }
+    }
+}
+
+test "decode_modified_utf8 decodes ASCII, BMP, Modified NUL, and supplementary surrogate pairs" {
+    let cases: [([u8], str)] = [
+        ([], ""),
+        ([0x61, 0x62, 0x63], "abc"),
+        ([0xC0, 0x80], "\0"),
+        ([0x61, 0xC0, 0x80, 0x62], "a\0b"),
+        ([0xC2, 0x80], "\u{80}"),
+        ([0xDF, 0xBF], "\u{7FF}"),
+        ([0xE0, 0xA0, 0x80], "\u{800}"),
+        ([0xE2, 0x82, 0xAC], "\u{20AC}"),
+        ([0xED, 0x9F, 0xBF], "\u{D7FF}"),
+        ([0xEE, 0x80, 0x80], "\u{E000}"),
+        ([0xEF, 0xBF, 0xBF], "\u{FFFF}"),
+        ([0xED, 0xA0, 0x80, 0xED, 0xB0, 0x80], "\u{10000}"),
+        ([0x48, 0x69, 0x20, 0xED, 0xA0, 0xBD, 0xED, 0xB1, 0x8B], "Hi 👋"),
+        ([0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80], "\u{1F600}"),
+        ([0xED, 0xAF, 0xBF, 0xED, 0xBF, 0xBF], "\u{10FFFF}"),
+        ([0xED, 0xA0, 0xBD, 0xED, 0xB1, 0x8B, 0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80], "👋😀"),
+    ]
+    for (input, want) in cases {
+        let got = decode_modified_utf8(input)?
+        assert got == want
+    }
+
+    // Round-trip every valid non-NUL string through to_cstr_bytes -> decode_modified_utf8.
+    let roundtrip: [str] = ["", "hello", "\u{80}", "\u{20AC}", "\u{FFFF}", "\u{10000}", "Hi 👋", "\u{10FFFF}", "👋😀"]
+    for s in roundtrip {
+        let enc = to_cstr_bytes(s)?
+        assert enc.len() >= 1 && enc[enc.len() - 1] == 0
+        let decoded = decode_modified_utf8(enc.view_of()[0..enc.len() - 1])?
+        assert decoded == s
+    }
+}
+
+test "decode_modified_utf8 rejects malformed Modified UTF-8 sequences with InvalidUtf8" {
+    let bad: [[u8]] = [
+        [0x00],
+        [0x61, 0x00],
+        [0x80],
+        [0xBF],
+        [0xC0],
+        [0xC0, 0x81],
+        [0xC1, 0x80],
+        [0xC2],
+        [0xC2, 0x41],
+        [0xE0, 0x80, 0x80],
+        [0xE0, 0x9F, 0xBF],
+        [0xE2, 0x82],
+        [0xE2, 0x82, 0x41],
+        [0xED, 0xA0, 0x80],
+        [0xED, 0xAF, 0xBF],
+        [0xED, 0xB0, 0x80],
+        [0xED, 0xBF, 0xBF],
+        [0xED, 0xA0, 0x80, 0x41],
+        [0xED, 0xA0, 0x80, 0xED, 0xA0, 0x80],
+        [0xED, 0xA0, 0x80, 0xED, 0xB0],
+        [0xED, 0xA0, 0x80, 0xED, 0xB0, 0x40],
+        [0xF0, 0x9F, 0x91, 0x8B],
+        [0xF4, 0x8F, 0xBF, 0xBF],
+    ]
+    for sample in bad {
+        assert (try decode_modified_utf8(sample)) is .Err(.InvalidUtf8)
     }
 }
