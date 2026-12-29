@@ -665,7 +665,8 @@ priv fn members_fingerprint(m: ui.engine.Membership, fields: [ui.engine.FieldBin
     for f in fields {
         let fk: u64 = if f.kind is .SingleLine { 1u64 } else { 2u64 }
         let fr: u64 = if f.read_only { 4u64 } else { 0u64 }
-        h = std.hash.mix64(h ^ f.id.bits ^ ((fk | fr) << 56))
+        let fs: u64 = if f.selectable { 8u64 } else { 0u64 }
+        h = std.hash.mix64(h ^ f.id.bits ^ ((fk | fr | fs) << 56))
     }
     h
 }
@@ -4171,13 +4172,24 @@ namespace ui.engine
 /// `View.on_input`). Mirrors `own_key` and `own_edit`, leaving `Tab`, `Enter`, `Escape`, and
 /// empty-selection copy/cut to `View.key`.
 priv fn focused_field_claims_key<Msg>(scene: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods) -> bool {
-    let .Some(field) = focused_single_field(scene) else { return false }
+    let .Some(field) = focused_selectable_field(scene) else { return false }
     if !(field.input_owner is .Scene) { return false }
     if scene.routing.displayed.is_occluded(field.id) { return false }
     let .Some(route) = scene.field_route(field.id) else { return false }
-    if !(route.kind is .SingleLine) { return false }
+    let ro_sel = field_is_readonly_selectable(field)
+    if !ro_sel && !(route.kind is .SingleLine) { return false }
     let layer = displayed_field_layer(scene.routing.displayed, route.target)
     if ui.is_behind_modal(scene.routing.displayed.top_modal, layer) { return false }
+    if ro_sel {
+        return match ui.edit_key(key, mods) {
+            .Move | .SelectAll => true
+            .Copy => focused_field_has_selection(scene, field)
+            .Delete | .Paste | .Cut | .Undo | .Redo => false
+            .Pass => !mods.cmd && !mods.ctrl && !mods.opt
+                && (key is ui.KeyIn.Up | ui.KeyIn.Down)
+                && field.kind is .MultiLine
+        }
+    }
     match ui.edit_key(key, mods) {
         .Move | .Delete | .SelectAll | .Paste | .Undo | .Redo => true
         .Copy | .Cut => focused_field_has_selection(scene, field)
@@ -4245,7 +4257,9 @@ priv fn stale_confirmed_caret<Msg>(w: ui.Scene<Msg>) -> Option<ui.Id> {
 
 priv fn needs_field_refresh<Msg>(w: ui.Scene<Msg>) -> bool {
     let .Some(field) = stale_confirmed_caret(w) else { return false }
-    w.field_route(field) is .Some(route) && route.kind is .SingleLine
+    let .Some(route) = w.field_route(field) else { return false }
+    if route.kind is .SingleLine { return true }
+    ui.engine.current_field(w, field) is .Some(f) && ui.engine.field_is_readonly_selectable(f)
 }
 
 priv fn needs_key_refresh<Msg>(w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods) -> bool {
@@ -4253,8 +4267,9 @@ priv fn needs_key_refresh<Msg>(w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mods) -
     if bound_owned_key_slot(w, key, mods) is .Some { return false }
     let edit = ui.edit_key(key, mods)
     if w.field_route(field) is .Some(route) {
-        if route.kind is .SingleLine {
-            return !(edit is .Pass) || ui.engine.plain_field_key(key, mods)
+        let ro_sel = ui.engine.current_field(w, field) is .Some(f) && ui.engine.field_is_readonly_selectable(f)
+        if route.kind is .SingleLine || ro_sel {
+            return !(edit is .Pass) || ui.engine.plain_field_key(key, mods) || (ro_sel && (key is ui.KeyIn.Up | ui.KeyIn.Down))
         }
     } else if w.authority.right(field.bits) is .Some {
         return false
@@ -4313,8 +4328,14 @@ priv fn own_key<Msg: std.Clone>(mut w: ui.Scene<Msg>, key: ui.KeyIn, mods: ui.Mo
             (ui.engine.FrameKind.Idle, .Done)
         }
         ui.KeyIn.Up | ui.KeyIn.Down => {
-            if !std.os.macos() || ui.engine.focused_single_field(w) is .None { return (.Idle, .Done) }
-            (ui.engine.step_caret_key(mut w, .Line, key is ui.KeyIn.Down, mods.shift), .Done)
+            if ui.engine.focused_selectable_field(w) is .Some(f) {
+                if f.kind is .MultiLine && ui.engine.field_is_readonly_selectable(f) {
+                    return (ui.engine.step_caret_vertical(mut w, key is ui.KeyIn.Down, mods.shift), .Done)
+                }
+                if !std.os.macos() || f.read_only { return (.Idle, .Done) }
+                return (ui.engine.step_caret_key(mut w, .Line, key is ui.KeyIn.Down, mods.shift), .Done)
+            }
+            (.Idle, .Done)
         }
         ui.KeyIn.Escape => (ui.engine.collapse_field_selection(mut w), .Done)
         _ => (ui.engine.FrameKind.Idle, .Done)
@@ -4328,6 +4349,19 @@ priv fn own_edit<Msg>(mut w: ui.Scene<Msg>, edit: ui.EditKey) -> (ui.engine.Fram
         return (ui.engine.step_caret_key(mut w, unit, right, extend), .Done)
     }
     let .Some(f) = ui.engine.focused_single_field(w) else {
+        if ui.engine.focused_selectable_field(w) is .Some(ro) {
+            return match edit {
+                ui.EditKey.SelectAll => {
+                    w.key_handled = true
+                    (ui.engine.field_select_all_local(mut w, ro.id), .Done)
+                }
+                .Copy => {
+                    w.key_handled = ui.engine.field_copy(mut w, ro.id)
+                    (.Idle, .Done)
+                }
+                _ => (.Idle, .Done)
+            }
+        }
         // Backspace with no editable field keeps its old meaning: step the caret left.
         let back = match edit {
             ui.EditKey.Delete { unit, right } => unit is .Grapheme && !right
@@ -4882,6 +4916,10 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
                 let rel = w.eph.press_to(ui.Id.none())
                 if rel { w.hover_only_paint = false }
                 (hover_need.join(paint_if(rel)), .Done)
+            } else if w.eph.field_select.active && w.eph.press == w.eph.field_select.field {
+                let dragged = ui.engine.drag_field_hit(mut w, x, y)
+                if dragged { w.hover_only_paint = false }
+                (hover_need.join(paint_if(dragged)), .Done)
             } else {
                 (hover_need, .Done)
             }
@@ -4903,7 +4941,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             let focused = focus_button(mut w.eph, id)
             w.eph.pointer_focus = !id.is_none()
             let modality = w.eph.pointer_focus != was_ptr
-            let placed = if id.is_none() { false } else { ui.engine.place_field_hit(mut w, id, x, keep) }
+            let placed = if id.is_none() { w.eph.field_select.active = false; false } else { ui.engine.place_field_hit(mut w, id, x, y, keep) }
             let down_need = paint_if(pressed || focused || modality || placed)
             let next_grip: Option<ui.engine.DragGrip> = if picked is .Some(p)
                 && std.f32.is_finite(x) && std.f32.is_finite(y)

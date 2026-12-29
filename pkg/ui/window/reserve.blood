@@ -155,6 +155,7 @@ pub fn reserve_shown(mut s: ui.engine.Shown, cap: u64) {
     // `live`, `lives`, `tris`, and `fade_*`/`ghost_payload` are lazy and reserved geometrically on
     // both rotating `Shown` buffers by `ensure_sidecars` before `@budget(max_heap_allocs: 0)` `commit`.
     grow_vec(mut s.field_slides, reserve_floor(cap, 8u64, cap))
+    grow_vec(mut s.field_metrics, reserve_floor(cap, 8u64, cap))
     grow_vec(mut s.field_paints, reserve_floor(cap, 16u64, cap * 2u64))
     let ul_cap = reserve_floor(cap, 16u64, cap * 2u64)
     grow_vec(mut s.text_underlines, ul_cap)

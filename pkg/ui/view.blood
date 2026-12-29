@@ -1502,6 +1502,56 @@ pub fn View.text_box<Msg>(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing
     let _ = put_styled(mut v, key, ui.engine.Kind.Text, w, h, 0.0, Option<u32>.None, text, style)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn selectable_text_rev(text: str) -> u64 {
+    let h = std.hash.FNV_BASIS
+    let n = text.len()
+    for i in 0..n {
+        h = (h ^ text.byte(i).to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+    }
+    h ^ (n << 32u64)
+}
+
+/// Read-only selectable multiline text styled by `style` (reading `font` from the interned
+/// `ui.Style`), wrapping at its container width like `View.text`. Supports pointer click/drag
+/// selection, double/triple-click word/line selection, Shift+Arrow navigation, Select All
+/// (`Cmd/Ctrl+A`), and Copy (`Cmd/Ctrl+C`) without activating the IME, painting a caret,
+/// or allowing edits.
+pub fn View.selectable_text<Msg>(mut v: ui.View<Msg>, key: str, text: str, style: ui.StyleId) {
+    v.selectable_text_box(key, text, ui.Sizing.Hug, ui.Sizing.Hug, style)
+}
+
+/// Like `View.selectable_text`, with explicit box sizing (`w`, `h`).
+pub fn View.selectable_text_box<Msg>(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, h: ui.Sizing, style: ui.StyleId) {
+    v.decl.has_routes = true
+    let id = scope_id(v).child(key)
+    let slot = resolve_style_slot(v.decl, style)
+    let font = v.decl.styles[slot.to_u64()].font
+    let node = put_id_styled(mut v, id, ui.engine.Kind.Text, w, h, 0.0, Option<u32>.None, text, font, slot)
+    let value_len = text.len.to_u32()
+    v.decl.marks.push(ui.engine.Mark {
+        node
+        selectable_text: true
+        flags: READ_ONLY
+        value_at: 0u32
+        value_len: 0u32
+    })
+    let first_stop = v.field_stops.len().to_u32()
+    v.fields.push(ui.engine.FieldBinding {
+        node
+        id
+        selection: ui.doc.Selection {}
+        text_rev: selectable_text_rev(text)
+        kind: .MultiLine
+        value_len
+        read_only: true
+        selectable: true
+        input_owner: .Scene
+        first_stop
+        stop_count: 0u32
+    })
+}
+
 /// A row of a list, keyed by its row number `ix` under the list.
 pub fn View.item<Msg>(mut v: ui.View<Msg>, ix: u64, text: str, font: ui.Font) {
     let id = scope_id(v).index(ix)
@@ -2031,6 +2081,7 @@ pub struct FieldBinding {
     kind: ui.authority.FieldKind
     value_len: u32 = 0
     read_only: bool = false
+    pub selectable: bool = false
     pub input_owner: FieldBinding.InputOwner = .Scene
     editor: Option<EditorTarget> = .None
     /// Scrollable top inset (pt) above a multiline field's resting text rect.
@@ -2079,6 +2130,7 @@ pub struct InputRequest {
 priv enum MarkKind {
     Draggable
     InputHandler
+    SelectableText
     Flag(u8)
 }
 
@@ -2105,6 +2157,7 @@ priv fn has_node_mark(d: ui.engine.Decl, node: u64, kind: MarkKind) -> bool {
         let matched = match kind {
             .Draggable => d.marks[i].draggable
             .InputHandler => d.marks[i].input_mask != 0u16
+            .SelectableText => d.marks[i].selectable_text
             .Flag(mask) => (d.marks[i].flags & mask) != 0u8
         }
         if matched { return true }
@@ -2122,6 +2175,12 @@ fn is_draggable_node(d: ui.engine.Decl, node: u64) -> bool {
 @budget(max_heap_allocs: 0)
 fn is_input_handler_node(d: ui.engine.Decl, node: u64) -> bool {
     has_node_mark(d, node, .InputHandler)
+}
+
+/// Returns `true` if `d.marks` marks `node` as read-only selectable text (O(log M) over preorder `d.marks`).
+@budget(max_heap_allocs: 0)
+fn is_selectable_text_node(d: ui.engine.Decl, node: u64) -> bool {
+    has_node_mark(d, node, .SelectableText)
 }
 
 /// Returns the `View.msgs` slot attached to `node` by `View.on_right_click`, if any.
@@ -2726,6 +2785,9 @@ pub fn View.platform_field_with_hint<Msg>(mut v: View<Msg>, key: str, label: str
 priv fn text_field_declare<Msg>(mut v: View<Msg>, key: str, label: str, f: ui.TextField, spec: ui.FieldSpec) -> Option<ui.FieldChange> {
     let (slot, font) = resolve_field_slot_font(v.decl, spec)
     declare_field_styled(mut v, key, label, spec.w, spec.h, font, slot, f.value, f.selection, f.rev, .SingleLine, f.read_only)
+    if f.selectable && v.fields.len() > 0u64 {
+        v.fields[v.fields.len() - 1u64].selectable = true
+    }
     if v.request is .Some(_) {
         return take_field_change(mut v, f)
     }
@@ -3297,6 +3359,7 @@ pub struct Mark {
     is_dialog: bool = false
     is_heading: bool = false
     multiline_field: bool = false
+    selectable_text: bool = false
     field_label: Option<(u32, u32)> = Option.None
     decorative: bool = false
     draggable: bool = false
