@@ -25,7 +25,7 @@
 #endif
 
 #define BLOOD_TEXT_LOG_TAG             "BloodAndroid"
-#define BLOOD_TEXT_FACE_SLOTS          7u
+#define BLOOD_TEXT_FACE_SLOTS          8u
 #define BLOOD_TEXT_MAX_BYTES           1048576u
 #define BLOOD_TEXT_MAX_FAMILY_BYTES    4096u
 #define BLOOD_TEXT_STACK_UTF16         256u
@@ -40,7 +40,7 @@
 #define BLOOD_PAINT_LINEAR_TEXT_FLAG   64
 #define BLOOD_PAINT_SUBPIXEL_TEXT_FLAG 128
 
-static const jint k_face_weights[BLOOD_TEXT_FACE_SLOTS] = { 400, 500, 600, 700, 400, 300, 400 };
+static const jint k_face_weights[BLOOD_TEXT_FACE_SLOTS] = { 400, 500, 600, 700, 400, 300, 400, 400 };
 
 // Widths that Android measured before. Every presented frame measures each visible line again, and
 // each of those is a call into Java. A full slot is replaced.
@@ -446,7 +446,7 @@ done:
 static bool text_init_objects(BloodAndroidText *t, JNIEnv *env, bool encoded) {
     static const jchar k_tnum[4] = { 't', 'n', 'u', 'm' };
     static const jchar k_cap_h[1] = { 'H' };
-    jobject sans = NULL, mono = NULL;
+    jobject mono = NULL;
     bool ok = false;
 
     if (!text_init_clear_paint(t, env)) goto done;
@@ -472,22 +472,28 @@ static bool text_init_objects(BloodAndroidText *t, JNIEnv *env, bool encoded) {
         goto done;
     }
 
-    sans = (*env)->GetStaticObjectField(env, t->cls_typeface, t->tf_sans_serif);
-    if (jni_clear_exc(env) || sans == NULL) goto done;
     mono = (*env)->GetStaticObjectField(env, t->cls_typeface, t->tf_monospace);
     if (jni_clear_exc(env) || mono == NULL) goto done;
 
     for (uint32_t i = 0u; i < BLOOD_TEXT_FACE_SLOTS; ++i) {
-        jobject base = (i == 4u || i == 6u) ? mono : sans;
+        if (i == 0u) {
+            // Preserve the OEM default typeface (e.g. OnePlus Sans on OxygenOS/ColorOS)
+            // directly for FACE_REGULAR (400) matching Android system default typography.
+            jobject tf_ref = (*env)->NewGlobalRef(env, t->default_tf);
+            if (jni_clear_exc(env) || tf_ref == NULL) goto done;
+            t->typefaces[i] = tf_ref;
+            continue;
+        }
+        jobject base = (i == 4u || i == 6u) ? mono : t->default_tf;
+        jint italic = (i == 7u) ? (jint)JNI_TRUE : (jint)JNI_FALSE;
         jobject tf = (*env)->CallStaticObjectMethod(
-            env, t->cls_typeface, t->tf_create_weight, base, k_face_weights[i], (jint)JNI_FALSE);
+            env, t->cls_typeface, t->tf_create_weight, base, k_face_weights[i], italic);
         if (!(t->typefaces[i] = jni_take_global(env, tf))) goto done;
     }
     ok = true;
 
 done:
     jni_unref_local(env, mono);
-    jni_unref_local(env, sans);
     return ok;
 }
 
@@ -1190,10 +1196,38 @@ bool blood_android_text_rasterize_locale(
         arr, (jint)0, (jint)w_px, (jint)0, (jint)0, (jint)w_px, (jint)h_px);
     if (jni_clear_exc(env)) goto cleanup;
 
+    // Match Android Skia sRGB-space glyph blending when compositing dark-on-light text and
+    // Material icon masks onto a Vulkan SRGB (linear-blend) swapchain (`!t->encoded`).
+    // Solves linear_to_srgb(a_vk * fg_lin + (1 - a_vk) * bg_lin) == a_skia * fg_srgb + (1 - a_skia) * bg_srgb
+    // for dark ink (#201E1D) over light paper (#F9F8F6) so strokes match Android Skia/Canvas weight.
+    static uint8_t srgb_mask_lut[256];
+    static bool srgb_mask_lut_ready = false;
+    if (!t->encoded && !srgb_mask_lut_ready) {
+        const double fg_s = 32.0 / 255.0;
+        const double bg_s = 249.0 / 255.0;
+        const double fg_l = pow((fg_s + 0.055) / 1.055, 2.4);
+        const double bg_l = pow((bg_s + 0.055) / 1.055, 2.4);
+        srgb_mask_lut[0] = 0u;
+        srgb_mask_lut[255] = 255u;
+        for (int i = 1; i < 255; ++i) {
+            double a = (double)i / 255.0;
+            double target_s = a * fg_s + (1.0 - a) * bg_s;
+            double target_l = (target_s <= 0.04045)
+                ? (target_s / 12.92)
+                : pow((target_s + 0.055) / 1.055, 2.4);
+            double a_vk = (bg_l - target_l) / (bg_l - fg_l);
+            if (a_vk < 0.0) a_vk = 0.0;
+            if (a_vk > 1.0) a_vk = 1.0;
+            srgb_mask_lut[i] = (uint8_t)llround(a_vk * 255.0);
+        }
+        srgb_mask_lut_ready = true;
+    }
+
     // Compare premultiplied channels: getPixels rounds when undoing premultiplication.
     bool color = !t->encoded && ink != UINT32_MAX;
     if (!color) {
         bool probe_color = !text_is_ascii(text, (size_t)text_len);
+        bool remap_srgb = !t->encoded;
         alpha = malloc((size_t)total_px);
         if (!alpha) goto cleanup;
         jint chunk[BLOOD_TEXT_PIXEL_CHUNK];
@@ -1204,12 +1238,14 @@ bool blood_android_text_rasterize_locale(
             if (jni_clear_exc(env)) goto cleanup;
             if (!probe_color) {
                 for (jsize k = 0; k < n; ++k) {
-                    alpha[off + (size_t)k] = (uint8_t)((uint32_t)chunk[k] >> 24);
+                    uint8_t raw_a = (uint8_t)((uint32_t)chunk[k] >> 24);
+                    alpha[off + (size_t)k] = remap_srgb ? srgb_mask_lut[raw_a] : raw_a;
                 }
             } else {
                 for (jsize k = 0; k < n; ++k) {
                     uint32_t p = (uint32_t)chunk[k];
-                    alpha[off + (size_t)k] = (uint8_t)(p >> 24);
+                    uint8_t raw_a = (uint8_t)(p >> 24);
+                    alpha[off + (size_t)k] = remap_srgb ? srgb_mask_lut[raw_a] : raw_a;
                     if (text_pixel_is_color(p, ink, t->encoded)) {
                         color = true;
                         break;
