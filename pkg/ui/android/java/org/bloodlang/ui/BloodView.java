@@ -57,7 +57,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private static final int TICK = 1, RESIZE = 2, MOVE = 3, DOWN = 4, UP = 5, SCROLL = 6;
     private static final int BLUR = 12, FOCUS = 13;
-    private static final int EDGES = 257, PINCH = 259, IME = 268, DISPLAY_RATE = 272;
+    private static final int EDGES = 257, PINCH = 259, IME = 268, DISPLAY_RATE = 272,
+            LONG_PRESS = 273, SWIPE = 274;
     private static final int FRAME = 1, SNAPSHOT = 4, DRAGGING = 16, BACK = 32, CAPTURE = 64;
     private static final int PREVIEW = 128, BACK_GESTURE = 267;
     private static final int BEGAN = 2, CHANGED = 3, ENDED = 5, CANCELLED = 6;
@@ -618,6 +619,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             lastReaderSyncMs = 0;
             readerUrgent = false;
             readerSyncDeferred = false;
+            endHold();
             closeHintSession();
             snapshot();
             if (token != 0) close(token);
@@ -2326,7 +2328,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             if ((flags & SNAPSHOT) != 0) snapshot();
             if (visible && ready) reportBack(owner, flags);
             // A long press asks for the finger after it came down. It gets every move unless a scroll has begun.
-            if (velocity != null && !scrolling && (flags & CAPTURE) != 0) scrubbing = true;
+            if (velocity != null && !scrolling && (flags & CAPTURE) != 0) {
+                endHold();
+                scrubbing = true;
+            }
             boolean readerBusy = velocity != null || moving || frameImeMoving || (flags & FRAME) != 0;
             byte[] tree = sampleReader(owner, live, readerBusy, afterTab);
             byte[] state = (flags & 2) != 0 ? editorState(token) : null;
@@ -2391,8 +2396,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
 
     private VelocityTracker velocity;
 
-    private float x, y;
+    private float x, y, downX, downY;
     private boolean scrolling, scrubbing, scrolledSinceTick;
+    private Handler holding;
+    private final Runnable held = this::longPress;
     private int flingX, flingY;
 
     private void stopTouch() {
@@ -2413,7 +2420,24 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (worker != null) worker.post(() -> cancelTouch(ns));
     }
 
+    private void endHold() {
+        if (holding != null) holding.removeCallbacks(held);
+        holding = null;
+    }
+
+    // The finger is still down. A CAPTURE reply keeps its later movement with the control.
+    private void longPress() {
+        Handler owner = holding;
+        holding = null;
+        if (owner == null || worker != owner || token == 0 || velocity == null || scrolling || scrubbing) return;
+        float d = density;
+        if (!(d > 0f) || !Float.isFinite(d)) return;
+        int flags = dispatch(owner, LONG_PRESS, 0, Math.round(16 * downX / d), Math.round(16 * downY / d), System.nanoTime(), null);
+        if ((flags & CAPTURE) != 0) scrubbing = true;
+    }
+
     private void cancelTouch(long ns) {
+        endHold();
         boolean wasDeferred = (velocity != null && (scrolling || scrubbing)) || coasting();
         if (coasting()) {
             horizontal.finish();
@@ -2756,6 +2780,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             int slop = config.getScaledTouchSlop();
             double dist = Math.hypot(dx, dy);
             if (dist <= slop) return;
+            endHold();
             scrubbing = dragging && Math.abs(dx) >= Math.abs(dy);
             if (dragging && !scrubbing) send(BLUR, 0, 0, 0, ns, null);
             if (!scrubbing) {
@@ -2789,8 +2814,8 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (action == MotionEvent.ACTION_DOWN) {
             cancelTouch(ns);
             if (!finitePos || !validDensity) return;
-            x = ex;
-            y = ey;
+            x = downX = ex;
+            y = downY = ey;
             velocity = VelocityTracker.obtain();
             int mods = e.getPointerCount() == 0 || e.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER
                     ? NON_FINGER : 0;
@@ -2798,6 +2823,10 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
             if (fromEditor && !dragging) {
                 cancelTouch(ns);
                 return;
+            }
+            if (!scrubbing && e.getPointerCount() == 1) {
+                holding = owner;
+                owner.postDelayed(held, ViewConfiguration.getLongPressTimeout());
             }
         }
         if (action == MotionEvent.ACTION_POINTER_DOWN) cancelTouch(ns);
@@ -2814,6 +2843,7 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
         if (action == MotionEvent.ACTION_MOVE) {
             if (finitePos && validDensity) moveTouch(ex, ey, d, ns);
         } else if (action == MotionEvent.ACTION_UP) {
+            endHold();
             // A quick swipe may arrive as just DOWN and UP.
             if (finitePos && validDensity && !scrubbing && (ex != x || ey != y)) moveTouch(ex, ey, d, ns);
             boolean wasDragging = scrolling || scrubbing;
@@ -2822,6 +2852,19 @@ public final class BloodView extends FrameLayout implements SurfaceHolder.Callba
                 int vx = (int)velocity.getXVelocity(), vy = (int)velocity.getYVelocity();
                 byte[] speed = speeds(-vx, -vy);
                 int flags = dispatch(owner, SCROLL, PRECISE | ENDED << 16, 0, 0, ns, speed);
+                if (finitePos && validDensity
+                        && Math.abs(vx) >= config.getScaledMinimumFlingVelocity()
+                        && Math.abs(vx) > Math.abs(vy)
+                        && Math.abs(ex - downX) > Math.abs(ey - downY)) {
+                    int downA = Math.round(16 * downX / d);
+                    int downB = Math.round(16 * downY / d);
+                    int endA = Math.round(16 * ex / d);
+                    int endB = Math.round(16 * ey / d);
+                    byte[] path = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+                            .putInt(endA - downA).putInt(endB - downB)
+                            .putFloat(vx / d).putFloat(vy / d).array();
+                    flags |= dispatch(owner, SWIPE, 0, downA, downB, ns, path) & STOP_FLING;
+                }
                 if (validDensity && (flags & STOP_FLING) == 0 && Math.hypot(vx, vy) >= config.getScaledMinimumFlingVelocity()) {
                     flingX = flingY = 0;
                     flags = dispatch(owner, SCROLL, PRECISE | BEGAN << 19, 0, 0, ns, speed);

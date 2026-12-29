@@ -228,7 +228,7 @@ pub fn route<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, e
         }
         return
     }
-    if ev.kind == EV_EDITOR_TAP { return }
+    if ev.kind == EV_EDITOR_TAP || ev.kind == EV_LONG_PRESS || ev.kind == EV_SWIPE { return }
     ui.ios.route(mut w, mut app, strip_non_finger(ev))
 }
 
@@ -271,7 +271,7 @@ pub fn route_with<A, Msg: std.Clone + std.Storable>(
         }
         return
     }
-    if ev.kind == EV_EDITOR_TAP { return }
+    if ev.kind == EV_EDITOR_TAP || ev.kind == EV_LONG_PRESS || ev.kind == EV_SWIPE { return }
     ui.ios.route_with(mut w, mut app, strip_non_finger(ev), draw, on)
 }
 

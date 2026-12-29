@@ -77,6 +77,10 @@ _Static_assert(
 _Static_assert(
     BLOOD_ANDROID_REQ_DRAGGING < (1u << BLOOD_ANDROID_EDITOR_BYTES_SHIFT),
     "BLOOD_ANDROID_REQ_DRAGGING must fit below editor byte budget shift");
+_Static_assert(BLOOD_ANDROID_EV_LONG_PRESS == 273u, "BLOOD_ANDROID_EV_LONG_PRESS must match view.blood");
+_Static_assert(BLOOD_ANDROID_EV_SWIPE == 274u, "BLOOD_ANDROID_EV_SWIPE must match view.blood");
+_Static_assert(BLOOD_ANDROID_REQ_CAPTURE == 64u, "BLOOD_ANDROID_REQ_CAPTURE must match view.blood");
+_Static_assert(BLOOD_ANDROID_REQ_STOP_FLING == BLOOD_ANDROID_REQ_CAPTURE, "STOP_FLING aliases CAPTURE");
 
 typedef struct BloodAndroidRetiredNode {
     BloodAndroidRenderer           *renderer;

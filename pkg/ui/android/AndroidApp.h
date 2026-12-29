@@ -37,6 +37,9 @@ extern "C" {
 #define BLOOD_ANDROID_EV_COMMIT      16u
 #define BLOOD_ANDROID_EV_A11Y_ACTION 17u
 #define BLOOD_ANDROID_EV_KEY_UP      18u
+// BloodView gesture wire events (matching ui.android.EV_LONG_PRESS / EV_SWIPE).
+#define BLOOD_ANDROID_EV_LONG_PRESS  273u
+#define BLOOD_ANDROID_EV_SWIPE       274u
 
 // Request bitfield returned by blood_android_event (matching ui.android.Surface.requests).
 // Bits 8..31 carry the active editor's UTF-8 byte budget (0 closes the IME session).
@@ -50,9 +53,9 @@ extern "C" {
 #define BLOOD_ANDROID_REQ_DRAGGING       16u
 // BloodView can close a page or overlay with Escape.
 #define BLOOD_ANDROID_REQ_BACK           32u
-// A DOWN reply (or a TICK reply before scrolling starts) can claim both axes.
+// A DOWN, LONG_PRESS, or TICK reply before scrolling starts can claim both axes.
 #define BLOOD_ANDROID_REQ_CAPTURE        64u
-// A SCROLL reply can absorb momentum independently of frame requests.
+// A SCROLL or SWIPE reply can absorb momentum independently of frame requests.
 #define BLOOD_ANDROID_REQ_STOP_FLING     BLOOD_ANDROID_REQ_CAPTURE
 #define BLOOD_ANDROID_REQ_BACK_PREVIEW   128u
 #define BLOOD_ANDROID_EDITOR_BYTES_SHIFT 8u
