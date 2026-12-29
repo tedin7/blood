@@ -671,6 +671,14 @@ pub fn op_memory_class(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: Fn
         BirOp.RtMemcmp { .. } => if memo.abi.ptr is PtrWidth.B32 { FnMemory.Impure } else { FnMemory.Reads }
         BirOp.ExtractField { dst, .. } | BirOp.ExtractEnumField { dst, .. } =>
             if reg_owns_buffer(m, mut memo.abi, f, dst) { FnMemory.Impure } else { FnMemory.Reads }
+        BirOp.LoadConstDef { dst, .. } =>
+            if reg_plain_no_buf(m, mut memo.abi, f, dst)
+                && !interior_mut(m, mut memo.abi, f.reg_types[dst.to_u64()])
+            {
+                FnMemory.Reads
+            } else {
+                FnMemory.Impure
+            }
         // A whole `Take` of a `needs_zero` `move` parameter zeroes the caller's own memory: the
         // emitter's `memset` writes argmem, so this body is neither `memory(argmem: read)` nor
         // `memory(read)`, whatever the rest of it reads.

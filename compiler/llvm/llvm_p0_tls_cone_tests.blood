@@ -1217,3 +1217,56 @@ test "unit_local_cones reuses heap_alloc Buf checks, isolates frame guards, and 
     f_cyc_bad.reg_types = [11, 12]
     assert cone_local_with(f_cyc_bad, tv, rv, ag).0.frame
 }
+
+test "unit_local_cones keeps plain LoadConstDef outside frame_cone while failing closed" {
+    let u64_ty: BirTypeNode = .Scalar { scalar: .U64 }
+    let u8_ty: BirTypeNode = .Scalar { scalar: .U8 }
+    // 0: Unit, 1: u64, 2: [u8; 4], 3: Struct(0), 4: Str, 5: Buf(u64), 6: u8
+    let types: Vec<BirTypeNode> = [
+        .Unit, u64_ty, .Array { elem: 6, len: 4 }, .Struct { def: 0 }, .Str,
+        .Buf { elem: 1 }, u8_ty,
+    ]
+    let tv = types.view_of()
+    let refs: Vec<Option<blood.link.DefRef>> = [cone_layout_ref(300)]
+    let rv = refs.view_of()
+    let clean: [(u32, u8)] = []
+
+    // Plain scalar, array, and non-owning struct LoadConstDef stay outside arena and frame cones.
+    for ty in [1u32, 2u32, 3u32] {
+        let f = tls_cone_fn(60, [quiet_inst(.LoadConstDef { dst: 0, def_hash: 0 })], .None)
+        f.reg_types = [ty]
+        let (c, a) = cone_local_with(f, tv, rv, clean)
+        assert !a.local_may_alloc
+        assert !c.arena
+        assert !c.frame
+    }
+
+    // Owning, unknown, and interior-mutable nominals, plus Str and Buf, fail closed into frame_cone.
+    for bit in [
+        blood.link.ALLOC_TAG_OWNS,
+        blood.link.ALLOC_TAG_UNKNOWN,
+        blood.link.ALLOC_TAG_INTERIOR_MUT,
+    ] {
+        let tags: Vec<(u32, u8)> = [(0u32, bit)]
+        let f = tls_cone_fn(61, [quiet_inst(.LoadConstDef { dst: 0, def_hash: 0 })], .None)
+        f.reg_types = [3]
+        assert cone_local_with(f, tv, rv, tags.view_of()).0.frame
+    }
+    for ty in [4u32, 5u32] {
+        let f = tls_cone_fn(62, [quiet_inst(.LoadConstDef { dst: 0, def_hash: 0 })], .None)
+        f.reg_types = [ty]
+        assert cone_local_with(f, tv, rv, clean).0.frame
+    }
+
+    // Out-of-range dst and attached OwnershipOp fail closed into frame_cone.
+    let f_oor = tls_cone_fn(63, [quiet_inst(.LoadConstDef { dst: 2, def_hash: 0 })], .None)
+    f_oor.reg_types = [1]
+    assert cone_local_with(f_oor, tv, rv, clean).0.frame
+    let lc_own = BirInst {
+        ownership: .Some(.End { loan: 0 }), origin: .None,
+        op: .LoadConstDef { dst: 0, def_hash: 0 }, body_start: 0, body_len: 0,
+    }
+    let f_own = tls_cone_fn(64, [lc_own], .None)
+    f_own.reg_types = [1]
+    assert cone_local_with(f_own, tv, rv, clean).0.frame
+}

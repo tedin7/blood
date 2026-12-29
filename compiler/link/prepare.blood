@@ -393,9 +393,9 @@ pub struct UnitCones { pub arena: bool, pub frame: bool }
 /// return/param/slot/register storage, non-plain drops, scopes/mutexes, atomic/TLS state,
 /// recursive/string const, any indirect/extern/unknown call, and any heap-allocating or mutable
 /// `Buf` static-guard op reported via `alloc.local_may_alloc` from
-/// `compiler/codegen/heap_alloc.blood`). Plain struct/enum values, whole-slot drops of non-owning
-/// slots, plain `CellLoad`/`CellStore` accesses, fails-returning enum construction, and arithmetic
-/// stay outside both cones.
+/// `compiler/codegen/heap_alloc.blood`). Plain struct/enum values, plain `LoadConstDef` loads,
+/// whole-slot drops of non-owning slots, plain `CellLoad`/`CellStore` accesses, fails-returning
+/// enum construction, and arithmetic stay outside both cones.
 ///
 /// Precondition: `alloc_tags` must be strictly sorted ascending and deduplicated by `ref_index`
 /// (as produced by [[unit_refs_alloc_tags]] / [[unit_refs_alloc_tags_into]]), and `alloc` must
@@ -480,10 +480,15 @@ pub fn unit_local_cones(
                         frame = true
                     }
                 }
+                .LoadConstDef { dst, .. } => {
+                    if !frame && (inst.ownership is .Some || dst.to_u64() >= n_regs) {
+                        frame = true
+                    }
+                }
                 .UnwindBegin | .InterruptTake | .UnwindEnd | .PerfCounter
                 | compiler.BirOp.StrConcat { .. } | compiler.BirOp.StrPush { .. }
                 | compiler.BirOp.StrFromChar { .. } | compiler.BirOp.StrFromUtf8Unchecked { .. }
-                | compiler.BirOp.StrSlice { .. } | compiler.BirOp.LoadConstDef { .. }
+                | compiler.BirOp.StrSlice { .. }
                 | compiler.BirOp.BufNew { .. } | compiler.BirOp.BufFilled { .. }
                 | compiler.BirOp.BufLen { .. } | compiler.BirOp.BufGet { .. }
                 | compiler.BirOp.BufSet { .. } | compiler.BirOp.BufPush { .. } | compiler.BirOp.BufPushWithinCap { .. }

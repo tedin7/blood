@@ -486,6 +486,90 @@ test "pure-leaf @export skips the export frame unless a body or local callee end
     assert w_uirq.contains("@__blood_export_enter") && w_uirq.contains("@__blood_export_leave")
 }
 
+test "export pure-leaf accepts plain LoadConstDef and rejects owning, interior-mut, unresolved, or OOR const loads" {
+    let m = empty_module()
+    // 0: Unit, 1: u32, 2: u8, 3: [u8; 4], 4: PlainStruct(def 10), 5: CellStruct(def 11, interior_mut),
+    // 6: MissingStruct(def 99), 7: Str
+    m.types = [
+        .Unit,
+        ty_scalar(.U32),
+        ty_scalar(.U8),
+        .Array { elem: 2, len: 4 },
+        .Struct { def: 10 },
+        .Struct { def: 11 },
+        .Struct { def: 99 },
+        .Str,
+    ]
+    m.structs = [
+        BirStructDef { def: 10, fields: [BirField { name: "a", ty: 1 }], field_ranges: [.None] },
+        BirStructDef {
+            def: 11, fields: [BirField { name: "a", ty: 1 }], field_ranges: [.None],
+            interior_mut: true,
+        },
+    ]
+    m.refs = [tcallee(0xE401), tcallee(0xE402)]
+    m.names = [BirName { def: 0, name: "lc.pure" }, BirName { def: 1, name: "lc.helper" }]
+
+    // Plain scalar, plain array, and plain struct LoadConstDef stay pure-leaf and emit a bare wrapper.
+    let f_scalar = ir_probe_fn(0, [], [], 1, [1], [ir_probe_inst(.LoadConstDef { dst: 0, def_hash: 0 })], 0)
+    let f_arr = ir_probe_fn(
+        0, [], [], 1, [3, 1],
+        [
+            ir_probe_inst(.LoadConstDef { dst: 0, def_hash: 0 }),
+            ir_probe_const(1, .Scalar { scalar: .U32, bits: 7 }),
+        ],
+        1,
+    )
+    let f_plain_struct = ir_probe_fn(
+        0, [], [], 1, [4, 1],
+        [
+            ir_probe_inst(.LoadConstDef { dst: 0, def_hash: 0 }),
+            ir_probe_const(1, .Scalar { scalar: .U32, bits: 7 }),
+        ],
+        1,
+    )
+    let f_call_helper = ir_probe_fn(0, [], [], 1, [1], [ir_probe_inst(.Call { dst: 0, callee: 1, args: [] })], 0)
+    let h_scalar = ir_probe_fn(1, [], [], 1, [1], [ir_probe_inst(.LoadConstDef { dst: 0, def_hash: 0 })], 0)
+    m.functions = [BirFunctionEntry { def: 0, function: f_scalar.clone() }]
+    let memo = emit_memo(m)
+    begin_tracking(mut memo, LlvmTarget.X86_64Linux)
+    let e = Emit { memo, md: module_metadata(false), traps: trap_table(), glue: Vec.new(), flags: unit_flags(), bounds: BoundsPolicy.Checked }
+
+    assert export_is_pure_leaf(m, mut e.memo.abi, [], f_scalar, StepCount.Off)
+    assert export_is_pure_leaf(m, mut e.memo.abi, [], f_arr, StepCount.Off)
+    assert export_is_pure_leaf(m, mut e.memo.abi, [], f_plain_struct, StepCount.Off)
+    assert export_is_pure_leaf(m, mut e.memo.abi, [UnitLeaf { sym: "@h_lc", function: h_scalar }], f_call_helper, StepCount.Off)
+    let abi_s = for_function(m, mut e.memo.abi, f_scalar)
+    let w_s = emit_export_wrapper(m, mut e, LlvmTarget.X86_64Linux, f_scalar, abi_s, "@impl_lc_pure", "u", "lc_pure")?
+    assert !w_s.contains("@__blood_export_enter") && !w_s.contains("@__blood_export_leave") && !w_s.contains("%xframe")
+
+    // Fail-closed controls: interior_mut struct, unresolved struct, Str, OOR dst, and attached ownership.
+    for bad_ty in [5u32, 6u32, 7u32] {
+        let fb = ir_probe_fn(
+            0, [], [], 1, [bad_ty, 1],
+            [
+                ir_probe_inst(.LoadConstDef { dst: 0, def_hash: 0 }),
+                ir_probe_const(1, .Scalar { scalar: .U32, bits: 7 }),
+            ],
+            1,
+        )
+        assert !export_is_pure_leaf(m, mut e.memo.abi, [], fb, StepCount.Off)
+    }
+    let f_oor = ir_probe_fn(
+        0, [], [], 1, [1],
+        [
+            ir_probe_inst(.LoadConstDef { dst: 5, def_hash: 0 }),
+            ir_probe_const(0, .Scalar { scalar: .U32, bits: 7 }),
+        ],
+        0,
+    )
+    assert !export_is_pure_leaf(m, mut e.memo.abi, [], f_oor, StepCount.Off)
+    let own_inst = ir_probe_inst(.LoadConstDef { dst: 0, def_hash: 0 })
+    own_inst.ownership = .Some(.End { loan: 0 })
+    let f_own = ir_probe_fn(0, [], [], 1, [1], [own_inst], 0)
+    assert !export_is_pure_leaf(m, mut e.memo.abi, [], f_own, StepCount.Off)
+}
+
 /// A framed exported probe (uses_arena = true so it is never pure-leaf) emitting the real
 /// wrapper for the mode, apple flag, return symbol, and frame need.
 priv fn cont_probe_wrapper(target: LlvmTarget, mode: RtMode, apple: bool, fn_sym: str, c_name: str, need: ExportFrameNeed) -> (str, Vec<EmitRow>) fails { BodyGap } {

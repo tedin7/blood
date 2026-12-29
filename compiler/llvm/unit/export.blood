@@ -210,6 +210,17 @@ priv fn export_lookup_callee(m: BirModule, memo: AbiMemo, leaves: Vec<UnitLeaf>,
     }
 }
 
+/// Whether a `LoadConstDef` instruction has no attached ownership row and targets an in-range
+/// non-owning, non-interior-mutable register (failing closed on missing nominal or type rows),
+/// so lowering never emits `glue_retain` or a runtime trap.
+priv fn export_load_const_is_plain(
+    m: BirModule, mut memo: AbiMemo, f: BirFunction, inst: BirInst, dst: u32,
+) -> bool {
+    if inst.ownership is .Some || dst.to_u64() >= f.reg_types.len() { return false }
+    let ty = f.reg_types[dst.to_u64()]
+    !export_ty_needs_trap_guard(m, mut memo, ty) && !interior_mut(m, mut memo, ty)
+}
+
 priv fn export_fn_is_pure_rec(
     m: BirModule, mut memo: AbiMemo, leaves: Vec<UnitLeaf>, f: BirFunction,
     depth: u64, mut visited: Set<u32>, mut idx: ExportPureIndex,
@@ -225,8 +236,13 @@ priv fn export_fn_is_pure_rec(
         if !export_term_is_scope_free(f.blocks[bi].term) { return false }
         let ni = f.blocks[bi].insts.len()
         for ii in 0..ni {
-            let op = f.blocks[bi].insts[ii].op
+            let inst = f.blocks[bi].insts[ii]
+            let op = inst.op
             if export_op_is_scope_free(op) { continue }
+            if op is BirOp.LoadConstDef { dst, .. } {
+                if export_load_const_is_plain(m, mut memo, f, inst, dst) { continue }
+                return false
+            }
             let BirOp.Call { callee, .. } = op else { return false }
             if export_def_is_runtime(m, callee, mut idx) { return false }
             if visited.contains(callee) { continue }
@@ -429,6 +445,10 @@ priv fn export_fn_is_trap_free_rec(cx: ExportTrapCtx, mut memo: AbiMemo, f: BirF
             if !export_ownership_is_trap_free(inst.ownership) { return false }
             let op = inst.op
             if export_op_is_trap_free(op) { continue }
+            if op is BirOp.LoadConstDef { dst, .. } {
+                if export_load_const_is_plain(m, mut memo, f, inst, dst) { continue }
+                return false
+            }
             let BirOp.Call { callee, args, .. } = op else { return false }
             if !export_call_args_trap_free(args) { return false }
             if export_def_is_runtime(m, callee, mut st.idx) { return false }

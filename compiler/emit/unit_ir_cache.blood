@@ -93,7 +93,7 @@ priv fn emit_rt_names_digest(rt_by_name: Map<str, blood.link.UnitId>) -> blood.H
     blood.digest("b2.emit.rt-names.v1", buf.view_of())
 }
 
-priv const EMIT_SCAN_UNIT_KEY_DOMAIN: str = "blood.emit.unit-scan-key.v15"
+priv const EMIT_SCAN_UNIT_KEY_DOMAIN: str = "blood.emit.unit-scan-key.v16"
 priv const EMIT_SCAN_UNIT_KEY_CV: [u32; 8] = std.hash.derive_key_cv_short(EMIT_SCAN_UNIT_KEY_DOMAIN)
 
 /// Content-addressed key for one unit's cached scan flags. It folds `cu.content`, the precomputed

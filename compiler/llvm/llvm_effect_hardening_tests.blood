@@ -541,3 +541,41 @@ test "one-pass call proof blocks writable ParamAbi, second-hop peels, and OOB ty
     m_vs.callee_effects.insert(1, FnEffect { memory: .ArgRead, willreturn: true })
     assert EffectFixture.summary(m_vs).memory is .Reads
 }
+
+test "op_memory_class classifies plain LoadConstDef as Reads and fails closed on owning, interior-mut, unknown, or OOR loads" {
+    // Plain u64 (ty 1) and plain [u64; 4] (ty 3) LoadConstDef earn memory(read) + willreturn.
+    for ty in [1u32, 3u32] {
+        let f = EffectFixture.build_fn(
+            0, [], [], [0, ty], [], [
+                quiet_inst(.LoadConstDef { dst: 1, def_hash: 0 }),
+                EffectFixture.unit(0),
+            ],
+        )
+        let m = EffectFixture.module_with([BirFunctionEntry { def: 0, function: f }])
+        let eff = EffectFixture.summary(m)
+        assert eff.memory is .Reads
+        assert eff.willreturn
+    }
+
+    // Fail-closed controls: Str (2), @interior_mut CellStruct (4), MissingStruct (5), buf<u64> (11),
+    // out-of-range dst, and attached OwnershipOp all stay Impure.
+    for bad_ty in [2u32, 4u32, 5u32, 11u32] {
+        assert EffectFixture.inst_memory(
+            [], [], [0, bad_ty], [.Owned, .Borrowed], [
+                quiet_inst(.LoadConstDef { dst: 1, def_hash: 0 }),
+                EffectFixture.unit(0),
+            ],
+        ) is .Impure
+    }
+    assert EffectFixture.inst_memory(
+        [], [], [0, 1], [], [
+            quiet_inst(.LoadConstDef { dst: 9, def_hash: 0 }),
+            EffectFixture.unit(0),
+        ],
+    ) is .Impure
+    let own_inst = BirInst {
+        ownership: .Some(.End { loan: 0 }), origin: .None,
+        op: .LoadConstDef { dst: 1, def_hash: 0 }, body_start: 0, body_len: 0,
+    }
+    assert EffectFixture.inst_memory([], [], [0, 1], [], [own_inst, EffectFixture.unit(0)]) is .Impure
+}
