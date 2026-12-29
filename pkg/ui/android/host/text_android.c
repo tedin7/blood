@@ -1196,25 +1196,23 @@ bool blood_android_text_rasterize_locale(
         arr, (jint)0, (jint)w_px, (jint)0, (jint)0, (jint)w_px, (jint)h_px);
     if (jni_clear_exc(env)) goto cleanup;
 
-    // Match Android Skia sRGB-space glyph blending when compositing dark-on-light text and
-    // Material icon masks onto a Vulkan SRGB (linear-blend) swapchain (`!t->encoded`).
-    // Solves linear_to_srgb(a_vk * fg_lin + (1 - a_vk) * bg_lin) == a_skia * fg_srgb + (1 - a_skia) * bg_srgb
-    // for dark ink (#201E1D) over light paper (#F9F8F6) so strokes match Android Skia/Canvas weight.
+    // Calibrated to Android Skia dark-on-light contrast gamma (~1.58) so regular OEM sans
+    // glyphs match native Android Canvas stroke weight without over-darkening anti-aliased edges
+    // on a Vulkan SRGB (linear-blend) swapchain (`!t->encoded`).
     static uint8_t srgb_mask_lut[256];
     static bool srgb_mask_lut_ready = false;
     if (!t->encoded && !srgb_mask_lut_ready) {
         const double fg_s = 32.0 / 255.0;
         const double bg_s = 249.0 / 255.0;
-        const double fg_l = pow((fg_s + 0.055) / 1.055, 2.4);
-        const double bg_l = pow((bg_s + 0.055) / 1.055, 2.4);
+        const double g_exp = 1.58;
+        const double fg_l = pow(fg_s, g_exp);
+        const double bg_l = pow(bg_s, g_exp);
         srgb_mask_lut[0] = 0u;
         srgb_mask_lut[255] = 255u;
         for (int i = 1; i < 255; ++i) {
             double a = (double)i / 255.0;
             double target_s = a * fg_s + (1.0 - a) * bg_s;
-            double target_l = (target_s <= 0.04045)
-                ? (target_s / 12.92)
-                : pow((target_s + 0.055) / 1.055, 2.4);
+            double target_l = pow(target_s, g_exp);
             double a_vk = (bg_l - target_l) / (bg_l - fg_l);
             if (a_vk < 0.0) a_vk = 0.0;
             if (a_vk > 1.0) a_vk = 1.0;
