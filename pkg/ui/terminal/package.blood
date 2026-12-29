@@ -24,13 +24,11 @@ Package {
         // The libc symbols below are bound only by the test-local `KttShmSys` in
         // `kitty_transfer_tests.blood` to create POSIX shared-memory fixtures without Python.
         symbols: ["blood_ui_terminal_kt_*", "shm_open", "shm_unlink", "mmap", "memcpy", "munmap"]
-        macos: Link {
+        common: Link {
             c_sources: ["kitty_transfer.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra"]
         }
         linux: Link {
-            c_sources: ["kitty_transfer.c"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra"]
             libs: ["rt", "pthread"]
         }
     }

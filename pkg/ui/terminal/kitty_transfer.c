@@ -8,6 +8,8 @@
  * (`t=f`) and temp files (`t=t`) use `pread(2)` in 64 KiB chunks after
  * `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY` + `S_ISREG` checks.
  */
+#if defined(__linux__) || defined(__APPLE__)
+
 #if defined(__linux__) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -562,6 +564,14 @@ int32_t blood_ui_terminal_kt_shm_take(
         }
     }
 
+#if defined(__ANDROID__)
+    /* Android Bionic omits POSIX `shm_open`/`shm_unlink`; report unsupported after argument
+     * validation so `t=f` and `t=t` transfers remain available on Android. */
+    (void)offset;
+    (void)req_size;
+    (void)max_bytes;
+    return BLOOD_KT_UNSUPPORTED;
+#else
     char name[256];
     memcpy(name, name_ptr, (size_t)name_len);
     name[name_len] = '\0';
@@ -654,6 +664,7 @@ int32_t blood_ui_terminal_kt_shm_take(
     (void)close(fd);
     return rc;
 #endif
+#endif
 }
 
 int32_t blood_ui_terminal_kt_copy(uint64_t token, uint8_t *dst, uint64_t dst_len) {
@@ -697,3 +708,9 @@ void blood_ui_terminal_kt_free(uint64_t token) {
     (void)pthread_mutex_unlock(&g_kt_mu);
     free(buf);
 }
+
+#else
+/* Non-POSIX targets (Windows, Wasm): `@target(os: "linux", os: "macos")` on `KittyTransferSys`
+ * omits all `blood_ui_terminal_kt_*` references and `kitty_transfer.blood` returns `Unsupported`. */
+typedef int blood_ui_terminal_kt_non_posix_stub;
+#endif
