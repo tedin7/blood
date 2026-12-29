@@ -706,6 +706,7 @@ pub struct Shown {
     /// `tri_nodes` or pointing out of range are skipped rather than emitted unshifted.
     tri_nodes: Vec<u32> = []
     field_slides: Vec<ui.engine.TextSlide> = []
+    field_metrics: Vec<ui.engine.FieldMetrics> = []
     field_paints: Vec<ui.engine.PaintAt> = []
     field_text: Vec<u8> = []
     field_preedit_node: u32 = ui.NO_NODE
@@ -787,6 +788,7 @@ pub fn Shown.new(cap: u64) -> ui.engine.Shown {
         tris: Vec.new<ui.engine.TriInst>()
         tri_nodes: Vec.new<u32>()
         field_slides: Vec.with_capacity<ui.engine.TextSlide>(sub_cap(cap, 8u64, cap))
+        field_metrics: Vec.with_capacity<ui.engine.FieldMetrics>(sub_cap(cap, 8u64, cap))
         field_paints: Vec.with_capacity<ui.engine.PaintAt>(sub_cap(cap, 16u64, cap * 2u64))
         field_text: Vec.with_capacity<u8>(sub_cap(cap, 512u64, cap * 16u64))
         exiting_from: 0u32
@@ -907,6 +909,7 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.tris.clear()
     s.tri_nodes.clear()
     s.field_slides.clear()
+    s.field_metrics.clear()
     s.field_paints.clear()
     s.field_text.clear()
     s.fade_texts.clear()

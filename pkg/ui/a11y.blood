@@ -990,6 +990,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
         let is_draggable = false
         let is_input_handler = false
         let is_right_click = false
+        let is_selectable_text = false
         let explicit_label = Option<(u32, u32)>.None
         let field_label = Option<(u32, u32)>.None
         let alt_label = Option<(u32, u32)>.None
@@ -1008,6 +1009,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
                 is_draggable = is_draggable || mk.draggable
                 is_input_handler = is_input_handler || mk.input_mask != 0u16
                 is_right_click = is_right_click || mk.right_click is .Some(_)
+                is_selectable_text = is_selectable_text || mk.selectable_text
                 if mk.extra == MARK_RANGE || mk.extra == MARK_RANGE_ADJ || mk.extra == MARK_SLIDER {
                     has_range = true
                     is_adj_range = mk.extra != MARK_RANGE
@@ -1048,6 +1050,7 @@ priv fn build(decl: ui.engine.Decl, shown: ui.engine.Shown, voice: ui.Id, mut a:
             || is_adj_range
             || is_dialog
             || (non_scroll_routes && is_input_handler)
+            || is_selectable_text
         let .Visible(area) = step else {
             disabled_until = preserve_skipped_container(decl, i, flags, is_interactive, disabled_until, mut a)
             continue
@@ -1317,6 +1320,7 @@ fn mark_signature(decl: Decl) -> u64 {
             | (if mark.input_mask != 0u16 { 64u64 } else { 0u64 })
             | (if mark.is_heading { 128u64 } else { 0u64 })
             | (if mark.right_click is .Some(_) { 256u64 } else { 0u64 })
+            | (if mark.selectable_text { 512u64 } else { 0u64 })
         h = (h ^ mark.node.to_u64()).wrapping_mul(std.hash.FNV_PRIME)
         let packed = (mark.input_mask.to_u64() << 32u64)
             | (mark.extra.to_u64() << 24u64)

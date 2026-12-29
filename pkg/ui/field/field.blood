@@ -28,6 +28,9 @@ struct FieldStack {
 
 pub struct TextField {
     read_only: bool = false
+    /// When `true` alongside `read_only: true`, allows pointer/keyboard range selection and copy
+    /// without opening the IME, painting an insertion caret, or allowing edits.
+    selectable: bool = false
     // AppKit may send a preedit clear immediately before the commit.
     ended_preedit: bool = false
     value: str = ""

@@ -17,6 +17,20 @@ pub struct DeclaredSelection { owner: ui.authority.Owner, text_rev: u64, anchor:
 @derive(Eq, Show, Copy)
 pub struct Selection { field: ui.Id, anchor: u32, head: u32 }
 
+/// Active primary-pointer drag selection and multi-click state for scene-owned fields.
+@derive(Copy, Eq)
+pub struct FieldSelectDrag {
+    active: bool = false
+    field: ui.Id = ui.Id.none()
+    clicks: u32 = 0u32
+    origin_anchor: u32 = 0u32
+    origin_head: u32 = 0u32
+    last_field: ui.Id = ui.Id.none()
+    last_x: f32 = 0.0
+    last_y: f32 = 0.0
+    last_ns: u64 = 0u64
+}
+
 /// Active IME preedit/marked composition range in `field`; the UTF-8 text lives in
 /// `Ephemera.preedit_bytes` so warm updates make zero heap allocations.
 @derive(Eq, Show, Copy)
@@ -195,6 +209,7 @@ pub struct Ephemera {
     pointer: ui.engine.Pointer = .Away
     caret: Option<ui.engine.Caret>
     selection: Option<ui.engine.Selection>
+    field_select: ui.engine.FieldSelectDrag = ui.engine.FieldSelectDrag {}
     declared_selection: Option<ui.engine.DeclaredSelection> = .None
     deferred_selection: Option<ui.engine.DeclaredSelection> = .None
     preedit: Option<ui.engine.Preedit>
@@ -301,6 +316,7 @@ pub fn Ephemera.press_to(mut e: ui.engine.Ephemera, id: ui.Id) -> bool {
             if e.pointer is .Touches { .. } { e.pointer = .Away }
         }
         e.drag = .None
+        e.field_select.active = false
     }
     moved
 }
@@ -336,6 +352,7 @@ pub fn Ephemera.clear_input_state(mut e: ui.engine.Ephemera) {
     e.input_focused = .None
     e.input_focused_rect = ui.Rect.zero()
     e.input_clicks.reset()
+    e.field_select.active = false
     if e.held_field_tap is .Some(_) {
         e.held_field_tap = .None
         if e.pointer is .Touches { .. } { e.pointer = .Away }
@@ -349,6 +366,7 @@ pub fn Ephemera.focus_to(mut e: ui.engine.Ephemera, id: ui.Id) -> bool {
         e.focus_owner = .None
         e.declared_selection = .None
         e.deferred_selection = .None
+        e.field_select.active = false
     }
     e.pointer_focus = false
     e.focus = id

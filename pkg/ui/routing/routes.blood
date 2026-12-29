@@ -141,6 +141,12 @@ pub struct DisplayedField {
     slide_dx: f32
     wide_field: bool
     line_w: f32
+    line_h: f32 = 0.0
+    char_adv: f32 = 0.0
+    scroll_y: f32 = 0.0
+    kind: ui.authority.FieldKind = .SingleLine
+    read_only: bool = false
+    selectable: bool = false
     value_len: u32
     priv layer: DisplayedKey
 }
@@ -284,20 +290,31 @@ fn push_field(mut r: Routing, target: ui.authority.Target, decl: Decl, laid: Lai
     fields: [FieldBinding], stops: [ui.authority.GlyphStop], mut slide: u64) {
     for f in fields {
         if f.id.bits != target.owner.key { continue }
-        if f.read_only { return }
+        if f.read_only && !f.selectable { return }
         let first_stop = r.scratch.stops.len().to_u32()
         let first = f.first_stop.to_u64()
         for k in first..first + f.stop_count.to_u64() { r.scratch.stops.push(stops[k]) }
         r.scratch.fields.push(ui.authority.FieldRoute {
             target, kind: f.kind, text_rev: f.text_rev, first_stop, stop_count: f.stop_count
         })
-        if f.kind is .SingleLine {
+        if f.kind is .SingleLine || field_is_readonly_selectable(f) {
             let i = f.node.to_u64()
             let at = if i < shown.presented.len() { shown.presented[i] } else { ui.Rect.zero() }
             let st = if i < shown.style.len() { shown.style[i] } else { decl.style_of(i) }
-            let text_rect = button_text_rect_in(at, st.pad, laid.is_cell_medium())
+            let text_rect = if i < decl.len() && decl.kind[i] is .Text {
+                inset_rect(at, st.pad)
+            } else if f.kind is .MultiLine {
+                editor_text_rect_in(at, st.pad, laid.is_cell_medium())
+            } else {
+                button_text_rect_in(at, st.pad, laid.is_cell_medium())
+            }
             let font = if i < decl.font.len() { decl.font[i] } else { ui.Font.body() }
-            let (slide_dx, slide_min_w) = field_slide_info(shown, i, mut slide)
+            let (slide_dx, slide_min_w): (f32, f32) = if f.kind is .SingleLine {
+                field_slide_info(shown, i, mut slide)
+            } else {
+                (0.0, 0.0)
+            }
+            let (line_h, char_adv) = field_metrics_for(decl, laid, shown, f)
             r.staged.fields.push(DisplayedField {
                 target
                 text_rect
@@ -305,6 +322,12 @@ fn push_field(mut r: Routing, target: ui.authority.Target, decl: Decl, laid: Lai
                 slide_dx
                 wide_field: slide_min_w > text_rect.w
                 line_w: field_line_width(decl, laid, f, stops)
+                line_h
+                char_adv
+                scroll_y: f.scroll_y
+                kind: f.kind
+                read_only: f.read_only
+                selectable: f.selectable
                 value_len: f.value_len
                 layer: field_displayed_layer(shown, f)
             })
@@ -406,7 +429,7 @@ priv fn focused_offscreen_field(window: u64, m: Membership, d: Decl, shown: Show
     fields: [FieldBinding]) -> Option<(ui.authority.FieldRoute, DisplayedKey)> {
     let n = std.num.min<u64>(d.len(), shown.live_row_len())
     for f in fields {
-        if !(f.kind is .SingleLine) || f.read_only { continue }
+        if !field_is_selectable_scene(f) { continue }
         let i = f.node.to_u64()
         if i >= n || i >= shown.state.len() || shown.id[i] != f.id { continue }
         if (shown.state[i] & FOCUS) == 0u8 { continue }

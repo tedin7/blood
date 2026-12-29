@@ -123,8 +123,400 @@ priv fn preedit_x_at<T: ui.engine.TextSystem>(text: T, font: ui.Font, comp: Vec<
     ui.nonneg_f32(text_line(text, font, comp, 0u32, upto).w)
 }
 
-/// Ensures `shown.field_text` can hold a spliced preedit line before zero-alloc `refresh_field_chrome`.
+/// Per-field measured line height and estimated scalar advance recorded during
+/// `refresh_field_chrome_with` so multiline hit-testing and selection painting share identical metrics.
+@derive(Copy)
+pub struct FieldMetrics {
+    node: u32
+    line_h: f32
+    char_adv: f32
+}
+
+priv const MAX_FIELD_SEL_RECTS: u64 = 1024u64
+priv const FIELD_DOUBLE_CLICK_NS: u64 = 450_000_000u64
+priv const FIELD_DOUBLE_CLICK_RADIUS_SQ: f32 = 16.0
+
+/// True when `f` is an editable scene-owned single-line field.
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn field_is_editable_single(f: ui.engine.FieldBinding) -> bool {
+    f.kind is .SingleLine && !f.read_only
+}
+
+/// True when `f` is a read-only scene-selectable field (single-line or multiline).
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn field_is_readonly_selectable(f: ui.engine.FieldBinding) -> bool {
+    f.read_only && f.selectable && f.input_owner is .Scene
+}
+
+/// True when `f` participates in scene-owned selection, pointer hit-testing, and copy.
+@inline(always)
+@budget(max_heap_allocs: 0)
+fn field_is_selectable_scene(f: ui.engine.FieldBinding) -> bool {
+    field_is_editable_single(f) || field_is_readonly_selectable(f)
+}
+
+@derive(Copy)
+priv struct VisualLine {
+    lo: u32
+    hi: u32
+    next_lo: u32
+    width: f32
+    clusters: u64
+    hard_break: bool
+}
+
+@derive(Copy)
+priv struct VisualWrapCursor {
+    base: u64
+    avail: u64
+    pos: u64
+    fit: u64
+    char_adv: f32
+    line_idx: u64 = 0u64
+    emit_trailing_empty: bool = false
+    done: bool = false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn visual_wrap_new(base: u64, avail: u64, box_w: f32, char_adv: f32) -> VisualWrapCursor {
+    let adv = if char_adv > 0.0 && std.f32.is_finite(char_adv) { char_adv } else { 7.0 }
+    let fit: u64 = if !(box_w > 0.0) || !std.f32.is_finite(box_w) {
+        1073741824u64
+    } else {
+        let ratio = box_w / adv
+        if !(ratio >= 1.0) { 1u64 } else if ratio >= 1073741824.0 { 1073741824u64 } else { ratio.to_u64() }
+    }
+    VisualWrapCursor { base, avail, pos: 0u64, fit, char_adv: adv }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn VisualWrapCursor.next(mut c: VisualWrapCursor, bytes: [u8]) -> Option<VisualLine> {
+    if c.done { return .None }
+    let limit = c.base + c.avail
+    if c.pos >= c.avail {
+        c.done = true
+        if c.emit_trailing_empty || c.line_idx == 0u64 {
+            c.emit_trailing_empty = false
+            c.line_idx += 1u64
+            let end = field_u64_to_u32(c.avail)
+            return .Some(VisualLine { lo: end, hi: end, next_lo: end, width: 0.0, clusters: 0u64, hard_break: false })
+        }
+        return .None
+    }
+    let line_lo = c.pos
+    let line_hi = c.pos
+    let cur_clusters: u64 = 0u64
+    let p = c.pos
+    let breaks = ui.SoftBreaks.new()
+    while p < c.avail {
+        let abs_p = c.base + p
+        let b = bytes[abs_p]
+        if b == '\n' || b == '\r' {
+            let nl_len: u64 = if b == '\r' && p + 1u64 < c.avail && bytes[abs_p + 1u64] == '\n' { 2u64 } else { 1u64 }
+            let next_lo = p + nl_len
+            c.pos = next_lo
+            c.emit_trailing_empty = next_lo == c.avail
+            c.line_idx += 1u64
+            return .Some(VisualLine {
+                lo: field_u64_to_u32(line_lo)
+                hi: field_u64_to_u32(line_hi)
+                next_lo: field_u64_to_u32(next_lo)
+                width: cur_clusters.to_f32() * c.char_adv
+                clusters: cur_clusters
+                hard_break: true
+            })
+        }
+        if b == ' ' {
+            let sp_lo = p
+            let sp_cnt: u64 = 0u64
+            while p < c.avail && bytes[c.base + p] == ' ' {
+                p += 1u64
+                sp_cnt += 1u64
+            }
+            if p >= c.avail || bytes[c.base + p] == '\n' || bytes[c.base + p] == '\r' {
+                if cur_clusters + sp_cnt <= c.fit {
+                    cur_clusters += sp_cnt
+                    line_hi = p
+                    continue
+                }
+                let room = if c.fit > cur_clusters { c.fit - cur_clusters } else { 0u64 }
+                let keep = if room > 0u64 { room - 1u64 } else { 0u64 }
+                let next_lo = sp_lo + keep + 1u64
+                line_hi = sp_lo + keep
+                cur_clusters += keep
+                c.pos = next_lo
+                c.line_idx += 1u64
+                return .Some(VisualLine {
+                    lo: field_u64_to_u32(line_lo)
+                    hi: field_u64_to_u32(line_hi)
+                    next_lo: field_u64_to_u32(next_lo)
+                    width: cur_clusters.to_f32() * c.char_adv
+                    clusters: cur_clusters
+                    hard_break: false
+                })
+            }
+            let wp = p
+            let w_clusters: u64 = 0u64
+            while wp < c.avail {
+                let abs_wp = c.base + wp
+                let wb = bytes[abs_wp]
+                if wb == ' ' || wb == '\n' || wb == '\r' { break }
+                if w_clusters > 0u64 && breaks.at(bytes, c.base, abs_wp, limit) { break }
+                let nxt = ui.next_utf8_cluster(bytes, abs_wp, limit)
+                wp = if nxt > abs_wp { nxt - c.base } else { wp + 1u64 }
+                w_clusters += 1u64
+            }
+            if cur_clusters + sp_cnt + w_clusters <= c.fit {
+                cur_clusters += sp_cnt + w_clusters
+                line_hi = wp
+                p = wp
+                continue
+            }
+            let room = if c.fit > cur_clusters { c.fit - cur_clusters } else { 0u64 }
+            let fit_sp = if room >= sp_cnt { sp_cnt } else { room }
+            if fit_sp > 0u64 {
+                let keep = fit_sp - 1u64
+                line_hi = sp_lo + keep
+                cur_clusters += keep
+                c.pos = sp_lo + fit_sp
+            } else {
+                c.pos = sp_lo + 1u64
+            }
+            c.line_idx += 1u64
+            return .Some(VisualLine {
+                lo: field_u64_to_u32(line_lo)
+                hi: field_u64_to_u32(line_hi)
+                next_lo: field_u64_to_u32(c.pos)
+                width: cur_clusters.to_f32() * c.char_adv
+                clusters: cur_clusters
+                hard_break: false
+            })
+        }
+        let w_lo = p
+        let wp = p
+        let w_clusters: u64 = 0u64
+        while wp < c.avail {
+            let abs_wp = c.base + wp
+            let wb = bytes[abs_wp]
+            if wb == ' ' || wb == '\n' || wb == '\r' { break }
+            if w_clusters > 0u64 && breaks.at(bytes, c.base, abs_wp, limit) { break }
+            let nxt = ui.next_utf8_cluster(bytes, abs_wp, limit)
+            wp = if nxt > abs_wp { nxt - c.base } else { wp + 1u64 }
+            w_clusters += 1u64
+        }
+        if cur_clusters > 0u64 && cur_clusters + w_clusters > c.fit {
+            c.pos = w_lo
+            c.line_idx += 1u64
+            return .Some(VisualLine {
+                lo: field_u64_to_u32(line_lo)
+                hi: field_u64_to_u32(line_hi)
+                next_lo: field_u64_to_u32(w_lo)
+                width: cur_clusters.to_f32() * c.char_adv
+                clusters: cur_clusters
+                hard_break: false
+            })
+        }
+        if cur_clusters == 0u64 && w_clusters > c.fit {
+            let seg_p = w_lo
+            let took: u64 = 0u64
+            while took < c.fit && seg_p < wp {
+                let abs_sp = c.base + seg_p
+                let nxt = ui.next_utf8_cluster(bytes, abs_sp, limit)
+                seg_p = if nxt > abs_sp { nxt - c.base } else { seg_p + 1u64 }
+                took += 1u64
+            }
+            if seg_p == w_lo && seg_p < wp {
+                let abs_sp = c.base + seg_p
+                let nxt = ui.next_utf8_cluster(bytes, abs_sp, limit)
+                seg_p = if nxt > abs_sp { nxt - c.base } else { seg_p + 1u64 }
+                took = 1u64
+            }
+            c.pos = seg_p
+            c.line_idx += 1u64
+            return .Some(VisualLine {
+                lo: field_u64_to_u32(line_lo)
+                hi: field_u64_to_u32(seg_p)
+                next_lo: field_u64_to_u32(seg_p)
+                width: took.to_f32() * c.char_adv
+                clusters: took
+                hard_break: false
+            })
+        }
+        cur_clusters += w_clusters
+        line_hi = wp
+        p = wp
+    }
+    c.pos = c.avail
+    c.done = true
+    c.line_idx += 1u64
+    .Some(VisualLine {
+        lo: field_u64_to_u32(line_lo)
+        hi: field_u64_to_u32(line_hi)
+        next_lo: field_u64_to_u32(c.avail)
+        width: cur_clusters.to_f32() * c.char_adv
+        clusters: cur_clusters
+        hard_break: false
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn field_max_hard_line_scalars(bytes: [u8], at: u32, len: u32) -> u64 {
+    let base = at.to_u64()
+    let avail = field_span_avail(bytes, at, len).to_u64()
+    let cur: u64 = 0u64
+    let best: u64 = 0u64
+    for k in 0u64..avail {
+        let b = bytes[base + k]
+        if b == '\n' {
+            if cur > best { best = cur }
+            cur = 0u64
+        } else if b != '\r' && ui.utf8_is_lead(b) {
+            cur += 1u64
+        }
+    }
+    if cur > best { cur } else { best }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn field_estimate_char_adv(bytes: [u8], at: u32, len: u32, laid_line: f32, font: ui.Font) -> f32 {
+    let max_scalars = field_max_hard_line_scalars(bytes, at, len)
+    if max_scalars > 0u64 && laid_line > 0.0 && std.f32.is_finite(laid_line) {
+        laid_line / max_scalars.to_f32()
+    } else {
+        let fb = ui.field_fallback_width(font, 1u64)
+        if fb > 0.0 && std.f32.is_finite(fb) { fb } else { 7.0 }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn field_fallback_line_h(laid: Laid, i: u64, font: ui.Font) -> f32 {
+    if !laid.is_cell_medium() && i < laid.line_h.len() && laid.line_h[i] > 0.0 && std.f32.is_finite(laid.line_h[i]) {
+        return laid.line_h[i]
+    }
+    let pt = font.effective_pt()
+    if font.line_height > 0.0 && std.f32.is_finite(font.line_height) {
+        font.line_height
+    } else if pt > 0.0 && std.f32.is_finite(pt) {
+        pt * 1.2
+    } else {
+        16.0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn field_metrics_for(decl: ui.engine.Decl, laid: Laid, shown: ui.engine.Shown, f: ui.engine.FieldBinding) -> (f32, f32) {
+    for m in shown.field_metrics {
+        if m.node == f.node { return (m.line_h, m.char_adv) }
+    }
+    let i = f.node.to_u64()
+    let font = if i < decl.font.len() { decl.font[i] } else { ui.Font.body() }
+    let laid_line = if i < laid.line.len() { laid.line[i] } else { 0.0 }
+    let text_at = if i < decl.text_at.len() { decl.text_at[i] } else { 0u32 }
+    let lh = field_fallback_line_h(laid, i, font)
+    let adv = field_estimate_char_adv(decl.bytes.view_of(), text_at, f.value_len, laid_line, font)
+    (lh, adv)
+}
+
+/// Byte bounds `(lo, hi)` (relative to `at`) of the logical line containing `off` (stopping before `\n`/`\r`).
+@budget(max_heap_allocs: 0)
+priv fn field_logical_line_bounds(bytes: [u8], at: u32, len: u32, off: u32) -> (u32, u32) {
+    let base = at.to_u64()
+    let avail = field_span_avail(bytes, at, len).to_u64()
+    let pos = field_clamp_u32(off, avail.to_u32()).to_u64()
+    let lo = pos
+    while lo > 0u64 {
+        let prev = bytes[base + lo - 1u64]
+        if prev == '\n' || prev == '\r' { break }
+        lo -= 1u64
+    }
+    let hi = pos
+    while hi < avail {
+        let cur = bytes[base + hi]
+        if cur == '\n' || cur == '\r' { break }
+        hi += 1u64
+    }
+    (lo.to_u32(), hi.to_u32())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn field_hit_multiline(bytes: [u8], span: (u32, u32), df: DisplayedField, x: f32, y: f32) -> u32 {
+    let avail = field_span_avail(bytes, span.0, span.1).to_u64()
+    if avail == 0u64 { return 0u32 }
+    let tr = df.text_rect
+    let lh = if df.line_h > 0.0 && std.f32.is_finite(df.line_h) { df.line_h } else { 16.0 }
+    let local_y = (y - tr.y) + df.scroll_y
+    let target_row: u64 = if !(local_y > 0.0) { 0u64 } else { (local_y / lh).to_u64() }
+    let cur = visual_wrap_new(span.0.to_u64(), avail, tr.w, df.char_adv)
+    let chosen = VisualLine { lo: 0u32, hi: 0u32, next_lo: 0u32, width: 0.0, clusters: 0u64, hard_break: false }
+    let found = false
+    let row: u64 = 0u64
+    while cur.next(bytes) is .Some(line) {
+        chosen = line
+        found = true
+        if row == target_row { break }
+        row += 1u64
+    }
+    if !found { return 0u32 }
+    let seg_len = if chosen.hi > chosen.lo { chosen.hi - chosen.lo } else { 0u32 }
+    if seg_len == 0u32 { return chosen.lo }
+    let local_x = (x - tr.x) - field_align_offset(df.align, tr.w, chosen.width, false)
+    let rel = field_hit_clusters(bytes, (span.0 + chosen.lo, seg_len), local_x, chosen.width)
+    chosen.lo + rel
+}
+
+@budget(max_heap_allocs: 0)
+priv fn field_hit_offset(bytes: [u8], span: (u32, u32), route: ui.authority.FieldRoute, df: DisplayedField, rstops: [ui.authority.GlyphStop], x: f32, y: f32) -> u32 {
+    if route.kind is .MultiLine {
+        return field_hit_multiline(bytes, span, df, x, y)
+    }
+    let tr = df.text_rect
+    let base_x = (x - tr.x) - df.slide_dx
+    if field_stops_valid(rstops, route.first_stop, route.stop_count) {
+        let line_w = if df.value_len == 0u32 { 0.0 } else { field_stops_width(rstops, route.first_stop, route.stop_count) }
+        let local = base_x - field_align_offset(df.align, tr.w, line_w, df.wide_field)
+        return if df.value_len == 0u32 { 0u32 } else { field_hit_stops(rstops, route.first_stop, route.stop_count, local) }
+    }
+    let total = if span.1 == 0u32 { 0.0 } else { df.line_w }
+    let local = base_x - field_align_offset(df.align, tr.w, total, df.wide_field)
+    field_hit_clusters(bytes, span, local, total)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn field_line_span_x<T: ui.engine.TextSystem>(
+    text: T, font: ui.Font, decl_bytes: Vec<u8>, bytes: [u8],
+    text_at: u32, line: VisualLine, byte_off: u32, line_w: f32,
+) -> f32 needs { HostTextOps } {
+    if byte_off <= line.lo || line.hi <= line.lo { return 0.0 }
+    if byte_off >= line.hi { return line_w }
+    let prefix_len = byte_off - line.lo
+    let measured = ui.nonneg_f32(text_line(text, font, decl_bytes, text_at + line.lo, prefix_len).w)
+    if measured > 0.0 {
+        if measured > line_w { line_w } else { measured }
+    } else {
+        field_cluster_x(bytes, text_at + line.lo, line.hi - line.lo, prefix_len, line_w, 0.0)
+    }
+}
+
+/// Ensures `shown.field_text`, `shown.field_metrics`, and `shown.field_paints` have sufficient
+/// backing capacity before zero-alloc `refresh_field_chrome`.
 pub fn ensure_field_text(fields: [ui.engine.FieldBinding], eph: ui.engine.Ephemera, mut shown: ui.engine.Shown) {
+    if fields.len > 0u64 {
+        let m_used = shown.field_metrics.len()
+        if fields.len > m_used { shown.field_metrics.reserve(fields.len - m_used) }
+    }
+    if eph.selection is .Some(sel) && sel.anchor != sel.head {
+        for f in fields {
+            if f.id == sel.field && f.kind is .MultiLine && field_is_readonly_selectable(f) {
+                let extra = std.num.min<u64>(f.value_len.to_u64() + 1u64, MAX_FIELD_SEL_RECTS)
+                let need = fields.len * 2u64 + extra
+                let p_used = shown.field_paints.len()
+                if need > p_used { shown.field_paints.reserve(need - p_used) }
+                break
+            }
+        }
+    }
     let .Some(pre) = eph.preedit else { return }
     if pre.len == 0u32 { return }
     for f in fields {
@@ -282,6 +674,7 @@ fn refresh_field_chrome_host_text(decl: ui.engine.Decl, fields: [ui.engine.Field
 @budget(max_heap_allocs: 0)
 fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fields: [ui.engine.FieldBinding], stops: [ui.authority.GlyphStop], laid: Laid, text: T, mut shown: ui.engine.Shown, eph: ui.engine.Ephemera) needs { HostTextOps } {
     shown.field_slides.clear()
+    shown.field_metrics.clear()
     shown.field_paints.clear()
     shown.field_text.clear()
     shown.field_preedit_node = ui.NO_NODE
@@ -294,15 +687,81 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
         let i = f.node.to_u64()
         if i >= shown.presented.len() || i >= decl.len() || i >= shown.style.len() { continue }
         let at = shown.presented[i]
+        let st = shown.style[i]
         if !(f.kind is .SingleLine) {
             if f.kind is .MultiLine && (f.scroll_y > 0.0 || f.top_inset > 0.0) {
                 shown.field_slides.push(ui.engine.TextSlide {
                     node: f.node, dx: 0.0, dy: 0.0 - f.scroll_y, fade_y: 0.0, min_w: 0.0, top_inset: f.top_inset,
                 })
             }
+            if !field_is_readonly_selectable(f) { continue }
+            let font = decl.font[i]
+            let run_face = ui.engine.effective_face(font, st)
+            let run_font = if run_face == font.face { font } else { ui.Font { face: run_face, ..font } }
+            let empty_h = ui.nonneg_f32(text_empty(text, run_font).h)
+            let line_h = if empty_h > 0.0 { empty_h } else { field_fallback_line_h(laid, i, run_font) }
+            let text_at = decl.text_at[i]
+            let value_len = f.value_len
+            let bytes: [u8] = decl.bytes.view_of()
+            let laid_line = if i < laid.line.len() { laid.line[i] } else { 0.0 }
+            let char_adv = field_estimate_char_adv(bytes, text_at, value_len, laid_line, run_font)
+            shown.field_metrics.push(FieldMetrics { node: f.node, line_h, char_adv })
+            if eph.focus != f.id { continue }
+            let .Some(sel) = eph.selection else { continue }
+            if sel.field != f.id || sel.anchor == sel.head || value_len == 0u32 { continue }
+            let sel_lo = clamp_field_offset(bytes, text_at, value_len, (if sel.anchor < sel.head { sel.anchor } else { sel.head }).to_u64())
+            let sel_hi = clamp_field_offset(bytes, text_at, value_len, (if sel.anchor < sel.head { sel.head } else { sel.anchor }).to_u64())
+            if sel_hi <= sel_lo { continue }
+            let tr = if decl.kind[i] is .Text {
+                inset_rect(at, st.pad)
+            } else {
+                editor_text_rect_in(at, st.pad, laid.is_cell_medium())
+            }
+            if !(tr.w > 0.0 && tr.h > 0.0) { continue }
+            let raw_sx = shown.scale_at(i)
+            let raw_sy = shown.scale_y_at(i)
+            let sx = if raw_sx > 0.0 && std.f32.is_finite(raw_sx) { raw_sx } else { 1.0 }
+            let sy = if raw_sy > 0.0 && std.f32.is_finite(raw_sy) { raw_sy } else { 1.0 }
+            let ox = (tr.x - at.x) / sx
+            let oy = (tr.y - at.y) / sy
+            let box_w = tr.w / sx
+            let align = field_text_align(st, font)
+            let avail = field_span_avail(bytes, text_at, value_len).to_u64()
+            let cur = visual_wrap_new(text_at.to_u64(), avail, box_w, char_adv)
+            let row: u64 = 0u64
+            let emitted: u64 = 0u64
+            while cur.next(bytes) is .Some(line) {
+                let row_y = oy + row.to_f32() * line_h - f.scroll_y
+                row += 1u64
+                if line.next_lo <= sel_lo && !(line.lo == line.hi && line.next_lo == sel_lo && sel_hi > sel_lo && line.hard_break) {
+                    continue
+                }
+                if line.lo >= sel_hi { break }
+                let l_lo = if sel_lo > line.lo { sel_lo } else { line.lo }
+                let l_hi = if sel_hi < line.hi { sel_hi } else { line.hi }
+                let seg_len = if line.hi > line.lo { line.hi - line.lo } else { 0u32 }
+                let measured_lw = if seg_len > 0u32 { ui.nonneg_f32(text_line(text, run_font, decl.bytes, text_at + line.lo, seg_len).w) } else { 0.0 }
+                let lw = if measured_lw > 0.0 { measured_lw } else { line.width }
+                let align_dx = field_align_offset(align, box_w, lw, false)
+                let (x0, x1): (f32, f32) = if line.lo == line.hi && line.hard_break && sel_lo <= line.lo && sel_hi >= line.next_lo {
+                    (0.0, char_adv * 0.5)
+                } else if l_hi > l_lo {
+                    let a_x = field_line_span_x(text, run_font, decl.bytes, bytes, text_at, line, l_lo, lw)
+                    let b_x = field_line_span_x(text, run_font, decl.bytes, bytes, text_at, line, l_hi, lw)
+                    (a_x, b_x)
+                } else {
+                    (0.0, 0.0)
+                }
+                if x1 > x0 && emitted < MAX_FIELD_SEL_RECTS {
+                    shown.field_paints.push(ui.engine.PaintAt {
+                        node: f.node
+                        mark: ui.PaintRect { at: ui.Rect.new(ox + align_dx + x0, row_y, x1 - x0, line_h), fill: selection_color }
+                    })
+                    emitted += 1u64
+                }
+            }
             continue
         }
-        let st = shown.style[i]
         let caret_color = field_caret_color(decl, shown.style.view_of(), i)
         let tr = button_text_rect_in(at, st.pad, laid.is_cell_medium())
         let value_len = f.value_len
@@ -312,7 +771,8 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
             .Some(c) => if c.field == f.id { .Some(c.at) } else { .None }
             .None => .None
         }
-        let focused = !f.read_only && eph.focus == f.id && caret_at is .Some(_)
+        let ro_selectable = field_is_readonly_selectable(f)
+        let focused = (!f.read_only || ro_selectable) && eph.focus == f.id && caret_at is .Some(_)
         let fallback: u32 = match caret_at {
             .Some(c_at) => if focused { field_clamp_u32(c_at, value_len) } else { field_clamp_u32(f.selection.caret.to_u32(), value_len) }
             .None => field_clamp_u32(f.selection.caret.to_u32(), value_len)
@@ -330,7 +790,7 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
         let pre_bytes: [u8] = eph.preedit_text()
         let pre_info: Option<(u32, u32, u32)> = match eph.preedit {
             .Some(p) => {
-                let plen = if focused && p.field == f.id && shown.field_preedit_node == ui.NO_NODE {
+                let plen = if focused && !f.read_only && p.field == f.id && shown.field_preedit_node == ui.NO_NODE {
                     field_span_avail(pre_bytes, 0u32, p.len)
                 } else { 0u32 }
                 if plen > 0u32 { .Some((plen, p.cursor_start, p.cursor_end)) } else { .None }
@@ -443,16 +903,18 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
                 })
             }
         }
-        let raw_cx = ox + field_x_at(bytes, text_at, value_len, stops, f.first_stop, f.stop_count, head, line_w, scroll)
-        let cx = if at.w >= 1.5 && raw_cx > at.w - 1.5 { at.w - 1.5 } else if raw_cx < 0.0 { 0.0 } else { raw_cx }
-        shown.field_paints.push(ui.engine.PaintAt {
-            node: f.node
-            mark: ui.PaintRect { at: ui.Rect.new(cx, oy, 1.5, h), fill: caret_color }
-            caret_ink: true
-        })
-        let u16_lo = ui.edit_utf16(bytes, text_at.to_u64(), sel_lo.to_u64(), sel_lo.to_u64())
-        let u16_hi = if sel_lo == sel_hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), sel_hi.to_u64(), sel_hi.to_u64()) }
-        shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + ime_oy, 1.5, ime_h), u16_lo, u16_hi)
+        if !f.read_only {
+            let raw_cx = ox + field_x_at(bytes, text_at, value_len, stops, f.first_stop, f.stop_count, head, line_w, scroll)
+            let cx = if at.w >= 1.5 && raw_cx > at.w - 1.5 { at.w - 1.5 } else if raw_cx < 0.0 { 0.0 } else { raw_cx }
+            shown.field_paints.push(ui.engine.PaintAt {
+                node: f.node
+                mark: ui.PaintRect { at: ui.Rect.new(cx, oy, 1.5, h), fill: caret_color }
+                caret_ink: true
+            })
+            let u16_lo = ui.edit_utf16(bytes, text_at.to_u64(), sel_lo.to_u64(), sel_lo.to_u64())
+            let u16_hi = if sel_lo == sel_hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), sel_hi.to_u64(), sel_hi.to_u64()) }
+            shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + ime_oy, 1.5, ime_h), u16_lo, u16_hi)
+        }
     }
 }
 
@@ -494,6 +956,22 @@ fn focused_single_field<Msg>(w: ui.Scene<Msg>) -> Option<FieldBinding> {
     let .Some(caret) = w.eph.caret else { return .None }
     let .Some(f) = current_field(w, caret.field) else { return .None }
     if f.kind is .SingleLine && !f.read_only { .Some(f) } else { .None }
+}
+
+/// Returns the focused field when it participates in scene-owned selection and copy
+/// (editable single-line fields and read-only selectable single-line or multiline fields).
+@budget(max_heap_allocs: 0)
+fn focused_selectable_field<Msg>(w: ui.Scene<Msg>) -> Option<FieldBinding> {
+    let id = w.eph.focus
+    if id.is_none() { return .None }
+    let .Some(f) = current_field(w, id) else { return .None }
+    if field_is_editable_single(f) {
+        if w.eph.caret is .Some(c) && c.field == id { .Some(f) } else { .None }
+    } else if field_is_readonly_selectable(f) {
+        .Some(f)
+    } else {
+        .None
+    }
 }
 
 @budget(max_heap_allocs: 0)
@@ -609,6 +1087,20 @@ fn reconcile_field_selection<Msg>(mut w: ui.Scene<Msg>) -> bool {
     let id = w.eph.focus
     if id.is_none() { return false }
     let .Some(f) = current_field(w, id) else { return false }
+    if field_is_readonly_selectable(f) {
+        let changed = false
+        if w.eph.preedit is .Some(p) && p.field == id && w.eph.cancel_preedit() { changed = true }
+        if w.eph.declared_selection is .Some(_) { w.eph.declared_selection = .None; changed = true }
+        if w.eph.deferred_selection is .Some(_) { w.eph.deferred_selection = .None; changed = true }
+        if w.eph.selection is .Some(sel) && sel.field == id {
+            let clamped = clamp_field_selection(w, id, ui.doc.Selection { anchor: sel.anchor.to_u64(), caret: sel.head.to_u64() })
+            if sync_field_eph(mut w, id, clamped) { changed = true }
+        } else if w.eph.caret is .Some(c) && c.field == id {
+            let clamped = clamp_field_selection(w, id, ui.doc.Selection { anchor: c.at.to_u64(), caret: c.at.to_u64() })
+            if sync_field_eph(mut w, id, clamped) { changed = true }
+        }
+        return changed
+    }
     if !(f.kind is .SingleLine) { return false }
     if f.read_only {
         let changed = false
@@ -785,6 +1277,17 @@ fn field_select_all<Msg>(w: ui.Scene<Msg>, field: ui.Id) -> Option<PendingField>
     .Some(field_change_at(w, field, ui.FieldOperation.Select, "", all, f.text_rev))
 }
 
+/// Selects the entire byte span of a read-only selectable field directly in ephemera without
+/// emitting a `FieldChange` or allocating.
+@budget(max_heap_allocs: 0)
+fn field_select_all_local<Msg>(mut w: ui.Scene<Msg>, field: ui.Id) -> ui.engine.FrameKind {
+    let .Some(span) = current_span(w, field) else { return .Idle }
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    let avail = field_span_avail(bytes, span.0, span.1)
+    let moved = if avail == 0u32 { w.eph.caret_to(field, 0u32) } else { w.eph.select(field, 0u32, avail) }
+    if moved { .Paint } else { .Idle }
+}
+
 fn field_undo<Msg>(mut w: ui.Scene<Msg>, field: ui.Id, redo: bool) -> Option<PendingField> {
     let op = if redo { ui.FieldOperation.Redo } else { ui.FieldOperation.Undo }
     field_change(mut w, field, op, "")
@@ -857,7 +1360,8 @@ pub fn host_clipboard_write(host: u64, text: str) -> bool needs { ui.WindowHost 
 fn host_write_selection<Msg>(mut w: ui.Scene<Msg>, host: u64, id: ui.Id) -> ui.HostClip needs { ui.WindowHost } {
     let _ = flush_deferred_selection(mut w)
     let .Some(r) = w.field_route(id) else { return .Rejected }
-    if !(r.kind is .SingleLine) { return .Rejected }
+    let .Some(f) = current_field(w, id) else { return .Rejected }
+    if !(r.kind is .SingleLine) && !field_is_readonly_selectable(f) { return .Rejected }
     let .Some(sel_text) = field_selection_text(w, id) else { return .Rejected }
     if !host_clipboard_write(host, sel_text) { return .Rejected }
     w.clipboard = move sel_text
@@ -875,16 +1379,23 @@ pub fn sync_field_clipboard_in<Msg>(mut w: ui.Scene<Msg>, host: u64, ev: ui.engi
     let edit = ui.edit_key(key, mods)
     if !(edit is .Copy | .Cut | .Paste) { return }
     if ui.bound_key_slot(w, key, mods) is .Some { return }
-    let .Some(f) = focused_single_field(w) else { return }
     match edit {
+        .Copy => {
+            let .Some(f) = focused_selectable_field(w) else { return }
+            w.host_clip = host_write_selection(mut w, host, f.id)
+        }
+        .Cut => {
+            let .Some(f) = focused_single_field(w) else { return }
+            w.host_clip = host_write_selection(mut w, host, f.id)
+        }
         .Paste => {
+            let .Some(_) = focused_single_field(w) else { return }
             w.clipboard_dirty = false
             match host_clipboard_read(host) {
                 .Some(sys_text) => { w.clipboard = move sys_text; w.host_clip = .Read }
                 .None => { w.clipboard = ""; w.host_clip = .Rejected }
             }
         }
-        .Copy | .Cut => { w.host_clip = host_write_selection(mut w, host, f.id) }
         .Pass | .Move | .Delete | .SelectAll | .Undo | .Redo => ()
     }
 }
@@ -995,11 +1506,15 @@ fn field_commit<Msg>(mut w: ui.Scene<Msg>, text: str, composed: bool) -> CommitP
 @budget(max_heap_allocs: 0)
 fn place_field_focus<Msg>(mut w: ui.Scene<Msg>, id: ui.Id) -> bool {
     let .Some(f) = current_field(w, id) else { return false }
-    if !(f.kind is .SingleLine) || f.read_only { return false }
+    if !field_is_selectable_scene(f) { return false }
     let owner = field_owner(w, id)
     w.eph.focus_owner = .Some(owner)
-    ack_declared_selection(mut w, owner, f)
     w.eph.deferred_selection = .None
+    if field_is_readonly_selectable(f) {
+        w.eph.declared_selection = .None
+        return sync_field_eph(mut w, id, ui.doc.Selection { anchor: 0u64, caret: 0u64 })
+    }
+    ack_declared_selection(mut w, owner, f)
     sync_field_eph(mut w, id, clamp_field_selection(w, id, f.selection))
 }
 
@@ -1054,7 +1569,7 @@ priv fn clamp_field_offset(bytes: [u8], at: u32, len: u32, pos: u64) -> u32 {
 fn prior_field_sel<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.doc.Selection> {
     if id.is_none() { return .None }
     let f = current_field(w, id)?
-    if !(f.kind is .SingleLine) { return .None }
+    if !field_is_selectable_scene(f) { return .None }
     let raw = input_selection(w, id, f)
     let .Some(span) = current_span(w, id) else { return .Some(f.selection) }
     let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
@@ -1067,42 +1582,113 @@ fn prior_field_sel<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> Option<ui.doc.Selection>
 /// only when the displayed text revision matches the live field revision. When the
 /// displayed text revision is stale, rejects the stale coordinate hit and preserves
 /// the live selection rather than mixing confirmed geometry with unconfirmed glyphs.
+/// Supports single-click placement, double-click word selection, triple-click logical-line
+/// selection, and arms pointer-drag selection in `w.eph.field_select`.
 @budget(max_heap_allocs: 0)
-fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, keep: Option<ui.doc.Selection>) -> bool {
+fn place_field_hit<Msg>(mut w: ui.Scene<Msg>, id: ui.Id, x: f32, y: f32, keep: Option<ui.doc.Selection>) -> bool {
+    w.eph.field_select.active = false
     let .Some(f) = current_field(w, id) else { return false }
-    if !(f.kind is .SingleLine) || f.read_only { return false }
+    if !field_is_selectable_scene(f) { return false }
     let owner = field_owner(w, id)
-    let acquiring = match w.eph.declared_selection {
-        .Some(d) => d.owner != owner
-        .None => true
+    if field_is_readonly_selectable(f) {
+        w.eph.declared_selection = .None
+    } else {
+        let acquiring = match w.eph.declared_selection {
+            .Some(d) => d.owner != owner
+            .None => true
+        }
+        if acquiring { ack_declared_selection(mut w, owner, f) }
     }
-    if acquiring { ack_declared_selection(mut w, owner, f) }
     w.eph.focus_owner = .Some(owner)
     w.eph.deferred_selection = .None
     let canceled = if w.eph.preedit is .Some(p) && p.field == id { w.eph.cancel_preedit() } else { false }
     let fallback = keep ?? f.selection
     let .Some(route) = w.pointer_field_route(id) else { return sync_field_eph(mut w, id, fallback) || canceled }
-    if !(route.kind is .SingleLine) { return canceled }
+    if !(route.kind is .SingleLine) && !field_is_readonly_selectable(f) { return canceled }
     let .Some(df) = w.pointer_displayed_field(route.target) else { return sync_field_eph(mut w, id, fallback) || canceled }
     if route.text_rev != f.text_rev {
         return sync_field_eph(mut w, id, fallback) || canceled
     }
-    let tr = df.text_rect
-    let base_x = (x - tr.x) - df.slide_dx
-    let rstops: [ui.authority.GlyphStop] = if w.routing.pointer_frozen { w.routing.pointer_routes.stops.view_of() } else { w.latch.routes().stops.view_of() }
-    if field_stops_valid(rstops, route.first_stop, route.stop_count) {
-        let line_w = if df.value_len == 0u32 { 0.0 } else { field_stops_width(rstops, route.first_stop, route.stop_count) }
-        let local = base_x - field_align_offset(df.align, tr.w, line_w, df.wide_field)
-        let off = if df.value_len == 0u32 { 0u32 } else { field_hit_stops(rstops, route.first_stop, route.stop_count, local) }
-        return sync_field_eph(mut w, id, ui.doc.Selection { anchor: off.to_u64(), caret: off.to_u64() }) || canceled
-    }
     let .Some(span) = current_span(w, id) else { return sync_field_eph(mut w, id, fallback) || canceled }
-    if span.1 != df.value_len { return sync_field_eph(mut w, id, fallback) || canceled }
+    let rstops: [ui.authority.GlyphStop] = if w.routing.pointer_frozen { w.routing.pointer_routes.stops.view_of() } else { w.latch.routes().stops.view_of() }
+    let has_stops = route.kind is .SingleLine && field_stops_valid(rstops, route.first_stop, route.stop_count)
+    if !has_stops && span.1 != df.value_len { return sync_field_eph(mut w, id, fallback) || canceled }
     let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
-    let total = if span.1 == 0u32 { 0.0 } else { df.line_w }
-    let local = base_x - field_align_offset(df.align, tr.w, total, df.wide_field)
-    let off = field_hit_clusters(bytes, span, local, total)
-    sync_field_eph(mut w, id, ui.doc.Selection { anchor: off.to_u64(), caret: off.to_u64() }) || canceled
+    let off = field_hit_offset(bytes, span, route, df, rstops, x, y)
+    let p = w.eph.field_select
+    let dx = x - p.last_x
+    let dy = y - p.last_y
+    let repeated = p.clicks > 0u32 && p.last_field == id
+        && w.now_ns > p.last_ns && (w.now_ns - p.last_ns) <= FIELD_DOUBLE_CLICK_NS
+        && std.f32.is_finite(dx) && std.f32.is_finite(dy)
+        && (dx * dx + dy * dy) <= FIELD_DOUBLE_CLICK_RADIUS_SQ
+    let clicks: u32 = if repeated { (p.clicks % 3u32) + 1u32 } else { 1u32 }
+    let avail = field_span_avail(bytes, span.0, span.1).to_u64()
+    let (anchor, head): (u32, u32) = if clicks == 3u32 {
+        field_logical_line_bounds(bytes, span.0, span.1, off)
+    } else if clicks == 2u32 {
+        let (lo, hi) = ui.edit_run(bytes, span.0.to_u64(), avail, off.to_u64())
+        (field_u64_to_u32(lo), field_u64_to_u32(hi))
+    } else {
+        (off, off)
+    }
+    w.eph.field_select = FieldSelectDrag {
+        active: true
+        field: id
+        clicks
+        origin_anchor: anchor
+        origin_head: head
+        last_field: id
+        last_x: x
+        last_y: y
+        last_ns: w.now_ns
+    }
+    sync_field_eph(mut w, id, ui.doc.Selection { anchor: anchor.to_u64(), caret: head.to_u64() }) || canceled
+}
+
+/// Extends an active primary-pointer selection drag in a scene-owned field (char, word, or line
+/// granularity depending on the press click count).
+@budget(max_heap_allocs: 0)
+fn drag_field_hit<Msg>(mut w: ui.Scene<Msg>, x: f32, y: f32) -> bool {
+    let p = w.eph.field_select
+    if !p.active || p.field.is_none() || !std.f32.is_finite(x) || !std.f32.is_finite(y) { return false }
+    let id = p.field
+    let .Some(f) = current_field(w, id) else { return false }
+    if !field_is_selectable_scene(f) { return false }
+    let .Some(route) = w.pointer_field_route(id) else { return false }
+    if !(route.kind is .SingleLine) && !field_is_readonly_selectable(f) { return false }
+    let .Some(df) = w.pointer_displayed_field(route.target) else { return false }
+    if route.text_rev != f.text_rev { return false }
+    let .Some(span) = current_span(w, id) else { return false }
+    let rstops: [ui.authority.GlyphStop] = if w.routing.pointer_frozen { w.routing.pointer_routes.stops.view_of() } else { w.latch.routes().stops.view_of() }
+    let has_stops = route.kind is .SingleLine && field_stops_valid(rstops, route.first_stop, route.stop_count)
+    if !has_stops && span.1 != df.value_len { return false }
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    let avail = field_span_avail(bytes, span.0, span.1).to_u64()
+    let off = field_hit_offset(bytes, span, route, df, rstops, x, y)
+    let orig_lo = if p.origin_anchor <= p.origin_head { p.origin_anchor } else { p.origin_head }
+    let orig_hi = if p.origin_anchor <= p.origin_head { p.origin_head } else { p.origin_anchor }
+    let (anchor, head): (u32, u32) = if p.clicks == 3u32 {
+        let (l_lo, l_hi) = field_logical_line_bounds(bytes, span.0, span.1, off)
+        if l_lo < orig_lo { (orig_hi, l_lo) }
+        else if l_hi > orig_hi { (orig_lo, l_hi) }
+        else { (p.origin_anchor, p.origin_head) }
+    } else if p.clicks == 2u32 {
+        if off < orig_lo {
+            let (w_lo, _) = ui.edit_run(bytes, span.0.to_u64(), avail, off.to_u64())
+            (orig_hi, field_u64_to_u32(w_lo))
+        } else if off > orig_hi {
+            let base = span.0.to_u64()
+            let prev = ui.prev_utf8_cluster(bytes, base, base + off.to_u64()) - base
+            let (_, w_hi) = ui.edit_run(bytes, base, avail, prev)
+            (orig_lo, field_u64_to_u32(w_hi))
+        } else {
+            (p.origin_anchor, p.origin_head)
+        }
+    } else {
+        (p.origin_anchor, off)
+    }
+    sync_field_eph(mut w, id, ui.doc.Selection { anchor: anchor.to_u64(), caret: head.to_u64() })
 }
 
 @budget(max_heap_allocs: 0)
@@ -1128,7 +1714,13 @@ fn step_caret_key<Msg>(mut w: ui.Scene<Msg>, unit: ui.CaretUnit, go_right: bool,
     let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
     let avail = field_span_avail(bytes, span.0, span.1)
     let caret = field_clamp_u32(value.at, avail)
-    let next = ui.edit_step(bytes, span.0.to_u64(), avail.to_u64(), caret.to_u64(), go_right, unit).to_u32()
+    let is_ml = current_field(w, value.field) is .Some(cf) && cf.kind is .MultiLine
+    let next: u32 = if is_ml && unit is .Line {
+        let (l_lo, l_hi) = field_logical_line_bounds(bytes, span.0, span.1, caret)
+        if go_right { l_hi } else { l_lo }
+    } else {
+        ui.edit_step(bytes, span.0.to_u64(), avail.to_u64(), caret.to_u64(), go_right, unit).to_u32()
+    }
     if shift {
         let anchor: u32 = match w.eph.selection {
             .Some(sel) => if sel.field == value.field { field_clamp_u32(sel.anchor, avail) } else { caret }
@@ -1142,6 +1734,66 @@ fn step_caret_key<Msg>(mut w: ui.Scene<Msg>, unit: ui.CaretUnit, go_right: bool,
             .None => next
         }
         if w.eph.caret_to(value.field, target) { .Paint } else { .Idle }
+    }
+}
+
+/// Moves the focused multiline selectable field's caret one visual line up or down, preserving
+/// horizontal position and extending the selection when `shift` is true.
+@budget(max_heap_allocs: 0)
+fn step_caret_vertical<Msg>(mut w: ui.Scene<Msg>, go_down: bool, shift: bool) -> ui.engine.FrameKind {
+    let .Some(value) = w.eph.caret else { return .Idle }
+    let stale = w.pending is .Rebuild { cause } && !(cause is .Motion)
+    if (w.latch.routes().stamp.rev != w.routing.revision || stale) && !w.staged { return .Idle }
+    let .Some(route) = w.field_route(value.field) else { return .Idle }
+    let .Some(df) = field_in_list(w.routing.displayed.fields, route.target) else { return .Idle }
+    let .Some(span) = current_span(w, value.field) else { return .Idle }
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    let avail = field_span_avail(bytes, span.0, span.1)
+    let caret = field_clamp_u32(value.at, avail)
+    let cur = visual_wrap_new(span.0.to_u64(), avail.to_u64(), df.text_rect.w, df.char_adv)
+    let cur_row: u64 = 0u64
+    let cur_col_x: f32 = 0.0
+    let total_rows: u64 = 0u64
+    let found = false
+    while cur.next(bytes) is .Some(line) {
+        if !found && (caret <= line.hi || caret < line.next_lo) {
+            cur_row = total_rows
+            let rel = if caret > line.lo { caret - line.lo } else { 0u32 }
+            let seg = if line.hi > line.lo { line.hi - line.lo } else { 0u32 }
+            cur_col_x = if seg == 0u32 { 0.0 } else { field_cluster_x(bytes, span.0 + line.lo, seg, rel, line.width, 0.0) }
+            found = true
+        }
+        total_rows += 1u64
+    }
+    if total_rows == 0u64 { return .Idle }
+    let next: u32 = if !go_down && cur_row == 0u64 {
+        0u32
+    } else if go_down && cur_row + 1u64 >= total_rows {
+        avail
+    } else {
+        let target_row = if go_down { cur_row + 1u64 } else { cur_row - 1u64 }
+        let cur2 = visual_wrap_new(span.0.to_u64(), avail.to_u64(), df.text_rect.w, df.char_adv)
+        let r: u64 = 0u64
+        let dest = caret
+        while cur2.next(bytes) is .Some(line) {
+            if r == target_row {
+                let seg = if line.hi > line.lo { line.hi - line.lo } else { 0u32 }
+                dest = if seg == 0u32 { line.lo } else { line.lo + field_hit_clusters(bytes, (span.0 + line.lo, seg), cur_col_x, line.width) }
+                break
+            }
+            r += 1u64
+        }
+        dest
+    }
+    if shift {
+        let anchor: u32 = match w.eph.selection {
+            .Some(sel) => if sel.field == value.field { field_clamp_u32(sel.anchor, avail) } else { caret }
+            .None => caret
+        }
+        let moved = if next == anchor { w.eph.caret_to(value.field, next) } else { w.eph.select(value.field, anchor, next) }
+        if moved { .Paint } else { .Idle }
+    } else {
+        if w.eph.caret_to(value.field, next) { .Paint } else { .Idle }
     }
 }
 

@@ -1,0 +1,422 @@
+// Regression tests for read-only multiline selectable text (`View.selectable_text`,
+// `View.selectable_text_box`, and `TextField { read_only: true, selectable: true }`):
+// pointer drag across hard newlines and soft-wrapped lines, per-line selection highlight quads
+// without caret quads or IME activation, double/triple-click selection, Shift+Arrow / Shift+Up/Down,
+// Cmd/Ctrl+A + Cmd/Ctrl+C, strict read-only non-mutation invariant, UTF-8/emoji safety,
+// streaming append preservation, empty/blank-line edge cases, host clipboard sync,
+// and zero-alloc warm frames.
+namespace ui.selectable_text_tests
+
+priv enum Msg {
+    Btn
+    Edit { change: ui.FieldChange }
+}
+
+priv fn on_edit(move change: ui.FieldChange) -> Msg { .Edit { change: move change } }
+
+priv struct ChatApp {
+    body: str = "Hello world\nSecond line\nThird line"
+    box_w: f32 = 260.0
+    box_h: f32 = 200.0
+    fixed_msg_w: f32 = 0.0
+    align: ui.TextAlign = .Left
+    ro_sel: ui.TextField = ui.TextField { value: "token-1234", read_only: true, selectable: true }
+    ro_locked: ui.TextField = ui.TextField { value: "locked", read_only: true }
+    msgs: u64 = 0u64
+}
+
+priv fn chat_draw(s: ChatApp, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        text_align: .Some(s.align)
+        pad: ui.Insets.zero()
+    })
+    v.col("root", ui.Box { w: .Fixed(s.box_w), h: .Fixed(s.box_h), gap: 6.0 }) { mut v =>
+        if s.fixed_msg_w > 0.0 {
+            v.selectable_text_box("msg", s.body, .Fixed(s.fixed_msg_w), .Hug, st)
+        } else {
+            v.selectable_text("msg", s.body, st)
+        }
+        v.text_field("ro_sel", "Token", s.ro_sel, ui.FieldSpec { w: .Fixed(180.0), h: .Fixed(30.0) }, on_edit)
+        v.text_field("ro_locked", "Locked", s.ro_locked, ui.FieldSpec { w: .Fixed(180.0), h: .Fixed(30.0) }, on_edit)
+        v.button("btn", "OK", Msg.Btn)
+    }
+}
+
+priv fn chat_on(mut s: ChatApp, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.msgs += 1u64
+    match move msg {
+        .Btn => ()
+        .Edit { change } => {
+            let _ = s.ro_sel.apply_change(change)
+        }
+    }
+    cmds
+}
+
+priv fn msg_id() -> ui.Id { ui.key("root").child("msg") }
+priv fn ro_sel_id() -> ui.Id { ui.key("root").child("ro_sel") }
+priv fn ro_locked_id() -> ui.Id { ui.key("root").child("ro_locked") }
+
+priv fn cmd_key(ch: u32) -> ui.Input {
+    ui.Input.Key { key: ui.KeyIn.Char { ch }, mods: ui.Mods { cmd: true } }
+}
+
+priv fn node_rect(w: ui.Scene<Msg>, id: ui.Id) -> ui.Rect {
+    let ix = w.slab.shown.find(id) ?? 0u64
+    w.slab.shown.presented[ix]
+}
+
+priv fn count_field_mark_quads(fb: ui.engine.FrameBuffers) -> u64 {
+    let n: u64 = 0u64
+    for q in fb.quads {
+        if (q.flags & ui.engine.QUAD_FIELD_MARK) != 0u32 { n += 1u64 }
+    }
+    n
+}
+
+priv fn assert_no_caret_paints(w: ui.Scene<Msg>) {
+    for p in w.slab.shown.field_paints {
+        assert !p.caret_ink
+    }
+}
+
+test "pointer drag across multiple hard-newline lines emits per-line highlight quads, no caret, no IME, and copies exact multiline substring" {
+    let app = ChatApp {}
+    let w = ui.Scene.open<Msg>(64u64, 300.0, 220.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+
+    let id = msg_id()
+    let r = node_rect(w, id)
+    // OutlineText: advance = 7.0, line = 16.0.
+    // Line 0: "Hello world" (bytes 0..11, \n at 11)
+    // Line 1: "Second line" (bytes 12..23, \n at 23)
+    // Line 2: "Third line"  (bytes 24..34)
+    // Drag from after "He" (col 2, x = r.x + 14) on line 0 to after "Thi" (col 3, x = r.x + 21) on line 2.
+    w.input_with(mut app, .Down { x: r.x + 14.0, y: r.y + 8.0 }, chat_draw, chat_on)
+    w.input_with(mut app, .Move { x: r.x + 21.0, y: r.y + 40.0 }, chat_draw, chat_on)
+    w.input_with(mut app, .Up { x: r.x + 21.0, y: r.y + 40.0 }, chat_draw, chat_on)
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+
+    assert w.eph.focus == id
+    assert w.eph.selection == .Some(ui.engine.Selection { field: id, anchor: 2u32, head: 27u32 })
+    // Three distinct per-line highlight quads, zero caret quads, IME stays inactive.
+    assert w.slab.shown.field_paints.len() == 3u64
+    assert_no_caret_paints(w)
+    assert count_field_mark_quads(sh.core.fb) == 3u64
+    assert sh.core.ime_cursor.active == 0u32
+
+    let y0 = w.slab.shown.field_paints[0u64].mark.at.y
+    let y1 = w.slab.shown.field_paints[1u64].mark.at.y
+    let y2 = w.slab.shown.field_paints[2u64].mark.at.y
+    assert y0 < y1 && y1 < y2
+    assert std.f32.abs((y1 - y0) - 16.0) < 0.01
+    assert std.f32.abs((y2 - y1) - 16.0) < 0.01
+    // Line 0 starts at x = 14.0 ("He"), line 1 starts at x = 0.0, line 2 ends at w = 21.0 ("Thi").
+    assert std.f32.abs(w.slab.shown.field_paints[0u64].mark.at.x - 14.0) < 0.01
+    assert std.f32.abs(w.slab.shown.field_paints[1u64].mark.at.x - 0.0) < 0.01
+    assert std.f32.abs(w.slab.shown.field_paints[2u64].mark.at.w - 21.0) < 0.01
+
+    // Cmd/Ctrl+C copies the exact multiline substring.
+    w.input_with(mut app, cmd_key('c'), chat_draw, chat_on)
+    assert w.key_handled
+    assert w.clipboard == "llo world\nSecond line\nThi"
+    assert app.msgs == 0u64
+
+    // Reverse drag (bottom line up to top line) selects and copies the identical substring.
+    w.input_with(mut app, .Tick { now_ns: 1_000_000_000u64 }, chat_draw, chat_on)
+    w.input_with(mut app, .Down { x: r.x + 21.0, y: r.y + 40.0 }, chat_draw, chat_on)
+    w.input_with(mut app, .Move { x: r.x + 14.0, y: r.y + 8.0 }, chat_draw, chat_on)
+    w.input_with(mut app, .Up { x: r.x + 14.0, y: r.y + 8.0 }, chat_draw, chat_on)
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+    assert w.eph.selection == .Some(ui.engine.Selection { field: id, anchor: 27u32, head: 2u32 })
+    assert w.slab.shown.field_paints.len() == 3u64
+    assert_no_caret_paints(w)
+    w.clipboard = ""
+    w.input_with(mut app, cmd_key('c'), chat_draw, chat_on)
+    assert w.clipboard == "llo world\nSecond line\nThi"
+}
+
+test "soft-wrapped View.selectable_text_box without newlines drags across wrapped lines with per-line highlight quads" {
+    // Fixed width 110 pt / 7 pt advance = 15 scalars/line:
+    // Line 0: "alpha bravo" (11)
+    // Line 1: "charlie delta" (13)
+    // Line 2: "echo foxtrot" (12)
+    let app = ChatApp { body: "alpha bravo charlie delta echo foxtrot", fixed_msg_w: 110.0 }
+    let w = ui.Scene.open<Msg>(64u64, 240.0, 220.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+
+    let id = msg_id()
+    let r = node_rect(w, id)
+    assert std.f32.abs(r.w - 110.0) < 0.01
+    assert r.h >= 48.0
+
+    // Drag from "bravo" on line 0 (col 6 -> x = 42) to "echo" end on line 2 (col 4 -> x = 28).
+    w.input_with(mut app, .Down { x: r.x + 42.0, y: r.y + 8.0 }, chat_draw, chat_on)
+    w.input_with(mut app, .Move { x: r.x + 28.0, y: r.y + 40.0 }, chat_draw, chat_on)
+    w.input_with(mut app, .Up { x: r.x + 28.0, y: r.y + 40.0 }, chat_draw, chat_on)
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+
+    assert w.slab.shown.field_paints.len() == 3u64
+    assert_no_caret_paints(w)
+    assert sh.core.ime_cursor.active == 0u32
+    w.input_with(mut app, cmd_key('c'), chat_draw, chat_on)
+    assert w.clipboard == "bravo charlie delta echo"
+}
+
+test "double-click word, double-click word drag, triple-click logical line, and Escape collapse" {
+    let app = ChatApp {}
+    let w = ui.Scene.open<Msg>(64u64, 300.0, 220.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+
+    let id = msg_id()
+    let r = node_rect(w, id)
+    // Click 1 on "Second" (line 1, col 2 -> x = r.x + 14, y = r.y + 24).
+    w.input_with(mut app, .Tick { now_ns: 10_000_000u64 }, chat_draw, chat_on)
+    w.input_with(mut app, .Down { x: r.x + 14.0, y: r.y + 24.0 }, chat_draw, chat_on)
+    w.input_with(mut app, .Up { x: r.x + 14.0, y: r.y + 24.0 }, chat_draw, chat_on)
+
+    // Click 2 within 450 ms -> selects word "Second".
+    w.input_with(mut app, .Tick { now_ns: 150_000_000u64 }, chat_draw, chat_on)
+    w.input_with(mut app, .Down { x: r.x + 14.0, y: r.y + 24.0 }, chat_draw, chat_on)
+    w.input_with(mut app, .Up { x: r.x + 14.0, y: r.y + 24.0 }, chat_draw, chat_on)
+    w.input_with(mut app, cmd_key('c'), chat_draw, chat_on)
+    assert w.clipboard == "Second"
+
+    // Click 3 within 450 ms -> selects full logical line 1 ("Second line").
+    w.input_with(mut app, .Tick { now_ns: 300_000_000u64 }, chat_draw, chat_on)
+    w.input_with(mut app, .Down { x: r.x + 14.0, y: r.y + 24.0 }, chat_draw, chat_on)
+    w.input_with(mut app, .Up { x: r.x + 14.0, y: r.y + 24.0 }, chat_draw, chat_on)
+    w.input_with(mut app, cmd_key('c'), chat_draw, chat_on)
+    assert w.clipboard == "Second line"
+
+    // Double-click + drag onto "line" extends by word to "Second line".
+    w.input_with(mut app, .Tick { now_ns: 2_000_000_000u64 }, chat_draw, chat_on)
+    w.input_with(mut app, .Down { x: r.x + 14.0, y: r.y + 24.0 }, chat_draw, chat_on)
+    w.input_with(mut app, .Up { x: r.x + 14.0, y: r.y + 24.0 }, chat_draw, chat_on)
+    w.input_with(mut app, .Tick { now_ns: 2_100_000_000u64 }, chat_draw, chat_on)
+    w.input_with(mut app, .Down { x: r.x + 14.0, y: r.y + 24.0 }, chat_draw, chat_on)
+    w.input_with(mut app, .Move { x: r.x + 63.0, y: r.y + 24.0 }, chat_draw, chat_on)
+    w.input_with(mut app, .Up { x: r.x + 63.0, y: r.y + 24.0 }, chat_draw, chat_on)
+    w.clipboard = ""
+    w.input_with(mut app, cmd_key('c'), chat_draw, chat_on)
+    assert w.clipboard == "Second line"
+
+    // Escape collapses selection and clears all highlight quads (still zero caret quads).
+    w.input_with(mut app, .Key { key: .Escape }, chat_draw, chat_on)
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+    assert w.eph.selection is .None
+    assert w.slab.shown.field_paints.len() == 0u64
+    assert sh.core.ime_cursor.active == 0u32
+}
+
+test "Cmd/Ctrl+A selects all lines and Home/End/Shift+Arrow/Shift+Up/Down navigate across lines" {
+    let app = ChatApp {}
+    let w = ui.Scene.open<Msg>(64u64, 300.0, 220.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+
+    let id = msg_id()
+    w.input_with(mut app, .Focus { id }, chat_draw, chat_on)
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+    // Focused read-only selectable text with empty selection paints zero quads and keeps IME off.
+    assert w.slab.shown.field_paints.len() == 0u64
+    assert sh.core.ime_cursor.active == 0u32
+
+    // Cmd/Ctrl+A selects all across all 3 lines.
+    w.input_with(mut app, cmd_key('a'), chat_draw, chat_on)
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+    assert w.slab.shown.field_paints.len() == 3u64
+    assert_no_caret_paints(w)
+    assert sh.core.ime_cursor.active == 0u32
+    w.input_with(mut app, cmd_key('c'), chat_draw, chat_on)
+    assert w.clipboard == "Hello world\nSecond line\nThird line"
+
+    // Escape collapses to end of line 2 (byte 34); Home jumps to start of logical line 2 (byte 24).
+    w.input_with(mut app, .Key { key: .Escape }, chat_draw, chat_on)
+    w.input_with(mut app, .Key { key: .Home }, chat_draw, chat_on)
+    assert w.eph.caret == .Some(ui.engine.Caret { field: id, at: 24u32 })
+
+    // Up twice reaches line 0 byte 0; Shift+Right x3 ("Hel"), then Shift+Down onto line 1 col 3 ("Sec").
+    w.input_with(mut app, .Key { key: .Up }, chat_draw, chat_on)
+    w.input_with(mut app, .Key { key: .Up }, chat_draw, chat_on)
+    assert w.eph.caret == .Some(ui.engine.Caret { field: id, at: 0u32 })
+    let shift = ui.Mods { shift: true }
+    for _ in 0u64..3u64 {
+        w.input_with(mut app, .Key { key: .Right, mods: shift }, chat_draw, chat_on)
+    }
+    w.input_with(mut app, .Key { key: .Down, mods: shift }, chat_draw, chat_on)
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+    assert w.slab.shown.field_paints.len() == 2u64
+    assert_no_caret_paints(w)
+    w.clipboard = ""
+    w.input_with(mut app, cmd_key('c'), chat_draw, chat_on)
+    assert w.clipboard == "Hello world\nSec"
+
+    // Shift+Up returns back to line 0 col 3 ("Hel").
+    w.input_with(mut app, .Key { key: .Up, mods: shift }, chat_draw, chat_on)
+    w.clipboard = ""
+    w.input_with(mut app, cmd_key('c'), chat_draw, chat_on)
+    assert w.clipboard == "Hel"
+}
+
+test "strict read-only invariant: typing, Backspace, Delete, Cut, Paste, Enter, Undo, Preedit, and Commit never mutate text or activate IME" {
+    let app = ChatApp {}
+    let w = ui.Scene.open<Msg>(64u64, 300.0, 220.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+
+    let id = msg_id()
+    w.input_with(mut app, .Focus { id }, chat_draw, chat_on)
+    w.input_with(mut app, cmd_key('a'), chat_draw, chat_on)
+    w.clipboard = "KEEP-CLIP"
+
+    w.input_with(mut app, .Key { key: .Char { ch: 'Z' } }, chat_draw, chat_on)
+    w.input_with(mut app, .Key { key: .Space }, chat_draw, chat_on)
+    w.input_with(mut app, .Key { key: .Enter }, chat_draw, chat_on)
+    w.input_with(mut app, .Key { key: .Backspace }, chat_draw, chat_on)
+    w.input_with(mut app, .Key { key: .Delete }, chat_draw, chat_on)
+    w.input_with(mut app, cmd_key('x'), chat_draw, chat_on)
+    w.input_with(mut app, cmd_key('v'), chat_draw, chat_on)
+    w.input_with(mut app, cmd_key('z'), chat_draw, chat_on)
+    w.input_with(mut app, .Preedit { text: "仮", cursor_start: 3u32, cursor_end: 3u32 }, chat_draw, chat_on)
+    w.input_with(mut app, .Commit { text: "injected", composed: true }, chat_draw, chat_on)
+
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+    assert w.eph.preedit is .None
+    assert sh.core.ime_cursor.active == 0u32
+    assert app.msgs == 0u64
+    // Cut must NOT overwrite the clipboard on read-only selectable text.
+    assert w.clipboard == "KEEP-CLIP"
+    // Selection and full text remain 100% intact.
+    w.input_with(mut app, cmd_key('c'), chat_draw, chat_on)
+    assert w.clipboard == "Hello world\nSecond line\nThird line"
+    // Accessibility exposes READ_ONLY without DISABLED.
+    let .Some(an) = w.a11y.node(id) else { assert false; return }
+    assert (an.flags & ui.READ_ONLY) == ui.READ_ONLY
+    assert (an.flags & ui.DISABLED) == 0u8
+}
+
+test "UTF-8 emoji multiline copy, blank lines, empty text, and streaming text append keep selection valid" {
+    let app = ChatApp { body: "Ciao 🌍!\nSeconda riga 🚀" }
+    let w = ui.Scene.open<Msg>(64u64, 300.0, 220.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+
+    let id = msg_id()
+    let r = node_rect(w, id)
+    // Line 0: "Ciao 🌍!" (7 scalars: C,i,a,o,' ',🌍,!). Col 5 -> 🌍 (byte 5).
+    // Line 1: "Seconda riga 🚀" (14 scalars). Col 14 -> after 🚀.
+    w.input_with(mut app, .Down { x: r.x + 35.0, y: r.y + 8.0 }, chat_draw, chat_on)
+    w.input_with(mut app, .Move { x: r.x + 120.0, y: r.y + 24.0 }, chat_draw, chat_on)
+    w.input_with(mut app, .Up { x: r.x + 120.0, y: r.y + 24.0 }, chat_draw, chat_on)
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+    w.input_with(mut app, cmd_key('c'), chat_draw, chat_on)
+    assert w.clipboard == "🌍!\nSeconda riga 🚀"
+
+    // Streaming append: user's selection stays preserved without jumping to 0.
+    app.body = "Ciao 🌍!\nSeconda riga 🚀 + more"
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+    assert w.eph.selection is .Some(_)
+    w.clipboard = ""
+    w.input_with(mut app, cmd_key('c'), chat_draw, chat_on)
+    assert w.clipboard == "🌍!\nSeconda riga 🚀"
+
+    // Blank middle line emits a visible highlight quad too ("first\n\nlast" -> 3 quads).
+    app.body = "first\n\nlast"
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+    w.input_with(mut app, cmd_key('a'), chat_draw, chat_on)
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+    assert w.slab.shown.field_paints.len() == 3u64
+    assert_no_caret_paints(w)
+    w.input_with(mut app, cmd_key('c'), chat_draw, chat_on)
+    assert w.clipboard == "first\n\nlast"
+
+    // Empty selectable text handles Cmd+A and Cmd+C safely with zero quads.
+    app.body = ""
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+    w.clipboard = "UNCHANGED"
+    w.input_with(mut app, cmd_key('a'), chat_draw, chat_on)
+    w.input_with(mut app, cmd_key('c'), chat_draw, chat_on)
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+    assert w.slab.shown.field_paints.len() == 0u64
+    assert w.clipboard == "UNCHANGED"
+}
+
+test "read-only selectable single-line TextField selects and copies without caret or IME while plain read_only TextField remains non-selectable" {
+    let app = ChatApp {}
+    let w = ui.Scene.open<Msg>(64u64, 300.0, 220.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+
+    // 1. Selectable read-only TextField supports Focus, Cmd+A, Cmd+C, emits highlight quad, no caret, no IME, no mutation.
+    let sid = ro_sel_id()
+    w.input_with(mut app, .Focus { id: sid }, chat_draw, chat_on)
+    w.input_with(mut app, cmd_key('a'), chat_draw, chat_on)
+    let _ = w.step_with(app, mut sh, text, chat_draw)
+    assert w.slab.shown.field_paints.len() == 1u64
+    assert_no_caret_paints(w)
+    assert sh.core.ime_cursor.active == 0u32
+    w.input_with(mut app, cmd_key('c'), chat_draw, chat_on)
+    assert w.clipboard == "token-1234"
+    // Typing / Backspace / Cut / Paste do not mutate `app.ro_sel.value`.
+    w.input_with(mut app, .Key { key: .Char { ch: 'x' } }, chat_draw, chat_on)
+    w.input_with(mut app, .Key { key: .Backspace }, chat_draw, chat_on)
+    w.input_with(mut app, cmd_key('x'), chat_draw, chat_on)
+    w.input_with(mut app, cmd_key('v'), chat_draw, chat_on)
+    assert app.ro_sel.value == "token-1234"
+    assert app.msgs == 0u64
+
+    // 2. Plain non-selectable read-only TextField keeps existing behavior (no field route, no selection).
+    let lid = ro_locked_id()
+    w.input_with(mut app, .Focus { id: lid }, chat_draw, chat_on)
+    assert w.eph.caret is .None && w.eph.selection is .None && w.field_route(lid) is .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_selectable_drag_loop(mut w: ui.Scene<Msg>, mut app: ChatApp, mut sh: ui.FakeShell, r: ui.Rect) {
+    for step in 0u64..10u64 {
+        let dx = 14.0 + step.to_f32() * 7.0
+        w.input_with(mut app, .Move { x: r.x + dx, y: r.y + 40.0 }, chat_draw, chat_on)
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, chat_draw)
+    }
+}
+
+test "warm multiline drag selection and paint stay inside a zero-allocation budget" {
+    let app = ChatApp {}
+    let w = ui.Scene.open<Msg>(64u64, 300.0, 220.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, chat_draw)
+
+    let r = node_rect(w, msg_id())
+    // Prime selection once (reserves rotating Shown.field_paints buffers).
+    w.input_with(mut app, .Down { x: r.x + 14.0, y: r.y + 8.0 }, chat_draw, chat_on)
+    w.input_with(mut app, .Move { x: r.x + 21.0, y: r.y + 40.0 }, chat_draw, chat_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, chat_draw)
+    w.input_with(mut app, .Move { x: r.x + 28.0, y: r.y + 40.0 }, chat_draw, chat_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, chat_draw)
+
+    warm_selectable_drag_loop(mut w, mut app, mut sh, r)
+    assert w.slab.shown.field_paints.len() == 3u64
+    assert_no_caret_paints(w)
+}
