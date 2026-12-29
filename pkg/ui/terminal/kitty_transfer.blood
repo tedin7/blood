@@ -2,10 +2,10 @@
 /// (`namespace ui.terminal`).
 ///
 /// Only wired from `PaneState.feed_local`; `PaneState.feed` stays pure and rejects non-direct
-/// media in `vt`. Linux and macOS resolve regular files via `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY`,
+/// media in `vt`. Linux, Android, and macOS resolve regular files via `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY`,
 /// traverse `t=t` paths under allowlisted temp roots with descriptor-relative `openat`/`unlinkat`
 /// (rejecting symlinks and non-regular files before unlinking), and read/unlink `t=s` objects via
-/// the bounded opaque-token `KittyTransferSys` FFI (`kitty_transfer.c`). Windows and Wasm return
+/// the bounded opaque-token `KittyTransferSys` FFI (`kitty_transfer.c`). Android supports `t=f`/`t=t` and returns `vt.KittyTransferError.Unsupported` for `t=s` (Bionic omits `shm_open`); Windows and Wasm return
 /// `vt.KittyTransferError.Unsupported`.
 namespace ui.terminal
 

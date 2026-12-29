@@ -1,7 +1,13 @@
-/* POSIX PTY helper for `pkg/pty` (Linux and macOS).
+/* POSIX PTY helper for `pkg/pty` (Linux, Android, and macOS).
  * Keeps post-fork child setup strictly async-signal-safe (zero heap allocation,
  * direct `execve` PATH walk, CLOEXEC error pipe) and reads platform `TIOCSWINSZ`
  * / `TIOCSCTTY` / `struct winsize` definitions straight from system headers. */
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+#if defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX)
+
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -201,7 +207,11 @@ static int exec_with_path(char *const *argv, char *const *envp) {
         execve(prog, argv, envp);
         return errno ? errno : ENOENT;
     }
+#ifdef __ANDROID__
+    const char *path = "/system/bin:/vendor/bin";
+#else
     const char *path = "/usr/bin:/bin";
+#endif
     for (size_t i = 0; envp[i] != NULL; ++i) {
         if (strncmp(envp[i], "PATH=", 5) == 0) {
             path = envp[i] + 5;
@@ -1005,3 +1015,70 @@ int32_t blood_pty_reap(int32_t pid_in, int32_t force, int32_t grace_ms, int32_t 
     if (w < 0) return errno ? (int32_t)errno : EIO;
     return sig_err != 0 ? (int32_t)sig_err : ETIMEDOUT;
 }
+
+#elif defined(__APPLE__)
+/* Non-macOS Apple app targets (iOS/tvOS/visionOS/watchOS) share the Darwin `@target(os: "macos")`
+ * tag in Blood but omit `<libproc.h>` and `fork()`; provide ENOSYS stubs so links resolve. */
+#include <errno.h>
+#include <stddef.h>
+#include <stdint.h>
+
+int32_t blood_pty_test_pgrp_set_probe(void) { return 0; }
+
+int32_t blood_pty_spawn(
+    const uint8_t *argv_ptr, uint64_t argv_len,
+    const uint8_t *cwd_ptr, uint64_t cwd_len,
+    const uint8_t *env_ptr, uint64_t env_len,
+    const uint8_t *unset_ptr, uint64_t unset_len,
+    int32_t clear_env,
+    uint32_t size_cells, uint32_t size_pixels,
+    int32_t *out_fd, int32_t *out_pid
+) {
+    (void)argv_ptr; (void)argv_len; (void)cwd_ptr; (void)cwd_len;
+    (void)env_ptr; (void)env_len; (void)unset_ptr; (void)unset_len;
+    (void)clear_env; (void)size_cells; (void)size_pixels;
+    if (out_fd != NULL) *out_fd = -1;
+    if (out_pid != NULL) *out_pid = -1;
+    return ENOSYS;
+}
+
+int32_t blood_pty_resize(int32_t fd, uint32_t size_cells, uint32_t size_pixels) {
+    (void)fd; (void)size_cells; (void)size_pixels;
+    return ENOSYS;
+}
+
+int32_t blood_pty_line_mode(int32_t fd) {
+    (void)fd;
+    return -1;
+}
+
+int32_t blood_pty_signal(
+    int32_t pid_in, int32_t sig_tag,
+    int32_t *out_exited, int32_t *out_kind, uint32_t *out_val
+) {
+    (void)pid_in; (void)sig_tag;
+    if (out_exited != NULL) *out_exited = 0;
+    if (out_kind != NULL) *out_kind = 0;
+    if (out_val != NULL) *out_val = 0u;
+    return ENOSYS;
+}
+
+int32_t blood_pty_try_wait(int32_t pid_in, int32_t *out_kind, uint32_t *out_val) {
+    (void)pid_in;
+    if (out_kind != NULL) *out_kind = 0;
+    if (out_val != NULL) *out_val = 0u;
+    return 0;
+}
+
+int32_t blood_pty_reap(int32_t pid_in, int32_t force, int32_t grace_ms, int32_t *out_kind, uint32_t *out_val) {
+    (void)pid_in; (void)force; (void)grace_ms;
+    if (out_kind != NULL) *out_kind = 3;
+    if (out_val != NULL) *out_val = 0u;
+    return ENOSYS;
+}
+
+#else
+/* Windows uses pure-Blood ConPTY (`win_conpty.blood`) and Wasm fails with `ENOSYS`;
+ * `@target(os: "linux", os: "macos")` omits all `blood_pty_*` references on those targets. */
+typedef int blood_pty_non_posix_stub;
+#endif

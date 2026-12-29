@@ -29,7 +29,7 @@ behind a structurally linear `Pty` handle.
   `Clear(Vec<(str, str)>)` (empty baseline).
 - `SpawnOptions { cwd = "", env = .Inherit, size = WinSize.new(24, 80), raw_win_args = .None }` —
   `SpawnOptions.new(size)`.
-- `PtySys` — `shareable extern service` backed by `pty.c` (`blood_pty_*`) on Linux/macOS and direct
+- `PtySys` — `shareable extern service` backed by `pty.c` (`blood_pty_*`) on Linux/Android/macOS and direct
   `kernel32.dll` calls on Windows.
 
 ### `Pty` lifecycle
@@ -90,7 +90,7 @@ behind a structurally linear `Pty` handle.
 
 ## Platform support
 
-- **Linux & macOS:** `pty.c` (`posix_openpt` with `O_CLOEXEC`, `grantpt`, `unlockpt`, `ptsname_r`,
+- **Linux, Android (API 28+) & macOS:** `pty.c` (linked via `common: Link`, guarded to a header-free empty stub on Windows/Wasm) (`posix_openpt` with `O_CLOEXEC`, `grantpt`, `unlockpt`, `ptsname_r`,
   `setsid`, `TIOCSCTTY`, `TIOCSWINSZ`, `FD_CLOEXEC` error pipe, session-wide signaling). Downstream
   packages opt in with `Dep { name: "pty", allow_ffi: true }` and wire `pty.PtySys` alongside
   `std.os.Libc`.

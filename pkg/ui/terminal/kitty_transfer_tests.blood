@@ -494,3 +494,30 @@ test "KittyTransferSys C boundary rejects root-only, dot-segment, relative, and 
         }
     }
 }
+
+priv fn ktt_read_pkg_file(rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let ws_path: str = std.text.concat("pkg/ui/terminal/", rel)
+    if std.sys.Fs.exists(ws_path)? {
+        std.sys.Fs.read_text(ws_path)?
+    } else {
+        std.sys.Fs.read_text(rel)?
+    }
+}
+
+test "package.blood links kitty_transfer.c via common without Android -lrt/-lpthread and guards Android shm_open" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let manifest: str = ktt_read_pkg_file("package.blood")?
+        let common_at: u64 = manifest.find("common: Link")?
+        let linux_at: u64 = manifest.find("linux: Link")?
+        assert common_at < linux_at
+        let common_sec: view str = manifest[common_at..linux_at]
+        assert common_sec.contains("c_sources: [\"kitty_transfer.c\"]")
+        assert !common_sec.contains("\"rt\"")
+        assert !common_sec.contains("\"pthread\"")
+
+        let c_src: str = ktt_read_pkg_file("kitty_transfer.c")?
+        assert c_src.contains("#if defined(__linux__) || defined(__APPLE__)")
+        assert c_src.contains("#if defined(__ANDROID__)")
+        assert c_src.contains("typedef int blood_ui_terminal_kt_non_posix_stub;")
+    }
+}

@@ -2,7 +2,7 @@
 ///
 /// `Pty` is structurally linear via its private `PtyGuard`, so every spawned handle must be
 /// consumed by `Pty.close(move p)` or `Pty.kill_and_close(move p)` while still allowing in-place
-/// `eof` and cached `ExitStatus` updates. Linux and macOS use `pty.c` plus `std.os.Libc`; Windows
+/// `eof` and cached `ExitStatus` updates. Linux, Android, and macOS use `pty.c` plus `std.os.Libc`; Windows
 /// uses the pure-Blood ConPTY backend in `win_conpty.blood` over `kernel32`; Wasm fails cleanly
 /// with `std.os.ENOSYS`.
 namespace pty
@@ -178,7 +178,7 @@ pub fn SpawnOptions.new(size: WinSize) -> SpawnOptions {
     SpawnOptions { cwd: "", env: .Inherit, size }
 }
 
-/// Foreign operations backing `Pty`: `pty.c` on Linux/macOS and `kernel32.dll` ConPTY on Windows.
+/// Foreign operations backing `Pty`: `pty.c` on Linux/Android/macOS and `kernel32.dll` ConPTY on Windows.
 /// Wire `PtySys` (alongside `std.os.Libc` for I/O and closing) at the program root or test.
 /// Marked `shareable` so `Pty.close`, `Pty.kill_and_close`, I/O, control, and `EnvPolicy.Clear`
 /// spawns can run on `PoolTasks` worker threads: `pty.c` holds no mutable globals, uses
