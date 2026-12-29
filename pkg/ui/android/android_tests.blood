@@ -3753,3 +3753,226 @@ test "Android editor encodes bg_rgb at bit 20 after top_inset and ime_follow" {
     assert std.bytes.load_u32_le(all_buf, 103u64) == (1u32 | (7500u32 << 16))
     assert std.bytes.load_u32_le(all_buf, 107u64) == 0x00112233u32
 }
+
+priv fn gesture_button_draw(_app: DummyApp, mut v: ui.View<DummyMsg>) {
+    v.button_box("tap", "Tap", .Fixed(200.0), .Fixed(48.0), v.style(ui.Style {}), .Ping)
+}
+
+test "Android gesture wire constants, Swipe codec, and direction decoding" {
+    assert ui.android.EV_LONG_PRESS == 273u32
+    assert ui.android.EV_SWIPE == 274u32
+    assert ui.android.EV_LONG_PRESS != ui.android.EV_EDITOR_TAP
+    assert ui.android.EV_LONG_PRESS != ui.android.EV_DISPLAY_RATE
+    assert ui.android.EV_SWIPE != ui.android.EV_EDITOR_TAP
+    assert ui.android.EV_SWIPE != ui.android.EV_DISPLAY_RATE
+
+    let data: Vec<u8> = [
+        0x80u8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0x08u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0xFAu8, 0xC3u8,
+        0u8, 0u8, 0x20u8, 0x41u8,
+    ]
+    let decoded = ui.android.Swipe.decode(data.view_of())
+    let want = ui.android.Swipe { dx: -8.0, dy: 0.5, vx: -500.0, vy: 10.0 }
+    assert decoded == .Some(want)
+    assert want.dir() == .Some(.Left)
+
+    let right = ui.android.Swipe { dx: 96.25, dy: -4.5, vx: 820.0, vy: -12.5 }
+    let encoded = right.encode()
+    assert ui.android.Swipe.decode(encoded) == .Some(right)
+    assert right.dir() == .Some(.Right)
+
+    // Wrong length or non-finite velocity rejected.
+    assert ui.android.Swipe.decode([1u8, 2u8]) is .None
+    let nan_bytes: [u8; 16] = [
+        0x10u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0xC0u8, 0x7Fu8,
+        0u8, 0u8, 0u8, 0u8,
+    ]
+    assert ui.android.Swipe.decode(nan_bytes) is .None
+
+    // Zero or opposing displacement/velocity has no unambiguous SwipeDir.
+    assert (ui.android.Swipe { dx: 0.0, dy: 0.0, vx: 0.0, vy: 0.0 }).dir() is .None
+    assert (ui.android.Swipe { dx: 80.0, dy: 0.0, vx: -400.0, vy: 0.0 }).dir() is .None
+    assert (ui.android.Swipe { dx: -80.0, dy: 0.0, vx: 400.0, vy: 0.0 }).dir() is .None
+
+    let pt = ui.android.event_point(ev(ui.android.EV_LONG_PRESS, 640i32, 320i32, 1000u64))
+    assert pt.0 == 40.0 && pt.1 == 20.0
+    assert ui.android.TouchClaim.from_requests(0u32) == .None
+    assert ui.android.TouchClaim.from_requests(ui.android.REQ_DRAGGING) == .Dragging
+    assert ui.android.TouchClaim.from_requests(ui.android.REQ_CAPTURE) == .Captured
+    assert ui.android.TouchClaim.from_requests(ui.android.REQ_CAPTURE | ui.android.REQ_DRAGGING) == .Captured
+}
+
+test "Android long press fires while finger is still down and suppresses click on lift" {
+    let s = ui.android.Surface.new<DummyMsg>(32u64, .Light)
+    let app = DummyApp {}
+    ui.android.route_with(mut s.inner.window, mut app, ev(ui.engine.EV_RESIZE, 240 * 16, 240 * 16, 10_000_000u64), gesture_button_draw, dummy_app_on)
+    let _ = s.inner.window.step_with(app, mut s.inner.shell, ui.OutlineText {}, gesture_button_draw)
+
+    let g = ui.android.TouchGestures.new()
+    let t0 = 100_000_000u64
+    let down = ev(ui.engine.EV_DOWN, 40 * 16, 24 * 16, t0)
+    ui.android.route_with(mut s.inner.window, mut app, down, gesture_button_draw, dummy_app_on)
+    assert g.step_event(down, [], .None) is .None
+    assert g.phase == .Holding
+    assert g.next_deadline_ns() == .Some(t0 + ui.android.DEFAULT_LONG_PRESS_NS)
+
+    // Small finger jitter within 8dp touch slop must NOT cancel long press.
+    let jitter = ev(ui.engine.EV_MOVE, 45 * 16, 26 * 16, t0 + 150_000_000u64)
+    assert g.step_event(jitter, [], .None) is .None
+    assert g.phase == .Holding
+
+    // Tick before threshold must NOT fire yet.
+    let early = ev(ui.engine.EV_TICK, 0, 0, t0 + 399_000_000u64)
+    assert g.step_event(early, [], .None) is .None
+    assert g.phase == .Holding
+
+    // Tick at threshold fires LongPress IMMEDIATELY while finger is still down!
+    let at_due = ev(ui.engine.EV_TICK, 0, 0, t0 + 400_000_000u64)
+    let fired = g.step_event(at_due, [], .None)
+    assert fired == ui.android.TouchGesture.LongPress { x: 40.0, y: 24.0 }
+    assert g.phase == .LongPressed
+    assert g.next_deadline_ns() is .None
+
+    // Later tick while still down must NOT double-fire.
+    assert g.step_event(ev(ui.engine.EV_TICK, 0, 0, t0 + 600_000_000u64), [], .None) is .None
+
+    // App opens a context menu on long press and cancels the scene press.
+    ui.android.cancel(mut s.inner.window)
+
+    // Subsequent finger-up MUST NOT trigger the button click!
+    let up = ev(ui.engine.EV_UP, 45 * 16, 26 * 16, t0 + 700_000_000u64)
+    assert g.step_event(up, [], .None) is .None
+    ui.android.route_with(mut s.inner.window, mut app, up, gesture_button_draw, dummy_app_on)
+    assert app.clicks == 0u64
+    assert g.phase == .Idle
+}
+
+test "Android long press is cancelled when finger moves past touch slop or lifts early for a tap" {
+    // 1. Move past touch slop cancels long press.
+    let g = ui.android.TouchGestures.new()
+    let t0 = 100_000_000u64
+    g.on_down(50.0, 50.0, t0, .None)
+    assert g.phase == .Holding
+    g.on_move(59.0, 50.0, t0 + 50_000_000u64)
+    assert g.phase == .Scrolling
+    assert g.next_deadline_ns() is .None
+    assert g.on_tick(t0 + 600_000_000u64) is .None
+
+    // 2. Quick tap fires click, NOT long press.
+    let s = ui.android.Surface.new<DummyMsg>(32u64, .Light)
+    let app = DummyApp {}
+    ui.android.route_with(mut s.inner.window, mut app, ev(ui.engine.EV_RESIZE, 240 * 16, 240 * 16, 10_000_000u64), gesture_button_draw, dummy_app_on)
+    let _ = s.inner.window.step_with(app, mut s.inner.shell, ui.OutlineText {}, gesture_button_draw)
+
+    let g2 = ui.android.TouchGestures.new()
+    let down = ev(ui.engine.EV_DOWN, 40 * 16, 24 * 16, t0)
+    let up = ev(ui.engine.EV_UP, 41 * 16, 24 * 16, t0 + 80_000_000u64)
+    assert g2.step_event(down, [], .None) is .None
+    ui.android.route_with(mut s.inner.window, mut app, down, gesture_button_draw, dummy_app_on)
+    assert g2.step_event(up, [], .None) is .None
+    ui.android.route_with(mut s.inner.window, mut app, up, gesture_button_draw, dummy_app_on)
+    assert app.clicks == 1u64
+    assert g2.phase == .Idle
+    assert g2.on_tick(t0 + 600_000_000u64) is .None
+}
+
+test "Android horizontal swipes left and right fire on fast horizontal drags, never on vertical scrolls or sliders" {
+    let g = ui.android.TouchGestures.new()
+    let t0 = 1_000_000_000u64
+
+    // 1. Fast swipe right (including UP sharing timestamp with final MOVE).
+    g.on_down(20.0, 200.0, t0, .None)
+    g.on_move(70.0, 204.0, t0 + 50_000_000u64)
+    g.on_move(140.0, 206.0, t0 + 100_000_000u64)
+    let res_r = g.on_up(140.0, 206.0, t0 + 100_000_000u64)
+    match res_r {
+        .Swipe { origin_x, origin_y, swipe, dir } => {
+            assert origin_x == 20.0 && origin_y == 200.0
+            assert dir == .Right
+            assert swipe.dx == 120.0 && swipe.dy == 6.0
+            assert swipe.vx > 1000.0
+        }
+        _ => assert false
+    }
+    assert g.phase == .Idle
+
+    // 2. Quick 2-event swipe left (DOWN -> UP directly).
+    g.on_down(280.0, 150.0, t0 + 200_000_000u64, .None)
+    let res_l = g.on_up(160.0, 154.0, t0 + 260_000_000u64)
+    match res_l {
+        .Swipe { origin_x, origin_y, swipe, dir } => {
+            assert origin_x == 280.0 && origin_y == 150.0
+            assert dir == .Left
+            assert swipe.dx == -120.0 && swipe.dy == 4.0
+            assert swipe.vx < -1000.0
+        }
+        _ => assert false
+    }
+
+    // 3. Fast vertical scroll MUST NOT trigger horizontal swipe.
+    g.on_down(100.0, 300.0, t0 + 400_000_000u64, .None)
+    g.on_move(112.0, 200.0, t0 + 450_000_000u64)
+    assert g.on_up(115.0, 120.0, t0 + 500_000_000u64) is .None
+
+    // 4. Slow horizontal drag below min_fling_dp_s MUST NOT trigger swipe.
+    g.on_down(20.0, 200.0, t0 + 600_000_000u64, .None)
+    g.on_move(60.0, 200.0, t0 + 1_600_000_000u64)
+    assert g.on_up(60.0, 200.0, t0 + 1_600_000_000u64) is .None
+
+    // 5. Horizontal drag on a View.on_drag slider (dragging = true) scrubs instead of swiping.
+    g.on_down(20.0, 200.0, t0 + 2_000_000_000u64, .Dragging)
+    g.on_move(120.0, 202.0, t0 + 2_050_000_000u64)
+    assert g.phase == .Scrubbing
+    assert g.on_up(120.0, 202.0, t0 + 2_050_000_000u64) is .None
+
+    // 5b. Immediate REQ_CAPTURE claim on DOWN suppresses both long press and swipe.
+    g.on_down(20.0, 200.0, t0 + 2_500_000_000u64, .Captured)
+    assert g.phase == .Scrubbing
+    assert g.next_deadline_ns() is .None
+    assert g.on_tick(t0 + 3_000_000_000u64) is .None
+    g.on_move(140.0, 200.0, t0 + 3_050_000_000u64)
+    assert g.on_up(140.0, 200.0, t0 + 3_050_000_000u64) is .None
+
+    // 6. Capture after long press keeps subsequent drag scrubbing (never swiping).
+    g.on_down(40.0, 40.0, t0 + 3_000_000_000u64, .None)
+    assert g.on_tick(t0 + 3_450_000_000u64) == ui.android.TouchGesture.LongPress { x: 40.0, y: 40.0 }
+    g.capture()
+    assert g.phase == .Scrubbing
+    g.on_move(160.0, 42.0, t0 + 3_500_000_000u64)
+    assert g.on_up(160.0, 42.0, t0 + 3_500_000_000u64) is .None
+}
+
+test "Android route ignores EV_LONG_PRESS and EV_SWIPE cleanly and step_event forwards host wire events without double-firing" {
+    let s = ui.android.Surface.new<DummyMsg>(32u64, .Light)
+    let app = DummyApp {}
+    ui.android.route_with(mut s.inner.window, mut app, ev(ui.engine.EV_RESIZE, 240 * 16, 240 * 16, 10u64), gesture_button_draw, dummy_app_on)
+    let _ = s.inner.window.step_with(app, mut s.inner.shell, ui.OutlineText {}, gesture_button_draw)
+    assert !s.inner.window.wants_frame()
+
+    let lp_ev = ev(ui.android.EV_LONG_PRESS, 40 * 16, 24 * 16, 500_000_000u64)
+    ui.android.route_with(mut s.inner.window, mut app, lp_ev, gesture_button_draw, dummy_app_on)
+    ui.android.route(mut s.inner.window, mut app, lp_ev)
+    assert app.clicks == 0u64
+    assert !s.inner.window.wants_frame()
+
+    let sw = ui.android.Swipe { dx: -96.0, dy: 4.0, vx: -720.0, vy: 15.0 }
+    let sw_bytes = sw.encode()
+    let sw_ev = ev(ui.android.EV_SWIPE, 200 * 16, 100 * 16, 600_000_000u64)
+    ui.android.route_with(mut s.inner.window, mut app, sw_ev, gesture_button_draw, dummy_app_on)
+    ui.android.route(mut s.inner.window, mut app, sw_ev)
+    assert app.clicks == 0u64
+
+    // Host-delivered EV_LONG_PRESS via step_event prevents a later EV_TICK from double-firing.
+    let g = ui.android.TouchGestures.new()
+    assert g.step_event(ev(ui.engine.EV_DOWN, 40 * 16, 24 * 16, 100_000_000u64), [], .None) is .None
+    assert g.step_event(lp_ev, [], .None) == ui.android.TouchGesture.LongPress { x: 40.0, y: 24.0 }
+    assert g.step_event(ev(ui.engine.EV_TICK, 0, 0, 900_000_000u64), [], .None) is .None
+
+    // Host-delivered EV_SWIPE via step_event decodes direction and resets state.
+    let got_sw = g.step_event(sw_ev, sw_bytes, .None)
+    assert got_sw == ui.android.TouchGesture.Swipe { origin_x: 200.0, origin_y: 100.0, swipe: sw, dir: .Left }
+    assert g.phase == .Idle
+}

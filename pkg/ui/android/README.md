@@ -179,10 +179,27 @@ prevent a fling on release or end active momentum after absorbing its speed.
 You can still request frames for the spring. The bit means capture on DOWN or TICK, not SCROLL.
 
 For a control such as a selection handle, return `ui.android.REQ_CAPTURE`
-with the reply to `EV_DOWN` on the handle, or to `EV_TICK` while a touch is
-held before scrolling begins (such as after a long press). Every move, including vertical
+with the reply to `EV_DOWN`, `EV_LONG_PRESS`, or `EV_TICK` while a touch is
+held before scrolling begins. Every move, including vertical
 motion below touch slop, goes to Blood until release or cancellation. Leave
 the bit clear elsewhere so the enclosing list can scroll.
+
+`ui.android.EV_LONG_PRESS` (`273`) arrives while the finger is still down, after
+`ViewConfiguration.getLongPressTimeout()` while staying within touch slop
+(`a, b` carry the press origin in 1/16 dp; decode with `ui.android.event_point`).
+Reply `REQ_CAPTURE` to receive subsequent moves as `EV_MOVE` instead of scrolling.
+Because lifting the finger still delivers `EV_UP`, call `ui.android.cancel(mut window)`
+after acting on the long press (for example, opening a context menu) to suppress the
+release click.
+
+`ui.android.EV_SWIPE` (`274`) follows the final `EV_SCROLL` (`ENDED`) of a fast,
+mostly horizontal single-finger drag (`|vx| >= minFling`, `|vx| > |vy|`, and
+`|dx| > |dy|`), never firing for vertical scrolls or captured/`REQ_DRAGGING` sliders.
+`a, b` carry the press origin in 1/16 dp, and `ui.android.Swipe.decode` reads the
+16-byte payload (`dx`, `dy` in dp; `vx`, `vy` in dp/s; `Swipe.dir()` gives `.Left`/`.Right`).
+Reply `ui.android.REQ_STOP_FLING` to suppress momentum coasting when the swipe opens
+a drawer or turns a page. Headless tests and `NativeActivity` hosts can run the same
+thresholds deterministically via `ui.android.TouchGestures`.
 
 `Surface.requests` reports an active `View.on_drag` gesture (such as `ui.kit.slider`) in `REQ_DRAGGING` (`BLOOD_ANDROID_REQ_DRAGGING`). When that bit is set on press, sideways movement past touch slop stays with the control as `EV_MOVE` / `EV_UP`, while vertical movement still scrolls the enclosing list. Touch-down on a plain text field defers focus until release so starting a scroll on a field never focuses it or opens the soft keyboard.
 

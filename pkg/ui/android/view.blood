@@ -11,10 +11,10 @@ pub const BACK_START: u32 = 2u32
 pub const BACK_PROGRESS: u32 = 3u32
 pub const BACK_COMMIT: u32 = 5u32
 pub const BACK_CANCEL: u32 = 6u32
-/// On DOWN (or on TICK before scrolling starts), keep every movement with this control instead of scrolling.
+/// On DOWN, LONG_PRESS, or TICK before scrolling starts, keep every movement with this control instead of scrolling.
 pub const REQ_CAPTURE: u32 = 64u32
 
-/// In a scroll reply, absorb the fling even when requesting animation frames.
+/// In a scroll or swipe reply, absorb the fling even when requesting animation frames.
 pub const REQ_STOP_FLING: u32 = REQ_CAPTURE
 
 /// EV_SCROLL release and momentum speed in viewport pixels per second.
@@ -31,6 +31,344 @@ pub const EV_TEXT_SCALE: u32 = 266u32
 pub const EV_IME: u32 = 268u32
 /// Display refresh rate changed: a is current Hz and b is peak Hz, both in positive milli-Hz.
 pub const EV_DISPLAY_RATE: u32 = 272u32
+/// The finger has rested at `a, b` (sixteenths of a dp) for the system long-press timeout while
+/// staying within touch slop and is still down. Reply `REQ_CAPTURE` to receive subsequent moves
+/// as `EV_MOVE` instead of scrolling. Because finger lift still sends `EV_UP`, call
+/// `ui.android.cancel(mut window)` after acting on the long press (for example, opening a menu)
+/// to suppress the release click.
+pub const EV_LONG_PRESS: u32 = 273u32
+/// A finger that went down at `a, b` (sixteenths of a dp) was lifted after a fast, mostly
+/// horizontal drag. Arrives right after the final `EV_SCROLL` (`ENDED`) of the drag; decode its
+/// 16-byte payload with `Swipe.decode`. Reply `REQ_STOP_FLING` to suppress momentum coasting.
+pub const EV_SWIPE: u32 = 274u32
+
+/// Default Android long-press timeout (400 ms, matching `ViewConfiguration.DEFAULT_LONG_PRESS_TIMEOUT`).
+pub const DEFAULT_LONG_PRESS_NS: u64 = 400_000_000u64
+/// Default Android touch slop in logical dp (8 dp, matching `ViewConfiguration.TOUCH_SLOP`).
+pub const DEFAULT_TOUCH_SLOP_DP: f32 = 8.0
+/// Default Android minimum fling speed in dp/s (50 dp/s, matching `ViewConfiguration.MINIMUM_FLING_VELOCITY`).
+pub const DEFAULT_MIN_FLING_DP_S: f32 = 50.0
+
+/// Direction of a horizontal swipe reported by `EV_SWIPE` or `TouchGestures`.
+@derive(Copy, Eq, Show)
+pub enum SwipeDir {
+    Left
+    Right
+}
+
+/// Distance in dp and speed in dp per second, positive to the right and downwards.
+@derive(Copy, Eq, Show)
+pub struct Swipe {
+    pub dx: f32
+    pub dy: f32
+    pub vx: f32
+    pub vy: f32
+}
+
+/// Decode the 16-byte `EV_SWIPE` payload emitted by `BloodView`.
+/// Rejects wrong lengths or non-finite velocity components.
+@budget(max_heap_allocs: 0)
+pub fn Swipe.decode(data: [u8]) -> Option<Swipe> {
+    if data.len() != 16u64 { return .None }
+    let vx = std.f32.from_bits(std.bytes.load_u32_le(data, 8u64))
+    let vy = std.f32.from_bits(std.bytes.load_u32_le(data, 12u64))
+    if !std.f32.is_finite(vx) || !std.f32.is_finite(vy) { return .None }
+    .Some(Swipe {
+        dx: std.bytes.load_u32_le(data, 0u64).to_i32().to_f32() / 16.0
+        dy: std.bytes.load_u32_le(data, 4u64).to_i32().to_f32() / 16.0
+        vx
+        vy
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fixed16_bits(dp: f32) -> u32 {
+    if !std.f32.is_finite(dp) { return 0u32 }
+    std.f32.round(dp * 16.0).to_i32_sat().to_u32()
+}
+
+/// Encode a `Swipe` into its 16-byte little-endian `EV_SWIPE` wire payload.
+@budget(max_heap_allocs: 0)
+pub fn Swipe.encode(s: Swipe) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    std.bytes.store_u32_le_slice(mut out, 0u64, fixed16_bits(s.dx))
+    std.bytes.store_u32_le_slice(mut out, 4u64, fixed16_bits(s.dy))
+    let vx = if std.f32.is_finite(s.vx) { s.vx } else { 0.0 }
+    let vy = if std.f32.is_finite(s.vy) { s.vy } else { 0.0 }
+    std.bytes.store_u32_le_slice(mut out, 8u64, std.f32.to_bits(vx))
+    std.bytes.store_u32_le_slice(mut out, 12u64, std.f32.to_bits(vy))
+    out
+}
+
+/// Horizontal direction of `s` when displacement (`dx`) and velocity (`vx`) agree
+/// (or when one is zero), otherwise `.None`.
+@budget(max_heap_allocs: 0)
+pub fn Swipe.dir(s: Swipe) -> Option<SwipeDir> {
+    if !std.f32.is_finite(s.dx) || !std.f32.is_finite(s.vx) { return .None }
+    let right = (s.dx > 0.0 && s.vx >= 0.0) || (s.dx >= 0.0 && s.vx > 0.0)
+    let left = (s.dx < 0.0 && s.vx <= 0.0) || (s.dx <= 0.0 && s.vx < 0.0)
+    if right { .Some(.Right) }
+    else if left { .Some(.Left) }
+    else { .None }
+}
+
+/// Decode a wire `HostEvent` coordinate pair `(ev.a, ev.b)` in sixteenths of a dp to `(x, y)` dp.
+@budget(max_heap_allocs: 0)
+pub fn event_point(ev: ui.engine.HostEvent) -> (f32, f32) {
+    (ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+}
+
+/// Active phase of the pure-Blood single-finger Android touch gesture recognizer.
+@derive(Copy, Eq, Show)
+pub enum TouchPhase {
+    /// No finger is currently tracked.
+    Idle
+    /// Finger is down within touch slop; waiting for `long_press_ns`.
+    Holding
+    /// Long-press threshold elapsed while the finger remained within touch slop.
+    LongPressed
+    /// Finger crossed touch slop in a scroll drag (not captured or slider-scrubbing).
+    Scrolling
+    /// Control captured the finger (`REQ_CAPTURE` or horizontal `REQ_DRAGGING`).
+    Scrubbing
+}
+
+/// Gesture emitted by `TouchGestures` either while the finger is still down (`.LongPress`)
+/// or on finger lift (`.Swipe`).
+@derive(Copy, Eq, Show)
+pub enum TouchGesture {
+    None
+    LongPress { x: f32, y: f32 }
+    Swipe { origin_x: f32, origin_y: f32, swipe: Swipe, dir: SwipeDir }
+}
+
+/// Control claim returned for a touch press (matching `REQ_CAPTURE` / `REQ_DRAGGING`).
+@derive(Copy, Eq, Show)
+pub enum TouchClaim {
+    /// Unclaimed touch: stays within touch slop for long press, then scrolls.
+    None
+    /// Horizontal `View.on_drag` control (`REQ_DRAGGING`): sideways past slop scrubs, vertical scrolls.
+    Dragging
+    /// Full pointer capture (`REQ_CAPTURE`): every move scrubs immediately; no long press or swipe.
+    Captured
+}
+
+/// Decode a `TouchClaim` from a `Surface.requests` / `blood_android_event` reply bitmask.
+@budget(max_heap_allocs: 0)
+pub fn TouchClaim.from_requests(flags: u32) -> TouchClaim {
+    if (flags & REQ_CAPTURE) != 0u32 { .Captured }
+    else if (flags & REQ_DRAGGING) != 0u32 { .Dragging }
+    else { .None }
+}
+
+/// Deterministic pure-Blood Android single-finger gesture recognizer matching `BloodView.java`:
+/// - Fires `.LongPress { x, y }` while the finger is still down after `long_press_ns` within
+///   `touch_slop_dp` (never double-firing, cancelled on move past slop, lift, scroll, or blur).
+/// - Fires `.Swipe { origin_x, origin_y, swipe, dir }` on lift after a fast, mostly horizontal
+///   scroll drag (`|vx| >= min_fling_dp_s && |vx| > |vy| && |dx| > |dy|`), never on vertical
+///   scrolls or captured/slider scrubs.
+@derive(Eq, Show)
+pub struct TouchGestures {
+    pub phase: TouchPhase = .Idle
+    pub long_press_ns: u64 = DEFAULT_LONG_PRESS_NS
+    pub touch_slop_dp: f32 = DEFAULT_TOUCH_SLOP_DP
+    pub min_fling_dp_s: f32 = DEFAULT_MIN_FLING_DP_S
+    pub down_x: f32 = 0.0
+    pub down_y: f32 = 0.0
+    pub down_ns: u64 = 0u64
+    pub last_x: f32 = 0.0
+    pub last_y: f32 = 0.0
+    pub last_ns: u64 = 0u64
+    pub prev_x: f32 = 0.0
+    pub prev_y: f32 = 0.0
+    pub prev_ns: u64 = 0u64
+    pub dragging: bool = false
+}
+
+/// Create a recognizer with standard Android thresholds (400 ms, 8 dp slop, 50 dp/s fling).
+@budget(max_heap_allocs: 0)
+pub fn TouchGestures.new() -> TouchGestures {
+    TouchGestures {}
+}
+
+/// Cancel any active touch gesture and return to `.Idle`.
+@budget(max_heap_allocs: 0)
+pub fn TouchGestures.cancel(mut g: TouchGestures) {
+    g.phase = .Idle
+    g.dragging = false
+}
+
+/// Promote a held or long-pressed finger to `.Scrubbing` (matching a `REQ_CAPTURE` reply).
+@budget(max_heap_allocs: 0)
+pub fn TouchGestures.capture(mut g: TouchGestures) {
+    if (g.phase is .Holding) || (g.phase is .LongPressed) {
+        g.phase = .Scrubbing
+    }
+}
+
+/// Next monotonic nanosecond deadline at which a pending long press will fire, or `.None`.
+@budget(max_heap_allocs: 0)
+pub fn TouchGestures.next_deadline_ns(g: TouchGestures) -> Option<u64> {
+    if !(g.phase is .Holding) { return .None }
+    if g.down_ns > std.u64.MAX - g.long_press_ns { .Some(std.u64.MAX) }
+    else { .Some(g.down_ns + g.long_press_ns) }
+}
+
+/// Start tracking a finger press at `(x, y)` dp at monotonic time `t_ns`.
+@budget(max_heap_allocs: 0)
+pub fn TouchGestures.on_down(mut g: TouchGestures, x: f32, y: f32, t_ns: u64, claim: TouchClaim) {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) {
+        g.cancel()
+        return
+    }
+    g.down_x = x
+    g.down_y = y
+    g.down_ns = t_ns
+    g.last_x = x
+    g.last_y = y
+    g.last_ns = t_ns
+    g.prev_x = x
+    g.prev_y = y
+    g.prev_ns = t_ns
+    g.dragging = claim is .Dragging
+    g.phase = if claim is .Captured { .Scrubbing } else { .Holding }
+}
+
+/// Update tracked finger position `(x, y)` dp at monotonic time `t_ns`.
+@budget(max_heap_allocs: 0)
+pub fn TouchGestures.on_move(mut g: TouchGestures, x: f32, y: f32, t_ns: u64) {
+    if (g.phase is .Idle) || !std.f32.is_finite(x) || !std.f32.is_finite(y) { return }
+    if t_ns > g.last_ns {
+        g.prev_x = g.last_x
+        g.prev_y = g.last_y
+        g.prev_ns = g.last_ns
+        g.last_x = x
+        g.last_y = y
+        g.last_ns = t_ns
+    } else {
+        g.last_x = x
+        g.last_y = y
+    }
+    if (g.phase is .Holding) || (g.phase is .LongPressed) {
+        let dx = x - g.down_x
+        let dy = y - g.down_y
+        let slop = if std.f32.is_finite(g.touch_slop_dp) && g.touch_slop_dp >= 0.0 {
+            g.touch_slop_dp
+        } else {
+            DEFAULT_TOUCH_SLOP_DP
+        }
+        if std.f32.hypot(dx, dy) > slop {
+            g.phase = if g.dragging && std.f32.abs(dx) >= std.f32.abs(dy) {
+                .Scrubbing
+            } else {
+                .Scrolling
+            }
+        }
+    }
+}
+
+/// Advance frame time to `t_ns`, firing `.LongPress` immediately while the finger is still down
+/// once `t_ns - down_ns >= long_press_ns`.
+@budget(max_heap_allocs: 0)
+pub fn TouchGestures.on_tick(mut g: TouchGestures, t_ns: u64) -> TouchGesture {
+    if !(g.phase is .Holding) { return .None }
+    if t_ns < g.down_ns || (t_ns - g.down_ns) < g.long_press_ns { return .None }
+    g.phase = .LongPressed
+    .LongPress { x: g.down_x, y: g.down_y }
+}
+
+/// Finish the active touch at `(x, y)` dp at monotonic time `t_ns`, returning `.Swipe` when a
+/// scroll drag ended with a fast, mostly horizontal gesture.
+@budget(max_heap_allocs: 0)
+pub fn TouchGestures.on_up(mut g: TouchGestures, x: f32, y: f32, t_ns: u64) -> TouchGesture {
+    if g.phase is .Idle { return .None }
+    if !(g.phase is .Scrubbing) && std.f32.is_finite(x) && std.f32.is_finite(y)
+        && (x != g.last_x || y != g.last_y)
+    {
+        g.on_move(x, y, t_ns)
+    }
+    let was_scrolling = g.phase is .Scrolling
+    let origin_x = g.down_x
+    let origin_y = g.down_y
+    let dx = g.last_x - g.down_x
+    let dy = g.last_y - g.down_y
+    let (vx, vy): (f32, f32) = if g.last_ns > g.prev_ns {
+        let dt_s = (g.last_ns - g.prev_ns).to_f64() / 1_000_000_000.0
+        (((g.last_x - g.prev_x).to_f64() / dt_s).to_f32(), ((g.last_y - g.prev_y).to_f64() / dt_s).to_f32())
+    } else if g.last_ns > g.down_ns {
+        let dt_s = (g.last_ns - g.down_ns).to_f64() / 1_000_000_000.0
+        ((dx.to_f64() / dt_s).to_f32(), (dy.to_f64() / dt_s).to_f32())
+    } else {
+        (0.0, 0.0)
+    }
+    let min_v = if std.f32.is_finite(g.min_fling_dp_s) && g.min_fling_dp_s >= 0.0 {
+        g.min_fling_dp_s
+    } else {
+        DEFAULT_MIN_FLING_DP_S
+    }
+    g.cancel()
+    if !was_scrolling { return .None }
+    if !std.f32.is_finite(vx) || !std.f32.is_finite(vy) { return .None }
+    if std.f32.abs(vx) < min_v || std.f32.abs(vx) <= std.f32.abs(vy) || std.f32.abs(dx) <= std.f32.abs(dy) {
+        return .None
+    }
+    let swipe = Swipe { dx, dy, vx, vy }
+    let .Some(dir) = swipe.dir() else { return .None }
+    .Swipe { origin_x, origin_y, swipe, dir }
+}
+
+/// Feed one wire `HostEvent` (and optional payload `data`) into `TouchGestures`.
+/// Accepts both host-emitted `EV_LONG_PRESS` / `EV_SWIPE` events (preventing duplicate timers)
+/// and raw `EV_DOWN` / `EV_MOVE` / `EV_TICK` / `EV_UP` / `EV_SCROLL` / `EV_BLUR` / `EV_RESIZE`
+/// streams for headless tests and `NativeActivity` hosts.
+@budget(max_heap_allocs: 0)
+pub fn TouchGestures.step_event(
+    mut g: TouchGestures,
+    ev: ui.engine.HostEvent,
+    data: [u8],
+    claim: TouchClaim,
+) -> TouchGesture {
+    if ev.kind == EV_LONG_PRESS {
+        let (x, y) = event_point(ev)
+        g.phase = .LongPressed
+        return .LongPress { x, y }
+    }
+    if ev.kind == EV_SWIPE {
+        g.cancel()
+        let .Some(swipe) = Swipe.decode(data) else { return .None }
+        let .Some(dir) = swipe.dir() else { return .None }
+        let (origin_x, origin_y) = event_point(ev)
+        return .Swipe { origin_x, origin_y, swipe, dir }
+    }
+    if ev.kind == ui.engine.EV_DOWN {
+        let (x, y) = event_point(ev)
+        g.on_down(x, y, ev.t_ns, claim)
+        return .None
+    }
+    if ev.kind == ui.engine.EV_MOVE {
+        let (x, y) = event_point(ev)
+        g.on_move(x, y, ev.t_ns)
+        return .None
+    }
+    if ev.kind == ui.engine.EV_TICK {
+        return g.on_tick(ev.t_ns)
+    }
+    if ev.kind == ui.engine.EV_UP {
+        let (x, y) = event_point(ev)
+        return g.on_up(x, y, ev.t_ns)
+    }
+    if ev.kind == ui.engine.EV_SCROLL {
+        if (g.phase is .Holding) || (g.phase is .LongPressed) {
+            g.phase = .Scrolling
+        }
+        return .None
+    }
+    if ev.kind == ui.engine.EV_BLUR || ev.kind == ui.engine.EV_RESIZE {
+        g.cancel()
+        return .None
+    }
+    .None
+}
 /// a is the system font scale in thousandths.
 pub const EV_EDGES: u32 = 257u32
 /// Relative scale in mods (IEEE f32 bits), focus in a,b (sixteenths of a dp).
