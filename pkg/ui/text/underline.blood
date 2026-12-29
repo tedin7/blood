@@ -1,0 +1,122 @@
+/// Declarative text and field underline decorations (solid, wavy squiggle, dashed, dotted).
+/// Ranges attach to the most recently declared `Kind.Text` or `Kind.Button` node in `View.scope`,
+/// resolve against layout metrics / shaped glyph stops / wrapping / scroll offsets in phase 3, and
+/// encode to crisp `QuadInst`s or quadratic Bézier `StrokeInst`s across every GPU backend.
+namespace ui.engine
+
+/// One declared underline decoration attached to node `node` in `Decl.underlines`.
+@derive(Eq, Copy)
+pub struct UnderlineAt {
+    pub node: u32
+    pub range: ui.UnderlineRange
+    /// True when the decoration covers the full committed text span (`View.underline`).
+    pub whole: bool = false
+}
+
+/// One resolved underline segment in node-local unscaled points, computed during field/text chrome
+/// resolution (`refresh_field_chrome_with`) and emitted by `encode_gpu` before the node `TextRun`.
+@derive(Eq, Copy)
+pub struct TextUnderline {
+    pub node: u32
+    /// Local X start in unscaled points relative to `presented[node].x`.
+    pub x: f32
+    /// Local underline centerline Y in unscaled points relative to `presented[node].y`.
+    pub y: f32
+    /// Segment width in unscaled points (`> 0.0`).
+    pub w: f32
+    /// Stroke thickness in unscaled points (`> 0.0`).
+    pub thickness: f32
+    /// Decoration style (`.Solid`, `.Wavy`, `.Dashed`, `.Dotted`).
+    pub style: ui.UnderlineStyle
+    /// Optional explicit ink override; `.None` inherits the node resolved text ink color in `encode_gpu`.
+    pub color: Option<ui.Color>
+    /// True when clipped to the node own text field box (matching `field_run_clip`).
+    pub own_clip: bool
+}
+
+namespace ui
+
+@budget(max_heap_allocs: 0)
+priv fn underline_color_ok(c: ui.Color) -> bool {
+    paint_color_ok(c, 1.0) && c.a > 0.0
+}
+
+priv fn push_underline_sorted(mut list: Vec<ui.engine.UnderlineAt>, item: ui.engine.UnderlineAt) {
+    let n = list.len()
+    if n == 0u64 || list[n - 1u64].node <= item.node {
+        list.push(item)
+        return
+    }
+    list.push(item)
+    let j = n
+    while j > 0u64 && list[j - 1u64].node > item.node {
+        list[j] = list[j - 1u64]
+        j -= 1u64
+    }
+    list[j] = item
+}
+
+/// Attaches a whole-text underline with explicit `style` and `color` to the most recently declared
+/// text or button/field node in the current `View.scope`. Returns `false` when no text/button node
+/// is targeted, `style` is `.None`, or `color` is transparent/non-finite.
+pub fn View.underline<Msg>(mut v: ui.View<Msg>, style: ui.UnderlineStyle, color: ui.Color) -> bool {
+    if style is ui.UnderlineStyle.None || !underline_color_ok(color) { return false }
+    let .Some(node) = last_scoped_node(v) else { return false }
+    let i = node.to_u64()
+    if !(v.decl.kind[i] is ui.engine.Kind.Text | ui.engine.Kind.Button) { return false }
+    push_underline_sorted(mut v.decl.underlines, ui.engine.UnderlineAt {
+        node
+        range: ui.UnderlineRange { start: 0u32, end: 0u32, style, color: .Some(color) }
+        whole: true
+    })
+    v.edit_gen = v.edit_gen.wrapping_add(1u64)
+    v.memo_edit(i)
+    true
+}
+
+/// Attaches an inline UTF-8 byte-range underline or wavy squiggle (`[range.start, range.end)`) to
+/// the most recently declared text node or text field (`View.text_field`, `View.field`,
+/// `View.platform_field`, `View.editor`, `View.text`, `View.label`, `View.button`) in the current
+/// `View.scope`. Returns `false` when no text/button target exists, `range.style` is `.None`,
+/// `range.end <= range.start`, or `range.color` is transparent/non-finite.
+pub fn View.underline_range<Msg>(mut v: ui.View<Msg>, range: ui.UnderlineRange) -> bool {
+    if range.style is ui.UnderlineStyle.None || range.end <= range.start { return false }
+    if range.color is .Some(c) && !underline_color_ok(c) { return false }
+    let .Some(node) = last_scoped_node(v) else { return false }
+    let i = node.to_u64()
+    if !(v.decl.kind[i] is ui.engine.Kind.Text | ui.engine.Kind.Button) { return false }
+    push_underline_sorted(mut v.decl.underlines, ui.engine.UnderlineAt {
+        node
+        range
+        whole: false
+    })
+    v.edit_gen = v.edit_gen.wrapping_add(1u64)
+    v.memo_edit(i)
+    true
+}
+
+/// Batch-attaches inline UTF-8 byte-range underlines to the most recently declared text node or
+/// text field in the current `View.scope`. Skips invalid/empty/transparent ranges; returns `true`
+/// when at least one range was attached.
+pub fn View.underline_ranges<Msg>(mut v: ui.View<Msg>, ranges: [ui.UnderlineRange]) -> bool {
+    if ranges.len == 0u64 { return false }
+    let .Some(node) = last_scoped_node(v) else { return false }
+    let i = node.to_u64()
+    if !(v.decl.kind[i] is ui.engine.Kind.Text | ui.engine.Kind.Button) { return false }
+    let added = false
+    for r in ranges {
+        if r.style is ui.UnderlineStyle.None || r.end <= r.start { continue }
+        if r.color is .Some(c) && !underline_color_ok(c) { continue }
+        push_underline_sorted(mut v.decl.underlines, ui.engine.UnderlineAt {
+            node
+            range: r
+            whole: false
+        })
+        added = true
+    }
+    if added {
+        v.edit_gen = v.edit_gen.wrapping_add(1u64)
+        v.memo_edit(i)
+    }
+    added
+}

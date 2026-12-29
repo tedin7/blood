@@ -40,6 +40,8 @@ pub struct SidecarCaps {
     paints: u64 = 0u64
     /// Reserved count for `Decl.paint_texts` (both buffers).
     paint_texts: u64 = 0u64
+    /// Reserved count for `Decl.underlines` (both buffers).
+    underlines: u64 = 0u64
     /// Reserved count for `Shown.tags` (both buffers).
     tags: u64 = 0u64
     /// Reserved count for `Shown.{clips, clip_slot_radii}` (both buffers).
@@ -154,6 +156,9 @@ pub fn reserve_shown(mut s: ui.engine.Shown, cap: u64) {
     // both rotating `Shown` buffers by `ensure_sidecars` before `@budget(max_heap_allocs: 0)` `commit`.
     grow_vec(mut s.field_slides, reserve_floor(cap, 8u64, cap))
     grow_vec(mut s.field_paints, reserve_floor(cap, 16u64, cap * 2u64))
+    let ul_cap = reserve_floor(cap, 16u64, cap * 2u64)
+    grow_vec(mut s.text_underlines, ul_cap)
+    if ul_cap > s.text_underlines_cap { s.text_underlines_cap = ul_cap }
     grow_vec(mut s.field_text, reserve_floor(cap, 512u64, cap * 16u64))
     s.ghost_cap = cap
 }
@@ -251,6 +256,7 @@ pub fn ensure_sidecars(
     let tris = primary.tris.len()
     let paints = primary.paints.len()
     let paint_texts = primary.paint_texts.len()
+    let underlines = primary.underlines.len()
     let tags = primary.shares.len()
     let surfaces = primary.surfaces.len()
     if strokes > caps.strokes {
@@ -285,6 +291,7 @@ pub fn ensure_sidecars(
     }
     grow_sidecar_pair(mut primary.paints, mut other.paints, paints, PAINT_FLOOR, mut caps.paints)
     grow_sidecar_pair(mut primary.paint_texts, mut other.paint_texts, paint_texts, PAINT_FLOOR, mut caps.paint_texts)
+    grow_sidecar_pair(mut primary.underlines, mut other.underlines, underlines, PAINT_FLOOR, mut caps.underlines)
     grow_sidecar_pair(mut shown.tags, mut prev.tags, tags, TAG_FLOOR, mut caps.tags)
     grow_sidecar_pair(mut shown.surfaces, mut prev.surfaces, surfaces, SURFACE_FLOOR, mut caps.surfaces)
     if canvases > 0u64 || strokes > 0u64 || tris > 0u64 {
@@ -560,6 +567,7 @@ fn trim_sidecars(
         d_decl.tris.clear()
         d_decl.paints.clear()
         d_decl.paint_texts.clear()
+        d_decl.underlines.clear()
     }
     let d_strokes = if staged {
         std.num.max<u64>(d_decl.strokes.len(), std.num.max<u64>(d_decl.canvas_clip.len(), d_decl.drift.len()))
@@ -606,6 +614,7 @@ fn trim_sidecars(
 
     trim_decl_pair(mut v_decl.paints, mut d_decl.paints, mode, PAINT_FLOOR, mut caps.paints)
     trim_decl_pair(mut v_decl.paint_texts, mut d_decl.paint_texts, mode, PAINT_FLOOR, mut caps.paint_texts)
+    trim_decl_pair(mut v_decl.underlines, mut d_decl.underlines, mode, PAINT_FLOOR, mut caps.underlines)
 
     let base = SidecarCaps.for_cap(ghost_cap)
     if caps.tags > base.tags {

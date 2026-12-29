@@ -227,6 +227,56 @@ pub enum Transition {
     Curve(motion.Spring)
 }
 
+/// Text underline decoration style for `Style.underline`, `View.underline`, and `UnderlineRange`.
+@derive(Eq, Show, Hash, Copy)
+pub enum UnderlineStyle {
+    /// No underline (default).
+    None
+    /// Crisp solid horizontal line beneath the baseline.
+    Solid
+    /// Repeating quadratic Bézier wavy squiggle (e.g. spellcheck, diagnostics).
+    Wavy
+    /// Repeating dashed horizontal underline.
+    Dashed
+    /// Repeating dotted horizontal underline.
+    Dotted
+}
+
+/// An inline underline decoration over UTF-8 byte range `[start, end)` of a text node or field.
+/// Offsets are clamped to the committed UTF-8 text length and snapped to grapheme boundaries;
+/// empty or inverted ranges (`end <= start`) and `.None` style emit nothing.
+@derive(Eq, Hash, Copy)
+pub struct UnderlineRange {
+    /// Inclusive start UTF-8 byte offset.
+    pub start: u32
+    /// Exclusive end UTF-8 byte offset.
+    pub end: u32
+    /// Underline decoration style (`.Solid`, `.Wavy`, `.Dashed`, `.Dotted`; `.None` disables).
+    pub style: ui.UnderlineStyle = ui.UnderlineStyle.Solid
+    /// Optional underline ink override; `.None` inherits the node resolved text ink color.
+    pub color: Option<ui.Color> = Option.None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn UnderlineRange.solid(start: u32, end: u32, color: ui.Color) -> ui.UnderlineRange {
+    ui.UnderlineRange { start, end, style: .Solid, color: .Some(color) }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn UnderlineRange.wavy(start: u32, end: u32, color: ui.Color) -> ui.UnderlineRange {
+    ui.UnderlineRange { start, end, style: .Wavy, color: .Some(color) }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn UnderlineRange.dashed(start: u32, end: u32, color: ui.Color) -> ui.UnderlineRange {
+    ui.UnderlineRange { start, end, style: .Dashed, color: .Some(color) }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn UnderlineRange.dotted(start: u32, end: u32, color: ui.Color) -> ui.UnderlineRange {
+    ui.UnderlineRange { start, end, style: .Dotted, color: .Some(color) }
+}
+
 /// Reading order for a subtree. At the root Inherit means LeftToRight.
 @derive(Eq, Hash, Copy)
 pub enum Direction { Inherit, LeftToRight, RightToLeft }
@@ -297,6 +347,10 @@ pub struct Style {
     text_trim: ui.TextTrim = ui.TextTrim.None
     /// Skip host text-width and wrap probing on `Fixed x Fixed` `Kind.Text` nodes (for pre-measured grids such as terminals).
     skip_text_measure: bool = false
+    /// Whole-node text underline decoration for `Kind.Text` and `Kind.Button` labels (`.None` disables).
+    /// Inherits the resolved text ink color (including hover/pressed state); use `View.underline` for an
+    /// explicit color override or `View.underline_range` for inline UTF-8 byte ranges.
+    pub underline: ui.UnderlineStyle = ui.UnderlineStyle.None
     shadow_blur: f32 = 0.0
     shadow_dy: f32 = 0.0
     shadow_alpha: f32 = 0.0
@@ -454,6 +508,11 @@ pub fn Style.with_focus_for(s: ui.Style, focus_for: ui.Id) -> ui.Style {
 @budget(max_heap_allocs: 0)
 pub fn Style.with_transition(s: ui.Style, transition: ui.Transition) -> ui.Style {
     ui.Style { transition, ..s }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Style.with_underline(s: ui.Style, underline: ui.UnderlineStyle) -> ui.Style {
+    ui.Style { underline, ..s }
 }
 
 /// Opaque 4-byte handle to a deduplicated `ui.Style` in the current frame's `Decl.styles` palette.

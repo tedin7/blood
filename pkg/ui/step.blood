@@ -1384,7 +1384,7 @@ priv fn decl_style_sig(d: ui.engine.Decl) -> u64 {
     h = mix_decl(h, d.strokes.len() ^ (d.surfaces.len() << 32u64))
     h = mix_decl(h, d.tris.len() ^ (d.slides.len() << 32u64))
     h = mix_decl(h, d.live_boxes.len() ^ (d.paints.len() << 32u64))
-    h = mix_decl(h, d.paint_texts.len())
+    h = mix_decl(h, d.paint_texts.len() ^ (d.underlines.len() << 32u64))
     h = mix_decl(h, d.images.len() ^ (d.icons.len() << 32u64))
     if d.style.len() != n || d.justify.len() != n || d.snap.len() != n || d.pad.len() != n
         || d.min_w.len() != n || d.max_w.len() != n || d.min_h.len() != n || d.max_h.len() != n {
@@ -1570,6 +1570,7 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
                 sync_scene_hover_sidecars(mut w)
             }
             ui.engine.ensure_field_text(w.slab.v.fields.view_of(), w.eph, mut w.slab.shown)
+            ui.engine.ensure_text_underlines(w.slab.v.decl, mut w.slab.shown)
             ui.engine.refresh_field_chrome_with(w.slab.v.decl, w.slab.v.fields, w.slab.v.field_stops.view_of(), w.slab.laid, text, mut w.slab.shown, w.eph)
             let scrolled = w.scroll_moved || w.slab.shown.scrolling || w.slab.prev.scrolling
             w.scroll_moved = false

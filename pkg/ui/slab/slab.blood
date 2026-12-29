@@ -239,6 +239,7 @@ pub struct Decl {
     /// `insert_mark_sorted`.
     marks: Vec<ui.engine.Mark>
     slides: Vec<ui.engine.TextSlide>
+    underlines: Vec<ui.engine.UnderlineAt> = []
     live_boxes: Vec<ui.engine.LiveAt> = []
     paints: Vec<ui.engine.PaintAt> = []
     paint_texts: Vec<ui.engine.PaintTextAt> = []
@@ -436,6 +437,7 @@ pub fn Decl.clear(mut d: ui.engine.Decl) {
     d.shares.clear()
     d.marks.clear()
     d.slides.clear()
+    d.underlines.clear()
     d.live_boxes.clear()
     d.paints.clear()
     d.paint_texts.clear()
@@ -707,6 +709,9 @@ pub struct Shown {
     tri_nodes: Vec<u32> = []
     field_slides: Vec<ui.engine.TextSlide> = []
     field_paints: Vec<ui.engine.PaintAt> = []
+    text_underlines: Vec<ui.engine.TextUnderline> = []
+    text_underlines_cap: u64 = 0u64
+    underlines_resolved: bool = false
     field_text: Vec<u8> = []
     field_preedit_node: u32 = ui.NO_NODE
     ime_cursor: ui.ImeCursor = ui.ImeCursor.inactive()
@@ -908,6 +913,8 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.tri_nodes.clear()
     s.field_slides.clear()
     s.field_paints.clear()
+    s.text_underlines.clear()
+    s.underlines_resolved = false
     s.field_text.clear()
     s.fade_texts.clear()
     s.fade_icons.clear()

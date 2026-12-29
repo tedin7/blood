@@ -263,6 +263,555 @@ priv fn field_caret_color(decl: ui.engine.Decl, styles: [ui.Style], node: u64) -
     }
 }
 
+
+/// Ensures `shown.text_underlines` has enough capacity for `refresh_field_chrome_with` to emit
+/// every resolved underline segment without allocating (`@budget(max_heap_allocs: 0)`).
+pub fn ensure_text_underlines(decl: ui.engine.Decl, mut shown: ui.engine.Shown) {
+    let any_style_ul = for si in 0u64..decl.styles.len() {
+        if !(decl.styles[si].underline is ui.UnderlineStyle.None) { break true }
+    } else { false }
+    if !any_style_ul && decl.underlines.len() == 0u64 { return }
+    let need: u64 = 0u64
+    let ui_cur: u64 = 0u64
+    let un = decl.underlines.len()
+    let n = decl.len()
+    for i in 0u64..n {
+        let k = decl.kind[i]
+        let is_text = k is ui.engine.Kind.Text | ui.engine.Kind.Button
+        let style_ul = any_style_ul && is_text && !(decl.styles[decl.style[i].to_u64()].underline is ui.UnderlineStyle.None)
+        while ui_cur < un && decl.underlines[ui_cur].node.to_u64() < i { ui_cur += 1u64 }
+        let u_from = ui_cur
+        while ui_cur < un && decl.underlines[ui_cur].node.to_u64() == i { ui_cur += 1u64 }
+        let u_count = ui_cur - u_from
+        if !style_ul && u_count == 0u64 { continue }
+        let tl = decl.text_len[i].to_u64()
+        if tl == 0u64 { continue }
+        let is_btn = k is ui.engine.Kind.Button
+        let is_ml = if is_btn {
+            is_multiline_field(decl, i)
+        } else {
+            true
+        }
+        if style_ul {
+            let max_segs: u64 = if is_ml { tl } else { 1u64 }
+            need = std.u64.saturating_add(need, max_segs)
+        }
+        for ui_i in u_from..ui_cur {
+            let ua = decl.underlines[ui_i]
+            let span: u64 = if ua.whole {
+                tl
+            } else {
+                let s = if ua.range.start.to_u64() < tl { ua.range.start.to_u64() } else { tl }
+                let e = if ua.range.end.to_u64() < tl { ua.range.end.to_u64() } else { tl }
+                if e > s { e - s } else { 0u64 }
+            }
+            if span == 0u64 { continue }
+            let max_segs: u64 = if is_ml { span } else { 1u64 }
+            need = std.u64.saturating_add(need, max_segs)
+        }
+    }
+    if need > shown.text_underlines_cap {
+        let next = next_pow2_from(16u64, need)
+        grow_vec(mut shown.text_underlines, next)
+        shown.text_underlines_cap = next
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn underline_thickness(size_pt: f32, line_h: f32) -> f32 {
+    let raw = if size_pt > 0.0 && std.f32.is_finite(size_pt) { size_pt / 13.0 } else { 1.0 }
+    let t = if raw < 1.0 { 1.0 } else { raw }
+    let max_t = if line_h > 0.0 && std.f32.is_finite(line_h) {
+        let cap = line_h * 0.25
+        if cap > 1.0 { cap } else { 1.0 }
+    } else {
+        t
+    }
+    if t > max_t { max_t } else { t }
+}
+
+/// Computes the underline centerline Y in unscaled node-local points inside line band `[oy, oy + lh]`.
+@budget(max_heap_allocs: 0)
+fn underline_center_y(oy: f32, lh: f32, base_in_line: f32, thickness: f32, style: ui.UnderlineStyle) -> f32 {
+    let half_t = thickness * 0.5
+    if !(lh > 0.0) || !std.f32.is_finite(lh) { return oy + half_t }
+    let base = if base_in_line > 0.0 && base_in_line <= lh && std.f32.is_finite(base_in_line) {
+        base_in_line
+    } else {
+        lh * 0.75
+    }
+    let descent = ui.nonneg_f32(lh - base)
+    let drop = std.num.max<f32>(thickness, descent * 0.45)
+    let raw_y = oy + base + drop
+    let amp: f32 = if style is ui.UnderlineStyle.Wavy {
+        let a = thickness * 1.15
+        let cap = lh * 0.14
+        let c = if cap > 1.0 { cap } else { 1.0 }
+        if a < 1.0 { 1.0 } else if a > c { c } else { a }
+    } else {
+        0.0
+    }
+    let margin = half_t + amp
+    let lo = oy + margin
+    let hi = oy + lh - margin
+    if hi <= lo {
+        oy + lh * 0.5
+    } else if raw_y < lo {
+        lo
+    } else if raw_y > hi {
+        hi
+    } else {
+        raw_y
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decl_has_any_style_underline(decl: ui.engine.Decl) -> bool {
+    for si in 0u64..decl.styles.len() {
+        if !(decl.styles[si].underline is ui.UnderlineStyle.None) { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn underline_lower_bound(decl: ui.engine.Decl, node: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = decl.underlines.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if decl.underlines[mid].node < node { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+@budget(max_heap_allocs: 0)
+priv fn push_text_underline(
+    mut shown: ui.engine.Shown,
+    node: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    thickness: f32,
+    style: ui.UnderlineStyle,
+    color: Option<ui.Color>,
+    own_clip: bool,
+) {
+    if style is ui.UnderlineStyle.None { return }
+    if !(w > 0.0 && thickness > 0.0) || !std.f32.is_finite(x) || !std.f32.is_finite(y)
+        || !std.f32.is_finite(w) || !std.f32.is_finite(thickness) {
+        return
+    }
+    shown.text_underlines.push(ui.engine.TextUnderline {
+        node, x, y, w, thickness, style, color, own_clip,
+    })
+}
+
+/// Resolves single-line field underlines (both `Style.underline` and `decl.underlines`) using the
+/// exact same horizontal mapping (`field_x_at`, `scroll`, `align_dx`) and vertical line band as
+/// selection highlights, working identically whether focused or unfocused.
+@budget(max_heap_allocs: 0)
+priv fn emit_single_field_underlines(
+    decl: ui.engine.Decl,
+    f: ui.engine.FieldBinding,
+    stops: [ui.authority.GlyphStop],
+    st: ui.Style,
+    text_at: u32,
+    value_len: u32,
+    line_w: f32,
+    scroll: f32,
+    ox: f32,
+    oy: f32,
+    lh: f32,
+    base_in_line: f32,
+    mut shown: ui.engine.Shown,
+) {
+    if value_len == 0u32 { return }
+    let i = f.node.to_u64()
+    let size_pt = decl.font[i].effective_pt()
+    let t = underline_thickness(size_pt, lh)
+    let bytes: [u8] = decl.bytes.view_of()
+    if !(st.underline is ui.UnderlineStyle.None) && line_w > 0.0 {
+        let uy = underline_center_y(oy, lh, base_in_line, t, st.underline)
+        push_text_underline(mut shown, f.node, ox - scroll, uy, line_w, t, st.underline, .None, true)
+    }
+    let u = underline_lower_bound(decl, f.node)
+    let un = decl.underlines.len()
+    while u < un && decl.underlines[u].node == f.node {
+        let ua = decl.underlines[u]
+        u += 1u64
+        if ua.range.style is ui.UnderlineStyle.None { continue }
+        let u_lo: u32 = if ua.whole { 0u32 } else { clamp_field_offset(bytes, text_at, value_len, ua.range.start.to_u64()) }
+        let u_hi: u32 = if ua.whole { value_len } else { clamp_field_offset(bytes, text_at, value_len, ua.range.end.to_u64()) }
+        if u_hi <= u_lo { continue }
+        let x0 = field_x_at(bytes, text_at, value_len, stops, f.first_stop, f.stop_count, u_lo, line_w, scroll)
+        let x1 = field_x_at(bytes, text_at, value_len, stops, f.first_stop, f.stop_count, u_hi, line_w, scroll)
+        let seg_x = if x0 < x1 { x0 } else { x1 }
+        let seg_w = if x0 < x1 { x1 - x0 } else { x0 - x1 }
+        if seg_w > 0.0 {
+            let uy = underline_center_y(oy, lh, base_in_line, t, ua.range.style)
+            push_text_underline(mut shown, f.node, ox + seg_x, uy, seg_w, t, ua.range.style, ua.range.color, true)
+        }
+    }
+}
+
+/// Resolves single-line field underlines during active IME preedit by remapping committed byte
+/// ranges around the replaced selection `[lo, hi)` and inserted preedit span `[lo, lo + plen)`.
+@budget(max_heap_allocs: 0)
+priv fn emit_preedit_field_underlines<T: ui.engine.TextSystem>(
+    decl: ui.engine.Decl,
+    text: T,
+    run_font: ui.Font,
+    f: ui.engine.FieldBinding,
+    st: ui.Style,
+    text_at: u32,
+    avail: u32,
+    lo: u32,
+    hi: u32,
+    plen: u32,
+    comp_len: u32,
+    comp_w: f32,
+    scroll: f32,
+    ox: f32,
+    oy: f32,
+    lh: f32,
+    base_in_line: f32,
+    mut shown: ui.engine.Shown,
+) needs { HostTextOps } {
+    let size_pt = run_font.effective_pt()
+    let t = underline_thickness(size_pt, lh)
+    if !(st.underline is ui.UnderlineStyle.None) && comp_w > 0.0 {
+        let uy = underline_center_y(oy, lh, base_in_line, t, st.underline)
+        push_text_underline(mut shown, f.node, ox - scroll, uy, comp_w, t, st.underline, .None, true)
+    }
+    let bytes: [u8] = decl.bytes.view_of()
+    let u = underline_lower_bound(decl, f.node)
+    let un = decl.underlines.len()
+    while u < un && decl.underlines[u].node == f.node {
+        let ua = decl.underlines[u]
+        u += 1u64
+        if ua.range.style is ui.UnderlineStyle.None { continue }
+        if ua.whole {
+            if comp_w > 0.0 {
+                let uy = underline_center_y(oy, lh, base_in_line, t, ua.range.style)
+                push_text_underline(mut shown, f.node, ox - scroll, uy, comp_w, t, ua.range.style, ua.range.color, true)
+            }
+            continue
+        }
+        let r_lo = clamp_field_offset(bytes, text_at, avail, ua.range.start.to_u64())
+        let r_hi = clamp_field_offset(bytes, text_at, avail, ua.range.end.to_u64())
+        if r_hi <= r_lo { continue }
+        // Emit prefix portion strictly before replaced selection `[lo, hi)`.
+        if r_lo < lo {
+            let p_hi = if r_hi < lo { r_hi } else { lo }
+            if p_hi > r_lo {
+                let x0 = if r_lo == 0u32 { 0.0 } else { preedit_x_at(text, run_font, shown.field_text, r_lo) }
+                let x1 = if p_hi == comp_len { comp_w } else { preedit_x_at(text, run_font, shown.field_text, p_hi) }
+                if x1 > x0 {
+                    let uy = underline_center_y(oy, lh, base_in_line, t, ua.range.style)
+                    push_text_underline(mut shown, f.node, ox + (x0 - scroll), uy, x1 - x0, t, ua.range.style, ua.range.color, true)
+                }
+            }
+        }
+        // Emit suffix portion strictly after replaced selection `[lo, hi)`, shifted by preedit delta.
+        if r_hi > hi {
+            let s_lo_orig = if r_lo > hi { r_lo } else { hi }
+            if r_hi > s_lo_orig {
+                let c_lo = field_clamp_u32(lo + plen + (s_lo_orig - hi), comp_len)
+                let c_hi = field_clamp_u32(lo + plen + (r_hi - hi), comp_len)
+                if c_hi > c_lo {
+                    let x0 = preedit_x_at(text, run_font, shown.field_text, c_lo)
+                    let x1 = if c_hi == comp_len { comp_w } else { preedit_x_at(text, run_font, shown.field_text, c_hi) }
+                    if x1 > x0 {
+                        let uy = underline_center_y(oy, lh, base_in_line, t, ua.range.style)
+                        push_text_underline(mut shown, f.node, ox + (x0 - scroll), uy, x1 - x0, t, ua.range.style, ua.range.color, true)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Computes the next visual line end offset `line_hi` (and next line start `next_pos`) inside
+/// paragraph `bytes[base + p_lo .. base + p_hi)` wrapped to `wrap_w` points, without allocating.
+@budget(max_heap_allocs: 0)
+priv fn next_wrapped_visual_line<T: ui.engine.TextSystem>(
+    text: T,
+    font: ui.Font,
+    decl_bytes: Vec<u8>,
+    text_at: u32,
+    p_lo: u32,
+    p_hi: u32,
+    wrap_w: f32,
+) -> (u32, u32, f32) needs { HostTextOps } {
+    if p_lo >= p_hi { return (p_lo, p_hi, 0.0) }
+    let full_w = ui.nonneg_f32(text_line(text, font, decl_bytes, text_at + p_lo, p_hi - p_lo).w)
+    if !(wrap_w > 0.0) || !std.f32.is_finite(wrap_w) || full_w <= wrap_w {
+        return (p_hi, p_hi, full_w)
+    }
+    let bytes: [u8] = decl_bytes.view_of()
+    let base = text_at.to_u64()
+    let limit = base + p_hi.to_u64()
+    let cur = base + p_lo.to_u64()
+    let best_end = cur
+    let best_next = cur
+    let best_w = 0.0f32
+    let last_space_end = cur
+    let last_space_next = cur
+    let last_space_w = 0.0f32
+    let has_space = false
+    while cur < limit {
+        let next = ui.next_utf8_cluster(bytes, cur, limit)
+        let step = if next > cur { next } else { cur + 1u64 }
+        let cand_len = (step - (base + p_lo.to_u64())).to_u32()
+        let cw = ui.nonneg_f32(text_line(text, font, decl_bytes, text_at + p_lo, cand_len).w)
+        if cw > wrap_w && best_end > base + p_lo.to_u64() {
+            if has_space && last_space_end > base + p_lo.to_u64() {
+                return ((last_space_end - base).to_u32(), (last_space_next - base).to_u32(), last_space_w)
+            }
+            return ((best_end - base).to_u32(), (best_next - base).to_u32(), best_w)
+        }
+        best_end = step
+        best_next = step
+        best_w = cw
+        if bytes[cur] == 32u8 {
+            has_space = true
+            last_space_end = cur
+            last_space_next = step
+            last_space_w = if cur > base + p_lo.to_u64() {
+                ui.nonneg_f32(text_line(text, font, decl_bytes, text_at + p_lo, (cur - (base + p_lo.to_u64())).to_u32()).w)
+            } else {
+                0.0
+            }
+        }
+        cur = step
+    }
+    ((best_end - base).to_u32(), (best_next - base).to_u32(), best_w)
+}
+
+/// Emits resolved per-line `TextUnderline` segments for a multiline text node or multiline field,
+/// splitting on hard newlines (`\n`) and soft word-wrapping to `wrap_w`, with optional `scroll_y`.
+@budget(max_heap_allocs: 0)
+priv fn emit_multiline_underlines<T: ui.engine.TextSystem>(
+    decl: ui.engine.Decl,
+    text: T,
+    run_font: ui.Font,
+    node: u32,
+    st: ui.Style,
+    text_at: u32,
+    value_len: u32,
+    ox_base: f32,
+    oy_base: f32,
+    wrap_w: f32,
+    scroll_y: f32,
+    own_clip: bool,
+    mut shown: ui.engine.Shown,
+) needs { HostTextOps } {
+    if value_len == 0u32 { return }
+    let em = text_empty(text, run_font)
+    let pitch = run_font.pitch()
+    let lh = if pitch > 0.0 && std.f32.is_finite(pitch) {
+        pitch
+    } else if em.h > 0.0 && std.f32.is_finite(em.h) {
+        em.h
+    } else {
+        16.0 * run_font.effective_scale()
+    }
+    let base_in_line = if em.base > 0.0 && std.f32.is_finite(em.base) {
+        em.base
+    } else {
+        12.0 * run_font.effective_scale()
+    }
+    let size_pt = run_font.effective_pt()
+    let t = underline_thickness(size_pt, lh)
+    let align = field_text_align(st, run_font)
+    let bytes: [u8] = decl.bytes.view_of()
+    let base = text_at.to_u64()
+    let avail = field_span_avail(bytes, text_at, value_len)
+    if avail == 0u32 { return }
+    let u_start = underline_lower_bound(decl, node)
+    let u_end = u_start
+    while u_end < decl.underlines.len() && decl.underlines[u_end].node == node { u_end += 1u64 }
+    let has_style_ul = !(st.underline is ui.UnderlineStyle.None)
+    if !has_style_ul && u_start == u_end { return }
+
+    let line_idx: u64 = 0u64
+    let p_lo: u32 = 0u32
+    while p_lo <= avail {
+        // Find next hard newline `\n` (trimming preceding `\r`).
+        let p_hi = p_lo
+        while p_hi < avail && bytes[base + p_hi.to_u64()] != 10u8 { p_hi += 1u32 }
+        let content_hi = if p_hi > p_lo && bytes[base + (p_hi - 1u32).to_u64()] == 13u8 { p_hi - 1u32 } else { p_hi }
+        let cur_lo = p_lo
+        let done_para = false
+        while !done_para {
+            let (line_hi, next_lo, lw) = if cur_lo == content_hi {
+                (cur_lo, content_hi, 0.0f32)
+            } else {
+                next_wrapped_visual_line(text, run_font, decl.bytes, text_at, cur_lo, content_hi, wrap_w)
+            }
+            let line_oy = oy_base + line_idx.to_f32() * lh - scroll_y
+            let align_dx = field_align_offset(align, wrap_w, lw, false)
+            let line_ox = ox_base + align_dx
+            if line_hi > cur_lo {
+                if has_style_ul && lw > 0.0 {
+                    let uy = underline_center_y(line_oy, lh, base_in_line, t, st.underline)
+                    push_text_underline(mut shown, node, line_ox, uy, lw, t, st.underline, .None, own_clip)
+                }
+                for ui_k in u_start..u_end {
+                    let ua = decl.underlines[ui_k]
+                    if ua.range.style is ui.UnderlineStyle.None { continue }
+                    let r_lo: u32 = if ua.whole { 0u32 } else { clamp_field_offset(bytes, text_at, avail, ua.range.start.to_u64()) }
+                    let r_hi: u32 = if ua.whole { avail } else { clamp_field_offset(bytes, text_at, avail, ua.range.end.to_u64()) }
+                    if r_hi <= r_lo { continue }
+                    let seg_lo = if r_lo > cur_lo { r_lo } else { cur_lo }
+                    let seg_hi = if r_hi < line_hi { r_hi } else { line_hi }
+                    if seg_hi <= seg_lo { continue }
+                    let x0 = if seg_lo == cur_lo {
+                        0.0
+                    } else {
+                        ui.nonneg_f32(text_line(text, run_font, decl.bytes, text_at + cur_lo, seg_lo - cur_lo).w)
+                    }
+                    let x1 = if seg_hi == line_hi {
+                        lw
+                    } else {
+                        ui.nonneg_f32(text_line(text, run_font, decl.bytes, text_at + cur_lo, seg_hi - cur_lo).w)
+                    }
+                    if x1 > x0 {
+                        let uy = underline_center_y(line_oy, lh, base_in_line, t, ua.range.style)
+                        push_text_underline(mut shown, node, line_ox + x0, uy, x1 - x0, t, ua.range.style, ua.range.color, own_clip)
+                    }
+                }
+            }
+            line_idx += 1u64
+            if next_lo <= cur_lo || next_lo >= content_hi {
+                done_para = true
+            } else {
+                cur_lo = next_lo
+            }
+        }
+        if p_hi >= avail { break }
+        p_lo = p_hi + 1u32
+    }
+}
+
+/// Resolves underlines on a non-field `Kind.Text` or `Kind.Button` node `i` (single-line or wrapped).
+@budget(max_heap_allocs: 0)
+priv fn emit_static_node_underlines<T: ui.engine.TextSystem>(
+    decl: ui.engine.Decl,
+    laid: Laid,
+    text: T,
+    i: u64,
+    mut slide_cur: u64,
+    mut shown: ui.engine.Shown,
+) needs { HostTextOps } {
+    if i >= shown.presented.len() || i >= decl.len() || i >= shown.style.len() { return }
+    let k = decl.kind[i]
+    if !(k is ui.engine.Kind.Text | ui.engine.Kind.Button) { return }
+    let text_len = decl.text_len[i]
+    if text_len == 0u32 { return }
+    let st = shown.style[i]
+    let node = i.to_u32()
+    let u_start = underline_lower_bound(decl, node)
+    let has_decl_ul = u_start < decl.underlines.len() && decl.underlines[u_start].node == node
+    let has_style_ul = !(st.underline is ui.UnderlineStyle.None)
+    if !has_style_ul && !has_decl_ul { return }
+
+    let at = shown.presented[i]
+    let sx_raw = shown.scale_at(i)
+    let sy_raw = shown.scale_y_at(i)
+    let sx = if sx_raw > 0.0 && std.f32.is_finite(sx_raw) { sx_raw } else { 1.0 }
+    let sy = if sy_raw > 0.0 && std.f32.is_finite(sy_raw) { sy_raw } else { 1.0 }
+    let is_btn = k is ui.engine.Kind.Button
+    let tr = if is_btn {
+        button_text_rect_in(at, st.pad, laid.is_cell_medium())
+    } else {
+        inset_rect(at, st.pad)
+    }
+    if !(tr.w > 0.0 && tr.h > 0.0) { return }
+
+    while slide_cur < decl.slides.len() && decl.slides[slide_cur].node.to_u64() < i { slide_cur += 1u64 }
+    let (slide_dx, slide_dy) = if slide_cur < decl.slides.len() && decl.slides[slide_cur].node.to_u64() == i {
+        (decl.slides[slide_cur].dx, decl.slides[slide_cur].dy)
+    } else {
+        (0.0f32, 0.0f32)
+    }
+
+    let font = decl.font[i]
+    let run_face = ui.engine.effective_face(font, st)
+    let run_font = if run_face == font.face { font } else { ui.Font { face: run_face, ..font } }
+    let size_pt = run_font.effective_pt()
+    if !(size_pt > 0.0) || !std.f32.is_finite(size_pt) { return }
+    let nat_tr_x = (tr.x - at.x) / sx + slide_dx
+    let nat_tr_y = (tr.y - at.y) / sy + slide_dy
+    let nat_tr_w = tr.w / sx
+    let nat_tr_h = tr.h / sy
+    let text_at = decl.text_at[i]
+    let has_nl = span_has_newline(decl, i)
+    let is_wrapped = !is_btn && !(st.text_trim is ui.TextTrim.Cap)
+        && (has_nl || nat_tr_h > size_pt * ui.engine.RUN_WRAP_HEIGHT_RATIO)
+    if is_wrapped {
+        emit_multiline_underlines(
+            decl, text, run_font, node, st, text_at, text_len,
+            nat_tr_x, nat_tr_y, nat_tr_w, 0.0, false, mut shown,
+        )
+        return
+    }
+    let line_w = if i < laid.line.len() && laid.line[i] > 0.0 && std.f32.is_finite(laid.line[i]) {
+        laid.line[i]
+    } else {
+        ui.nonneg_f32(text_line(text, run_font, decl.bytes, text_at, text_len).w)
+    }
+    let raw_lh = if !laid.is_cell_medium() && i < laid.line_h.len() && laid.line_h[i] > 0.0 {
+        laid.line_h[i]
+    } else {
+        let em = text_empty(text, run_font)
+        if em.h > 0.0 && std.f32.is_finite(em.h) { em.h } else { 16.0 * run_font.effective_scale() }
+    }
+    let (oy, lh) = ui.field_line_band(nat_tr_y, nat_tr_h, raw_lh)
+    let em = text_empty(text, run_font)
+    let base_in_line = if st.text_trim is ui.TextTrim.Cap && i < laid.cap.len() && laid.cap[i] > 0.0 {
+        (lh + laid.cap[i]) * 0.5
+    } else if em.base > 0.0 && std.f32.is_finite(em.base) {
+        em.base
+    } else {
+        lh * 0.75
+    }
+    let align = field_text_align(st, run_font)
+    let draw_w = if line_w > nat_tr_w && nat_tr_w > 0.0 { nat_tr_w } else { line_w }
+    let align_dx = field_align_offset(align, nat_tr_w, draw_w, false)
+    let ox = nat_tr_x + align_dx
+    let t = underline_thickness(size_pt, lh)
+    if has_style_ul && draw_w > 0.0 {
+        let uy = underline_center_y(oy, lh, base_in_line, t, st.underline)
+        push_text_underline(mut shown, node, ox, uy, draw_w, t, st.underline, .None, false)
+    }
+    let bytes: [u8] = decl.bytes.view_of()
+    let avail = field_span_avail(bytes, text_at, text_len)
+    let u = u_start
+    let un = decl.underlines.len()
+    while u < un && decl.underlines[u].node == node {
+        let ua = decl.underlines[u]
+        u += 1u64
+        if ua.range.style is ui.UnderlineStyle.None { continue }
+        if ua.whole {
+            if draw_w > 0.0 {
+                let uy = underline_center_y(oy, lh, base_in_line, t, ua.range.style)
+                push_text_underline(mut shown, node, ox, uy, draw_w, t, ua.range.style, ua.range.color, false)
+            }
+            continue
+        }
+        let r_lo = clamp_field_offset(bytes, text_at, avail, ua.range.start.to_u64())
+        let r_hi = clamp_field_offset(bytes, text_at, avail, ua.range.end.to_u64())
+        if r_hi <= r_lo { continue }
+        let x0 = if r_lo == 0u32 { 0.0 } else { ui.nonneg_f32(text_line(text, run_font, decl.bytes, text_at, r_lo).w) }
+        let x1 = if r_hi == avail { line_w } else { ui.nonneg_f32(text_line(text, run_font, decl.bytes, text_at, r_hi).w) }
+        if x1 > x0 {
+            let uy = underline_center_y(oy, lh, base_in_line, t, ua.range.style)
+            push_text_underline(mut shown, node, ox + x0, uy, x1 - x0, t, ua.range.style, ua.range.color, false)
+        }
+    }
+}
+
 /// Layers field chrome onto a committed frame in `shown`: widens and slides each field's shaped
 /// run by the horizontal caret scroll so Metal never pre-truncates before shifting, and emits
 /// selection/caret marks in node order without mutating `decl`. Leaves `shown.clip[i]` at its
@@ -283,22 +832,61 @@ fn refresh_field_chrome_host_text(decl: ui.engine.Decl, fields: [ui.engine.Field
 fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fields: [ui.engine.FieldBinding], stops: [ui.authority.GlyphStop], laid: Laid, text: T, mut shown: ui.engine.Shown, eph: ui.engine.Ephemera) needs { HostTextOps } {
     shown.field_slides.clear()
     shown.field_paints.clear()
+    shown.text_underlines.clear()
+    shown.underlines_resolved = true
     shown.field_text.clear()
     shown.field_preedit_node = ui.NO_NODE
     shown.ime_cursor = ui.ImeCursor.inactive()
     let carried_scroll = shown.field_scroll
     shown.field_scroll = .None
-    if fields.len == 0 { return }
+    let any_style_ul = decl_has_any_style_underline(decl)
+    let any_underlines = any_style_ul || decl.underlines.len() > 0u64
+    let static_cur: u64 = 0u64
+    let slide_cur: u64 = 0u64
+    if fields.len == 0 {
+        if any_underlines {
+            let n = decl.len()
+            for ni in 0u64..n {
+                emit_static_node_underlines(decl, laid, text, ni, mut slide_cur, mut shown)
+            }
+        }
+        return
+    }
     let selection_color = ui.Color.srgb(88u8, 132u8, 255u8, 0.32)
     for f in fields {
         let i = f.node.to_u64()
+        if any_underlines {
+            while static_cur < i {
+                emit_static_node_underlines(decl, laid, text, static_cur, mut slide_cur, mut shown)
+                static_cur += 1u64
+            }
+            if static_cur == i { static_cur = i + 1u64 }
+        }
         if i >= shown.presented.len() || i >= decl.len() || i >= shown.style.len() { continue }
         let at = shown.presented[i]
         if !(f.kind is .SingleLine) {
-            if f.kind is .MultiLine && (f.scroll_y > 0.0 || f.top_inset > 0.0) {
-                shown.field_slides.push(ui.engine.TextSlide {
-                    node: f.node, dx: 0.0, dy: 0.0 - f.scroll_y, fade_y: 0.0, min_w: 0.0, top_inset: f.top_inset,
-                })
+            if f.kind is .MultiLine {
+                if f.scroll_y > 0.0 || f.top_inset > 0.0 {
+                    shown.field_slides.push(ui.engine.TextSlide {
+                        node: f.node, dx: 0.0, dy: 0.0 - f.scroll_y, fade_y: 0.0, min_w: 0.0, top_inset: f.top_inset,
+                    })
+                }
+                if any_underlines && f.value_len > 0u32 {
+                    let st_ml = shown.style[i]
+                    let tr_ml = editor_text_rect_in(at, st_ml.pad, laid.is_cell_medium())
+                    if tr_ml.w > 0.0 {
+                        let sx_raw = shown.scale_at(i)
+                        let sy_raw = shown.scale_y_at(i)
+                        let sx = if sx_raw > 0.0 && std.f32.is_finite(sx_raw) { sx_raw } else { 1.0 }
+                        let sy = if sy_raw > 0.0 && std.f32.is_finite(sy_raw) { sy_raw } else { 1.0 }
+                        let run_face = ui.engine.effective_face(decl.font[i], st_ml)
+                        let run_font = if run_face == decl.font[i].face { decl.font[i] } else { ui.Font { face: run_face, ..decl.font[i] } }
+                        emit_multiline_underlines(
+                            decl, text, run_font, f.node, st_ml, decl.text_at[i], f.value_len,
+                            (tr_ml.x - at.x) / sx, (tr_ml.y - at.y) / sy, tr_ml.w / sx, f.scroll_y, true, mut shown,
+                        )
+                    }
+                }
             }
             continue
         }
@@ -400,6 +988,18 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
                     caret_ink: true
                 })
             }
+            if any_underlines {
+                let sx_raw = shown.scale_at(i)
+                let sx = if sx_raw > 0.0 && std.f32.is_finite(sx_raw) { sx_raw } else { 1.0 }
+                let nat_tr_w = tr.w / sx
+                let nat_ox = (tr.x - at.x) / sx + field_align_offset(field_text_align(st, decl.font[i]), nat_tr_w, comp_w, wide_field)
+                let em = text_empty(text, run_font)
+                let base_in_line = if em.base > 0.0 && std.f32.is_finite(em.base) { em.base } else { h * 0.75 }
+                emit_preedit_field_underlines(
+                    decl, text, run_font, f, st, text_at, avail, lo, hi, plen, comp_len, comp_w,
+                    scroll, nat_ox, oy, h, base_in_line, mut shown,
+                )
+            }
             let raw_cx = ox + (caret_x_raw - scroll)
             let cx = if at.w >= 1.5 && raw_cx > at.w - 1.5 { at.w - 1.5 } else if raw_cx < 0.0 { 0.0 } else { raw_cx }
             if clause_lo == clause_hi {
@@ -428,6 +1028,19 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
         } else { 0.0 }
         let wide_field = min_w > tr.w
         shown.field_slides.push(ui.engine.TextSlide { node: f.node, dx: 0.0 - scroll, dy: 0.0, fade_y: 0.0, min_w })
+        if any_underlines && value_len > 0u32 && tr.w > 0.0 {
+            let sx_raw = shown.scale_at(i)
+            let sx = if sx_raw > 0.0 && std.f32.is_finite(sx_raw) { sx_raw } else { 1.0 }
+            let nat_tr_w = tr.w / sx
+            let nat_ox = (tr.x - at.x) / sx + field_align_offset(field_text_align(st, decl.font[i]), nat_tr_w, line_w, wide_field)
+            let run_face = ui.engine.effective_face(decl.font[i], st)
+            let run_font = if run_face == decl.font[i].face { decl.font[i] } else { ui.Font { face: run_face, ..decl.font[i] } }
+            let em = text_empty(text, run_font)
+            let base_in_line = if em.base > 0.0 && std.f32.is_finite(em.base) { em.base } else { h * 0.75 }
+            emit_single_field_underlines(
+                decl, f, stops, st, text_at, value_len, line_w, scroll, nat_ox, oy, h, base_in_line, mut shown,
+            )
+        }
         if !focused || (value_len == 0u32 && tr.w <= 0.0) { continue }
         let align_dx = field_align_offset(field_text_align(st, decl.font[i]), tr.w, line_w, wide_field)
         let ox = (tr.x - at.x) + align_dx
@@ -453,6 +1066,13 @@ fn refresh_field_chrome_with<T: ui.engine.TextSystem>(decl: ui.engine.Decl, fiel
         let u16_lo = ui.edit_utf16(bytes, text_at.to_u64(), sel_lo.to_u64(), sel_lo.to_u64())
         let u16_hi = if sel_lo == sel_hi { u16_lo } else { ui.edit_utf16(bytes, text_at.to_u64(), sel_hi.to_u64(), sel_hi.to_u64()) }
         shown.ime_cursor = ui.ImeCursor.at(ui.Rect.new(at.x + cx, at.y + ime_oy, 1.5, ime_h), u16_lo, u16_hi)
+    }
+    if any_underlines {
+        let n = decl.len()
+        while static_cur < n {
+            emit_static_node_underlines(decl, laid, text, static_cur, mut slide_cur, mut shown)
+            static_cur += 1u64
+        }
     }
 }
 

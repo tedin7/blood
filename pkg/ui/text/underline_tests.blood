@@ -1,0 +1,502 @@
+/// Headless tests for `Style.underline`, `View.underline`, and inline `View.underline_range` /
+/// `View.underline_ranges` on static text, single-line text fields, scrolled/IME fields, and
+/// multiline fields/wrapped text (issue #11406).
+namespace ui.underline_tests
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn red_ink() -> ui.Color { ui.Color.srgb(235u8, 64u8, 52u8, 1.0) }
+priv fn blue_ink() -> ui.Color { ui.Color.srgb(48u8, 128u8, 255u8, 1.0) }
+priv fn cyan_ink() -> ui.Color { ui.Color.srgb(0u8, 210u8, 230u8, 1.0) }
+priv fn gold_ink() -> ui.Color { ui.Color.srgb(245u8, 185u8, 40u8, 1.0) }
+
+priv fn quad_rect(q: ui.engine.QuadInst) -> ui.Rect {
+    let r = std.simd.f32x4.to_array(q.rect)
+    ui.Rect.new(r[0u64], r[1u64], r[2u64], r[3u64])
+}
+
+priv fn quad_fill(q: ui.engine.QuadInst) -> [f32; 4] {
+    let f = std.simd.f16x4.to_array(q.fill)
+    [f[0u64].to_f32(), f[1u64].to_f32(), f[2u64].to_f32(), f[3u64].to_f32()]
+}
+
+priv fn stroke_pts(s: ui.engine.StrokeInst) -> (f32, f32, f32, f32, f32, f32, f32) {
+    let c = std.simd.f32x4.to_array(s.ctrl)
+    let e = std.simd.f32x4.to_array(s.end_w)
+    (c[0u64], c[1u64], c[2u64], c[3u64], e[0u64], e[1u64], e[2u64])
+}
+
+priv fn stroke_kind(s: ui.engine.StrokeInst) -> u32 {
+    std.simd.u32x4.to_array(s.meta)[3u64]
+}
+
+priv fn stroke_caps(s: ui.engine.StrokeInst) -> u32 {
+    std.simd.u32x4.to_array(s.meta)[2u64]
+}
+
+// --- 1. Static text Style.underline & View.underline ---
+
+struct StaticLinkApp {
+    text: str = "https://blood.dev"
+    style: ui.UnderlineStyle = .Solid
+    align: ui.TextAlign = .Left
+    box_w: ui.Sizing = .Hug
+    explicit_color: Option<ui.Color> = .None
+    opacity: f32 = 1.0
+}
+
+priv fn static_link_draw(s: StaticLinkApp, mut v: ui.View<u64>) {
+    v.col("root", ui.Box.fill(), |mut v| {
+        let link_st = v.style(ui.Style {
+            color: .Some(blue_ink())
+            hover_color: .Some(cyan_ink())
+            text_align: .Some(s.align)
+            underline: if s.explicit_color is .Some(_) { .None } else { s.style }
+            opacity: s.opacity
+        })
+        v.text_box("link", s.text, s.box_w, .Hug, link_st)
+        v.on_click(1u64)
+        if s.explicit_color is .Some(c) {
+            let ok = v.underline(s.style, c)
+            assert ok == !(s.style is .None)
+        }
+    })
+}
+
+priv fn static_link_on(mut _s: StaticLinkApp, move _msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    cmds
+}
+
+test "Style.underline emits crisp solid, dashed, dotted, and wavy underlines on static text and tracks hover_color" {
+    assert std.mem.size_of<ui.Style>() == 456u64
+
+    // Solid underline on hugging link text (17 chars * 7.0 pt = 119.0 pt).
+    let app = StaticLinkApp { text: "https://blood.dev", style: .Solid }
+    let w = ui.Scene.open<u64>(16, 300.0, 120.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, static_link_draw)
+    let fb = ui.engine.FrameBuffers.new()
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+    assert fb.runs.len() == 1u64
+    assert fb.quads.len() == 1u64
+    assert fb.strokes.len() == 0u64
+    let r = quad_rect(fb.quads[0u64])
+    assert approx(r.x, 0.0, 0.01) && approx(r.w, 119.0, 0.01) && approx(r.h, 1.0, 0.01)
+    assert r.y >= 12.0 && r.y <= 15.0
+    let idle_fill = quad_fill(fb.quads[0u64])
+    assert idle_fill[2u64] > idle_fill[1u64] && idle_fill[3u64] > 0.9
+
+    // Hovering updates resolved text ink color -> underline inherits hover_color automatically.
+    w.input_with(mut app, .Move { x: 20.0, y: 8.0 }, static_link_draw, static_link_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, static_link_draw)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+    assert fb.quads.len() == 1u64
+    let hover_fill = quad_fill(fb.quads[0u64])
+    // cyan_ink has higher green channel than blue_ink.
+    assert hover_fill[1u64] > idle_fill[1u64] + 0.1
+
+    // Center alignment inside a 200 pt Fixed box underlines strictly the 119 pt text span, not 200 pt.
+    let centered = StaticLinkApp { text: "https://blood.dev", style: .Solid, align: .Center, box_w: .Fixed(200.0) }
+    let wc = ui.Scene.open<u64>(16, 300.0, 120.0)
+    wc.prefer(.Instant)
+    let _ = wc.step_with(centered, mut sh, ui.OutlineText {}, static_link_draw)
+    ui.engine.encode_gpu(wc.slab.v.decl, wc.slab.shown, .Dark, mut fb)
+    assert fb.quads.len() == 1u64
+    let cr = quad_rect(fb.quads[0u64])
+    assert approx(cr.x, (200.0 - 119.0) * 0.5, 0.01) && approx(cr.w, 119.0, 0.01)
+
+    // Empty text emits zero underline primitives.
+    let empty = StaticLinkApp { text: "", style: .Solid }
+    let we = ui.Scene.open<u64>(16, 300.0, 120.0)
+    we.prefer(.Instant)
+    let _ = we.step_with(empty, mut sh, ui.OutlineText {}, static_link_draw)
+    ui.engine.encode_gpu(we.slab.v.decl, we.slab.shown, .Dark, mut fb)
+    assert fb.quads.len() == 0u64 && fb.strokes.len() == 0u64
+
+    // Dashed and Dotted emit multiple quads along the span; Dotted has rounded dot radii.
+    let dashed = StaticLinkApp { text: "dashed link", style: .Dashed }
+    let wd = ui.Scene.open<u64>(16, 300.0, 120.0)
+    wd.prefer(.Instant)
+    let _ = wd.step_with(dashed, mut sh, ui.OutlineText {}, static_link_draw)
+    ui.engine.encode_gpu(wd.slab.v.decl, wd.slab.shown, .Dark, mut fb)
+    assert fb.quads.len() > 2u64 && fb.strokes.len() == 0u64
+
+    let dotted = StaticLinkApp { text: "dotted link", style: .Dotted }
+    let wdot = ui.Scene.open<u64>(16, 300.0, 120.0)
+    wdot.prefer(.Instant)
+    let _ = wdot.step_with(dotted, mut sh, ui.OutlineText {}, static_link_draw)
+    ui.engine.encode_gpu(wdot.slab.v.decl, wdot.slab.shown, .Dark, mut fb)
+    assert fb.quads.len() > 4u64 && fb.strokes.len() == 0u64
+    let rad0 = std.simd.f16x4.to_array(fb.quads[0u64].radii)[0u64].to_f32()
+    assert rad0 > 0.0
+
+    // Wavy emits C1-continuous quadratic Bezier StrokeInsts with alternating up/down control points.
+    let wavy = StaticLinkApp { text: "misspelled", style: .Wavy, explicit_color: .Some(red_ink()), opacity: 0.5 }
+    let ww = ui.Scene.open<u64>(16, 300.0, 120.0)
+    ww.prefer(.Instant)
+    let _ = ww.step_with(wavy, mut sh, ui.OutlineText {}, static_link_draw)
+    ui.engine.encode_gpu(ww.slab.v.decl, ww.slab.shown, .Dark, mut fb)
+    assert fb.quads.len() == 0u64 && fb.strokes.len() >= 4u64
+    let first = stroke_pts(fb.strokes[0u64])
+    let second = stroke_pts(fb.strokes[1u64])
+    let last = stroke_pts(fb.strokes[fb.strokes.len() - 1u64])
+    assert stroke_kind(fb.strokes[0u64]) == ui.engine.STROKE_BEZIER
+    assert (stroke_caps(fb.strokes[0u64]) & ui.CAP_ROUND) != 0u32
+    assert approx(first.0, 0.0, 0.01) && approx(last.4, 70.0, 0.01)
+    assert approx(first.4, second.0, 0.001) && approx(first.5, second.1, 0.001)
+    // Alternating control-point Y around centerline (up then down).
+    assert first.3 < first.1 && second.3 > second.1
+    // Explicit color respects node opacity (0.5).
+    let st_ink = std.simd.f16x4.to_array(fb.strokes[0u64].ink)
+    assert approx(st_ink[3u64].to_f32(), 0.5, 0.05)
+}
+
+// --- 2. Single-line TextField inline ranges (focused, unfocused, scrolled, IME, UTF-8) ---
+
+struct FieldUlApp {
+    field: ui.TextField = ui.TextField {}
+    ranges: Vec<ui.UnderlineRange> = []
+    field_w: f32 = 220.0
+}
+
+priv fn field_ul_draw(s: FieldUlApp, mut v: ui.View<ui.FieldChange>) {
+    v.col("root", ui.Box.fill(), |mut v| {
+        let st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0) })
+        v.text_field(
+            "msg",
+            "Message",
+            s.field,
+            ui.FieldSpec { w: .Fixed(s.field_w), h: .Fixed(34.0), style: st },
+            |move ch| ch,
+        )
+        let _ = v.underline_ranges(s.ranges.view_of())
+    })
+}
+
+priv fn field_ul_on(mut s: FieldUlApp, move ch: ui.FieldChange, move cmds: ui.Cmds<ui.FieldChange>) -> ui.Cmds<ui.FieldChange> {
+    let _ = s.field.apply_change(ch)
+    cmds
+}
+
+test "inline underline and wavy squiggle ranges on TextField align to exact [start..end] bounds (focused and unfocused)" {
+    let app = FieldUlApp {}
+    app.field.set("hello wrld test")
+    // "wrld" = bytes [6, 10) wavy red; "test" = bytes [11, 15) solid gold.
+    app.ranges.push(ui.UnderlineRange.wavy(6u32, 10u32, red_ink()))
+    app.ranges.push(ui.UnderlineRange.solid(11u32, 15u32, gold_ink()))
+
+    let w = ui.Scene.open<ui.FieldChange>(16, 300.0, 120.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, field_ul_draw)
+
+    // Unfocused: both resolved underlines MUST still be present!
+    assert w.slab.shown.field_paints.len() == 0u64
+    assert w.slab.shown.text_underlines.len() == 2u64
+    let u_wavy = w.slab.shown.text_underlines[0u64]
+    let u_solid = w.slab.shown.text_underlines[1u64]
+    // Left pad is 8.0; OutlineText advance = 7.0 pt/char.
+    assert u_wavy.style == .Wavy && u_wavy.own_clip
+    assert approx(u_wavy.x, 8.0 + 6.0 * 7.0, 0.01) && approx(u_wavy.w, 4.0 * 7.0, 0.01)
+    assert u_solid.style == .Solid && u_solid.own_clip
+    assert approx(u_solid.x, 8.0 + 11.0 * 7.0, 0.01) && approx(u_solid.w, 4.0 * 7.0, 0.01)
+
+    let fb = ui.engine.FrameBuffers.new()
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+    assert fb.strokes.len() >= 4u64
+    let w0 = stroke_pts(fb.strokes[0u64])
+    let wn = stroke_pts(fb.strokes[fb.strokes.len() - 1u64])
+    assert approx(w0.0, 50.0, 0.01) && approx(wn.4, 78.0, 0.01)
+    // Solid underline quad is marked QUAD_FIELD_MARK and sits at [85.0, 113.0].
+    let found_solid = false
+    for q in fb.quads {
+        if (q.flags & ui.engine.QUAD_FIELD_MARK) != 0u32 {
+            let qr = quad_rect(q)
+            if approx(qr.x, 85.0, 0.01) && approx(qr.w, 28.0, 0.01) {
+                found_solid = true
+            }
+        }
+    }
+    assert found_solid
+
+    // Focused + horizontal scroll: long text scrolls caret to end; underline shifts by -scroll!
+    let long_app = FieldUlApp { field_w: 80.0 }
+    long_app.field.set("01234567890123456789_wrld")
+    // "wrld" = bytes [21, 25), total len = 25 (25 * 7 = 175 pt > 64 pt inner width).
+    long_app.ranges.push(ui.UnderlineRange.wavy(21u32, 25u32, red_ink()))
+    let ws = ui.Scene.open<ui.FieldChange>(16, 300.0, 120.0)
+    ws.prefer(.Instant)
+    let _ = ws.step_with(long_app, mut sh, ui.OutlineText {}, field_ul_draw)
+    let fid = ui.key("root").child("msg")
+    ws.input_with(mut long_app, .Focus { id: fid }, field_ul_draw, field_ul_on)
+    let _ = ws.step_with(long_app, mut sh, ui.OutlineText {}, field_ul_draw)
+    assert ws.slab.shown.field_slides.len() == 1u64
+    let scroll_dx = ws.slab.shown.field_slides[0u64].dx
+    assert scroll_dx < -50.0
+    assert ws.slab.shown.text_underlines.len() == 1u64
+    let su = ws.slab.shown.text_underlines[0u64]
+    assert approx(su.x, 8.0 + 21.0 * 7.0 + scroll_dx, 0.01)
+    assert approx(su.w, 4.0 * 7.0, 0.01)
+
+    // Active IME preedit inserted before "wrld" shifts the committed range right accurately.
+    let ime_app = FieldUlApp { field_w: 260.0 }
+    ime_app.field.set("hi wrld")
+    ime_app.field.select(0u64, 0u64)
+    ime_app.ranges.push(ui.UnderlineRange.wavy(3u32, 7u32, red_ink()))
+    let wi = ui.Scene.open<ui.FieldChange>(16, 300.0, 120.0)
+    wi.prefer(.Instant)
+    let _ = wi.step_with(ime_app, mut sh, ui.OutlineText {}, field_ul_draw)
+    wi.input_with(mut ime_app, .Focus { id: fid }, field_ul_draw, field_ul_on)
+    let _ = wi.step_with(ime_app, mut sh, ui.OutlineText {}, field_ul_draw)
+    let before_x = wi.slab.shown.text_underlines[0u64].x
+    wi.input_with(mut ime_app, .Preedit { text: "AB", cursor_start: 2u32, cursor_end: 2u32 }, field_ul_draw, field_ul_on)
+    let _ = wi.step_with(ime_app, mut sh, ui.OutlineText {}, field_ul_draw)
+    assert wi.slab.shown.text_underlines.len() == 1u64
+    let after_x = wi.slab.shown.text_underlines[0u64].x
+    assert approx(after_x - before_x, 2.0 * 7.0, 0.05)
+
+    // Multi-byte UTF-8 / emoji offsets snap safely without trapping.
+    let utf8_app = FieldUlApp { field_w: 220.0 }
+    utf8_app.field.set("a😀b")
+    // "😀" is 4 UTF-8 bytes at [1..5); passing mid-codepoint start=2 snaps cleanly.
+    utf8_app.ranges.push(ui.UnderlineRange.solid(2u32, 6u32, blue_ink()))
+    let wu = ui.Scene.open<ui.FieldChange>(16, 300.0, 120.0)
+    wu.prefer(.Instant)
+    let _ = wu.step_with(utf8_app, mut sh, ui.OutlineText {}, field_ul_draw)
+    assert wu.slab.shown.text_underlines.len() == 1u64
+    assert wu.slab.shown.text_underlines[0u64].w > 0.0
+}
+
+// --- 3. Multiline platform field & wrapped text with scrolling ---
+
+struct MultiUlApp {
+    value: str = "first line\nsecond wrld\nthird line"
+    scroll_y: f32 = 0.0
+    field_w: f32 = 200.0
+    ranges: Vec<ui.UnderlineRange> = []
+}
+
+priv fn multi_ul_draw(s: MultiUlApp, mut v: ui.View<u64>) {
+    v.col("root", ui.Box.fill(), |mut v| {
+        let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0) })
+        v.platform_field(
+            "composer",
+            "Composer",
+            s.value,
+            ui.doc.Selection {},
+            1u64,
+            true,
+            ui.FieldSpec { w: .Fixed(s.field_w), h: .Fixed(80.0), style: st, scroll_y: s.scroll_y },
+        )
+        let _ = v.underline_ranges(s.ranges.view_of())
+    })
+}
+
+test "multiline field emits per-line underline segments across hard newlines, soft wrapping, and scroll_y" {
+    let sh = ui.Window.headless(.Dark)
+
+    // Hard newlines: "first line\nsecond wrld\nthird line"
+    // "second " is bytes 11..18, "wrld" is bytes 18..22 (line 1, col 7..11).
+    // Cross-newline range [6..17) covers "line" on line 0 and "second" on line 1.
+    let app = MultiUlApp {}
+    app.ranges.push(ui.UnderlineRange.wavy(18u32, 22u32, red_ink()))
+    app.ranges.push(ui.UnderlineRange.solid(6u32, 17u32, blue_ink()))
+    let w = ui.Scene.open<u64>(16, 300.0, 140.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, multi_ul_draw)
+
+    // Expect 3 segments: line 0 "line", line 1 "wrld", line 1 "second".
+    assert w.slab.shown.text_underlines.len() == 3u64
+    let seg_l0 = w.slab.shown.text_underlines[0u64]
+    let seg_wavy = w.slab.shown.text_underlines[1u64]
+    let seg_l1 = w.slab.shown.text_underlines[2u64]
+    assert seg_l0.style == .Solid && approx(seg_l0.x, 10.0 + 6.0 * 7.0, 0.01) && approx(seg_l0.w, 4.0 * 7.0, 0.01)
+    assert seg_wavy.style == .Wavy && approx(seg_wavy.x, 10.0 + 7.0 * 7.0, 0.01) && approx(seg_wavy.w, 4.0 * 7.0, 0.01)
+    assert seg_l1.style == .Solid && approx(seg_l1.x, 10.0, 0.01) && approx(seg_l1.w, 6.0 * 7.0, 0.01)
+    // Line 1 sits exactly one 16 pt line height below line 0.
+    assert approx(seg_l1.y - seg_l0.y, 16.0, 0.05)
+
+    // Vertical scroll_y shifts all underline Y positions upward by scroll_y.
+    let scrolled = MultiUlApp { scroll_y: 12.0, ranges: [ui.UnderlineRange.wavy(18u32, 22u32, red_ink())] }
+    let ws = ui.Scene.open<u64>(16, 300.0, 140.0)
+    ws.prefer(.Instant)
+    let _ = ws.step_with(scrolled, mut sh, ui.OutlineText {}, multi_ul_draw)
+    assert ws.slab.shown.text_underlines.len() == 1u64
+    assert approx(ws.slab.shown.text_underlines[0u64].y, seg_wavy.y - 12.0, 0.05)
+
+    // Soft word-wrap: inner width 80 - 20 = 60 pt (~8 chars at 7 pt). "alpha beta gamma" wraps
+    // onto 3 visual lines ("alpha", "beta", "gamma"); "beta" = bytes [6..10) sits on visual line 1.
+    let wrapped = MultiUlApp {
+        value: "alpha beta gamma"
+        field_w: 80.0
+        ranges: [ui.UnderlineRange.wavy(6u32, 10u32, red_ink())]
+    }
+    let ww = ui.Scene.open<u64>(16, 300.0, 140.0)
+    ww.prefer(.Instant)
+    let _ = ww.step_with(wrapped, mut sh, ui.OutlineText {}, multi_ul_draw)
+    assert ww.slab.shown.text_underlines.len() == 1u64
+    let wu = ww.slab.shown.text_underlines[0u64]
+    assert approx(wu.x, 10.0, 0.01) && approx(wu.w, 4.0 * 7.0, 0.01)
+    assert approx(wu.y, seg_wavy.y, 0.05)
+}
+
+// --- 4. Validation, Overlay ordering, Memo replay, Audit & Zero-Alloc Warm Frame ---
+
+struct OverlayMemoApp {
+    rev: u64 = 1u64
+    field: ui.TextField = ui.TextField {}
+}
+
+priv fn overlay_memo_draw(s: OverlayMemoApp, mut v: ui.View<ui.FieldChange>) {
+    v.col("root", ui.Box.fill(), |mut v| {
+        // Invalid calls on container / empty range / None style return false.
+        assert !v.underline(.Solid, red_ink())
+        assert !v.underline_range(ui.UnderlineRange.wavy(5u32, 5u32, red_ink()))
+        assert !v.underline_range(ui.UnderlineRange.wavy(8u32, 2u32, red_ink()))
+
+        // Overlay wavy underline declared BEFORE base field wavy underline to exercise base-first partition!
+        let ov_st = v.style(ui.Style { overlay: true, color: .Some(blue_ink()), underline: .Wavy })
+        v.text("ov_link", "overlay", ov_st)
+
+        v.col_rev("memo_links", s.rev, ui.Box.col(4.0), |mut v| {
+            let st = v.style(ui.Style { color: .Some(blue_ink()) })
+            v.text("m1", "cached link", st)
+            assert v.underline(.Solid, gold_ink())
+            v.text("m2", "inline range", st)
+            assert v.underline_range(ui.UnderlineRange.wavy(7u32, 12u32, red_ink()))
+        })
+
+        v.text_field(
+            "f",
+            "Input",
+            s.field,
+            ui.FieldSpec { w: .Fixed(180.0), h: .Fixed(34.0) },
+            |move ch| ch,
+        )
+        assert v.underline_range(ui.UnderlineRange.wavy(0u32, 4u32, red_ink()))
+        assert v.underline_range(ui.UnderlineRange.solid(5u32, 9u32, blue_ink()))
+    })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_underline_frame(
+    decl: ui.engine.Decl,
+    fields: [ui.engine.FieldBinding],
+    stops: [ui.authority.GlyphStop],
+    laid: ui.engine.Laid,
+    mut shown: ui.engine.Shown,
+    eph: ui.engine.Ephemera,
+    mut fb: ui.engine.FrameBuffers,
+) {
+    ui.engine.refresh_field_chrome(decl, fields, stops, laid, ui.OutlineText {}, mut shown, eph)
+    ui.engine.encode_gpu(decl, shown, .Dark, mut fb)
+}
+
+test "overlay wavy strokes stay base-before-overlay, memo replays underlines, audit is clean, and warm frame allocates zero" {
+    let app = OverlayMemoApp {}
+    app.field.set("tyop word")
+    let w = ui.Scene.open<ui.FieldChange>(32, 320.0, 200.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    // Frame 1 (cold) + Frame 2 (memo replay).
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, overlay_memo_draw)
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, overlay_memo_draw)
+
+    // Memo replayed both m1 and m2 underlines + field 2 underlines + ov_link Style.underline = 5 resolved underlines.
+    assert w.slab.shown.text_underlines.len() == 5u64
+
+    let fb = ui.engine.FrameBuffers.empty()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+
+    // Strict base-before-overlay partition invariant on fb.strokes.
+    let saw_ov = false
+    let base_strokes: u64 = 0u64
+    let ov_strokes: u64 = 0u64
+    for s in fb.strokes {
+        let is_ov = ui.canvas.stroke_is_overlay(s)
+        if is_ov {
+            saw_ov = true
+            ov_strokes += 1u64
+        } else {
+            assert !saw_ov
+            base_strokes += 1u64
+        }
+    }
+    assert base_strokes >= 4u64 && ov_strokes >= 4u64
+
+    // Audit frame: zero warnings on underline quads and wavy strokes!
+    let warnings: Vec<ui.AuditWarning> = []
+    ui.audit_frame_panes(
+        fb, [], [], [], [], [], [], [], [], [], [],
+        ui.AuditConfig { viewport: ui.Rect.new(0.0, 0.0, 320.0, 200.0) },
+        mut warnings,
+    )
+    assert warnings.len() == 0u64
+
+    // Warm frame (refresh_field_chrome + encode_gpu) makes ZERO heap allocations.
+    ui.engine.ensure_text_underlines(w.slab.v.decl, mut w.slab.shown)
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    warm_underline_frame(
+        w.slab.v.decl,
+        w.slab.v.fields.view_of(),
+        w.slab.v.field_stops.view_of(),
+        w.slab.laid,
+        mut w.slab.shown,
+        w.eph,
+        mut fb,
+    )
+    assert fb.strokes.len() == base_strokes + ov_strokes
+}
+
+test "direct encode_gpu without refresh_field_chrome still renders Style.underline" {
+    let v = ui.View.new<u64>(8, 200.0, 80.0)
+    v.col("root", ui.Box.fill(), |mut v| {
+        let st = v.style(ui.Style { color: .Some(blue_ink()), underline: .Solid })
+        v.text("direct", "hello", st)
+    })
+    let laid = ui.engine.Laid.new(8)
+    ui.engine.place(v.decl, 200.0, 80.0, ui.OutlineText {}, mut laid)
+    let shown = ui.engine.Shown.new(8)
+    let prev = ui.engine.Shown.new(8)
+    let motion = ui.engine.Tracks.new(8)
+    motion.pref = .Instant
+    ui.engine.commit(v.decl, laid, ui.engine.Ephemera.new(), prev, mut motion, .Rebuild { cause: .Open }, 0u64, mut shown)
+    assert !shown.underlines_resolved
+    let fb = ui.engine.FrameBuffers.new()
+    ui.engine.encode_gpu(v.decl, shown, .Dark, mut fb)
+    assert fb.runs.len() == 1u64 && fb.quads.len() == 1u64
+    let qr = quad_rect(fb.quads[0u64])
+    assert approx(qr.w, 35.0, 0.01) && approx(qr.h, 1.0, 0.01)
+}
+
+struct SimpleFieldUlApp {
+    value: str = "hello speling"
+}
+
+priv fn simple_field_ul_draw(s: SimpleFieldUlApp, mut v: ui.View<str>) {
+    v.col("root", ui.Box.fill(), |mut v| {
+        let st = v.style(ui.Style { pad: ui.Insets.xy(6.0, 4.0) })
+        v.field("q", "Query", s.value, ui.FieldSpec { w: .Fixed(200.0), h: .Fixed(34.0), style: st }, |move next| next)
+        assert v.underline_range(ui.UnderlineRange.wavy(6u32, 13u32, red_ink()))
+    })
+}
+
+test "View.field simple text field supports inline underline_range" {
+    let app = SimpleFieldUlApp {}
+    let w = ui.Scene.open<str>(16, 260.0, 80.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, simple_field_ul_draw)
+    assert w.slab.shown.text_underlines.len() == 1u64
+    let u = w.slab.shown.text_underlines[0u64]
+    assert u.style == .Wavy && u.own_clip
+    assert approx(u.x, 6.0 + 6.0 * 7.0, 0.01) && approx(u.w, 7.0 * 7.0, 0.01)
+    let fb = ui.engine.FrameBuffers.new()
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, .Dark, mut fb)
+    assert fb.strokes.len() >= 4u64
+}
