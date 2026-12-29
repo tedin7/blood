@@ -169,7 +169,7 @@ priv fn resolved_base_at(decl: ui.engine.Decl, heights: Vec<ui.Sizing>, laid: ui
 }
 
 @budget(max_heap_allocs: 0)
-priv fn span_has_newline(decl: ui.engine.Decl, i: u64) -> bool {
+fn span_has_newline(decl: ui.engine.Decl, i: u64) -> bool {
     let start = decl.text_at[i].to_u64()
     let end = start + decl.text_len[i].to_u64()
     if end > decl.bytes.len() { return false }

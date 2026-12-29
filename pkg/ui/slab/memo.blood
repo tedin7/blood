@@ -51,6 +51,7 @@ struct MemoStart {
     shares: u64 = 0
     marks: u64 = 0
     slides: u64 = 0
+    underlines: u64 = 0
     live_boxes: u64 = 0
     paints: u64 = 0
     paint_texts: u64 = 0
@@ -111,7 +112,7 @@ fn memo_start<Msg>(v: ui.View<Msg>, start_ord: u32) -> MemoStart {
     MemoStart {
         nodes: v.decl.len(), bytes: v.decl.bytes.len(), msgs: v.msgs.len()
         tracks: v.decl.tracks.len(), lists: v.decl.lists.len(), shares: v.decl.shares.len()
-        slides: v.decl.slides.len(), live_boxes: v.decl.live_boxes.len()
+        slides: v.decl.slides.len(), underlines: v.decl.underlines.len(), live_boxes: v.decl.live_boxes.len()
         paints: v.decl.paints.len()
         paint_texts: v.decl.paint_texts.len()
         marks: v.decl.marks.len(), images: v.decl.images.len(), icons: v.decl.icons.len()
@@ -363,6 +364,7 @@ priv fn append_nodes_with(src: Decl, a: MemoStart, parent: u32, msgs: u64, style
 @inline(always)
 priv fn has_extras(src: Decl, a: MemoStart) -> bool {
     src.slides.len() > a.slides
+        || src.underlines.len() > a.underlines
         || src.live_boxes.len() > a.live_boxes
         || src.paints.len() > a.paints
         || src.paint_texts.len() > a.paint_texts
@@ -385,6 +387,11 @@ fn append_extras(src: Decl, a: MemoStart, msgs: u64, mut dst: Decl) {
     for i in a.slides..src.slides.len() {
         let item = src.slides[i]
         dst.slides.push(TextSlide { node: shifted_index(item.node, a.nodes, base), ..item })
+    }
+    reserve_tail(src.underlines.len(), a.underlines, mut dst.underlines)
+    for i in a.underlines..src.underlines.len() {
+        let item = src.underlines[i]
+        dst.underlines.push(UnderlineAt { node: shifted_index(item.node, a.nodes, base), ..item })
     }
     reserve_tail(src.live_boxes.len(), a.live_boxes, mut dst.live_boxes)
     for i in a.live_boxes..src.live_boxes.len() {
@@ -496,6 +503,7 @@ fn memo_closed<Msg>(v: ui.View<Msg>, a: MemoStart) -> bool {
         }
     }
     if v.decl.slides.len() > a.slides && v.decl.slides[a.slides].node.to_u64() < a.nodes { return false }
+    if v.decl.underlines.len() > a.underlines && v.decl.underlines[a.underlines].node.to_u64() < a.nodes { return false }
     if v.decl.live_boxes.len() > a.live_boxes && v.decl.live_boxes[a.live_boxes].node.to_u64() < a.nodes { return false }
     if v.decl.paints.len() > a.paints && v.decl.paints[a.paints].node.to_u64() < a.nodes { return false }
     if v.decl.paint_texts.len() > a.paint_texts && v.decl.paint_texts[a.paint_texts].node.to_u64() < a.nodes { return false }

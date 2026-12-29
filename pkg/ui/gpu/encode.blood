@@ -312,8 +312,34 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
         if i < shown.style.len() && has_gradient_border(shown.style[i]) { grad_borders += 1 }
         if i < shown.style.len() && has_gradient_shadow(shown.style[i]) { grad_shadows += 1 }
     }
+    let ul_quads: u64 = 0u64
+    let ul_strokes: u64 = 0u64
+    let ul_clips: u64 = 0u64
+    if shown.underlines_resolved {
+        for u in shown.text_underlines {
+            let ni = u.node.to_u64()
+            let sx = if ni < shown.scales.len() { shown.scale_at(ni) } else { 1.0 }
+            let sy = if ni < shown.scales.len() { shown.scale_y_at(ni) } else { 1.0 }
+            let (q_n, s_n) = underline_primitive_counts(u.style, u.w * sx, u.thickness * sy, sx)
+            ul_quads = std.u64.saturating_add(ul_quads, q_n)
+            ul_strokes = std.u64.saturating_add(ul_strokes, s_n)
+            if s_n > 0u64 { ul_clips = std.u64.saturating_add(ul_clips, 1u64) }
+        }
+    } else {
+        for i in 0u64..shown.id.len() {
+            if i < shown.style.len() && !(shown.style[i].underline is ui.UnderlineStyle.None)
+                && i < shown.presented.len() {
+                let sx = shown.scale_at(i)
+                let sy = shown.scale_y_at(i)
+                let (q_n, s_n) = underline_primitive_counts(shown.style[i].underline, shown.presented[i].w, sy, sx)
+                ul_quads = std.u64.saturating_add(ul_quads, q_n)
+                ul_strokes = std.u64.saturating_add(ul_strokes, s_n)
+                if s_n > 0u64 { ul_clips = std.u64.saturating_add(ul_clips, 1u64) }
+            }
+        }
+    }
     // +2 for active/fading focus rings, +MAX_CARDS for optional rotation/stretch card markers.
-    ui.engine.grow_vec(mut fb.quads, shown.id.len() + grad_borders + grad_shadows + decl.paints.len() + shown.field_paints.len() + 2u64 + MAX_CARDS)
+    ui.engine.grow_vec(mut fb.quads, shown.id.len() + grad_borders + grad_shadows + decl.paints.len() + shown.field_paints.len() + ul_quads + 2u64 + MAX_CARDS)
     ui.engine.grow_vec(mut fb.live_targets, decl.live_boxes.len())
     let gt_from = shown.ghost_texts_from.to_u64()
     let gi_from = shown.ghost_icons_from.to_u64()
@@ -341,7 +367,7 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
     ui.engine.grow_vec(mut fb.icons, decl.icons.len() + ghost_icons)
     ui.engine.grow_vec(mut fb.tris, std.num.max<u64>(decl.tris.len(), shown.tris.len()))
     ui.engine.grow_vec(mut fb.images, decl.images.len() + ghost_images)
-    ui.engine.grow_vec(mut fb.strokes, std.num.max<u64>(decl.strokes.len(), shown.live.len()))
+    ui.engine.grow_vec(mut fb.strokes, std.u64.saturating_add(std.num.max<u64>(decl.strokes.len(), shown.live.len()), ul_strokes))
     let ghost_field_clips: u64 = 0
     if ghost_runs > 0 {
         for gi in gt_from..shown.fade_texts.len() {
@@ -355,7 +381,7 @@ pub fn FrameBuffers.ensure_for(mut fb: FrameBuffers, decl: ui.engine.Decl, shown
     for ck in 0u64..cards.len() {
         if cards[ck].is_stretch() { stretch_clip_n += 1u64 }
     }
-    ui.engine.grow_vec(mut fb.clips, std.num.min<u64>(shown.clips.len() + rounded_clips + ax_run_clips + shown.field_slides.len() + ml_fields + ghost_field_clips + decl.paints.len() + shown.field_paints.len() + pt_clip_bound + stretch_clip_n, ui.engine.MAX_CLIPS))
+    ui.engine.grow_vec(mut fb.clips, std.num.min<u64>(shown.clips.len() + rounded_clips + ax_run_clips + shown.field_slides.len() + ml_fields + ghost_field_clips + decl.paints.len() + shown.field_paints.len() + pt_clip_bound + stretch_clip_n + ul_clips, ui.engine.MAX_CLIPS))
     fb.clip_index.ensure()
 }
 
@@ -1505,6 +1531,236 @@ priv fn flush_focus_layers(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: 
         emit_focus_layer_for(shown, theme, shown.focus_anchor.to_u64(), shown.focus_layer_alpha, mut bands, mut fb)
     }
 }
+
+/// Hard cap on repeated segments (waves/dashes/dots) emitted for a single underline span so
+/// pathological widths remain bounded and warm-frame capacity stays predictable.
+priv const MAX_UNDERLINE_SEGMENTS: u64 = 256u64
+
+@budget(max_heap_allocs: 0)
+priv fn underline_wave_count(w: f32, thickness: f32, sx: f32) -> u64 {
+    if !(w > 0.0) || !std.f32.is_finite(w) { return 0u64 }
+    let s = if sx > 0.0 && std.f32.is_finite(sx) { sx } else { 1.0 }
+    let t = if thickness > 1.0 && std.f32.is_finite(thickness) { thickness } else { 1.0 }
+    let half_wave = std.num.max<f32>(2.5 * s, t * 2.5)
+    let raw = std.f32.ceil(w / half_wave)
+    if !std.f32.is_finite(raw) || raw < 1.0 { return 1u64 }
+    if raw >= MAX_UNDERLINE_SEGMENTS.to_f32() { MAX_UNDERLINE_SEGMENTS } else { raw.to_u64() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn underline_repeat_count(w: f32, period: f32) -> u64 {
+    if !(w > 0.0 && period > 0.0) || !std.f32.is_finite(w) || !std.f32.is_finite(period) { return 0u64 }
+    let raw = std.f32.ceil(w / period)
+    if !std.f32.is_finite(raw) || raw < 1.0 { return 1u64 }
+    if raw >= MAX_UNDERLINE_SEGMENTS.to_f32() { MAX_UNDERLINE_SEGMENTS } else { raw.to_u64() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn underline_primitive_counts(style: ui.UnderlineStyle, w: f32, thickness: f32, sx: f32) -> (u64, u64) {
+    if !(w > 0.0) || !std.f32.is_finite(w) { return (0u64, 0u64) }
+    let s = if sx > 0.0 && std.f32.is_finite(sx) { sx } else { 1.0 }
+    let t = if thickness > 1.0 && std.f32.is_finite(thickness) { thickness } else { 1.0 }
+    match style {
+        ui.UnderlineStyle.None => (0u64, 0u64)
+        ui.UnderlineStyle.Solid => (1u64, 0u64)
+        ui.UnderlineStyle.Wavy => (0u64, underline_wave_count(w, t, s))
+        ui.UnderlineStyle.Dashed => {
+            let period = std.num.max<f32>(3.0 * s, t * 3.0) + std.num.max<f32>(2.0 * s, t * 2.0)
+            (underline_repeat_count(w, period), 0u64)
+        }
+        ui.UnderlineStyle.Dotted => {
+            let period = t * 2.0
+            (underline_repeat_count(w, period), 0u64)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rgba_to_color(rgba: [u8; 4]) -> ui.Color {
+    ui.Color.srgb(rgba[0u64], rgba[1u64], rgba[2u64], rgba[3u64].to_f32() / 255.0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emit_underline_geometry(
+    style: ui.UnderlineStyle,
+    wx: f32,
+    wy: f32,
+    ww: f32,
+    wt_raw: f32,
+    sx: f32,
+    sy: f32,
+    ink: ui.Color,
+    alpha_mul: f32,
+    clip: ui.Rect,
+    clip_r: [f32; 4],
+    overlay: bool,
+    own_clip: bool,
+    mut bands: DrawBands,
+    mut fb: FrameBuffers,
+) {
+    if style is ui.UnderlineStyle.None || !(ww > 0.0) || !(alpha_mul > 0.0) { return }
+    if !std.f32.is_finite(wx) || !std.f32.is_finite(wy) || !std.f32.is_finite(ww) { return }
+    let s = if sx > 0.0 && std.f32.is_finite(sx) { sx } else { 1.0 }
+    let sv = if sy > 0.0 && std.f32.is_finite(sy) { sy } else { s }
+    let wt = if wt_raw > 1.0 && std.f32.is_finite(wt_raw) { wt_raw } else { 1.0 }
+    let field_flag: u32 = if own_clip { ui.engine.QUAD_FIELD_MARK } else { 0u32 }
+    match style {
+        ui.UnderlineStyle.None => ()
+        ui.UnderlineStyle.Solid => {
+            let y0 = std.f32.floor(wy - wt * 0.5 + 0.5)
+            let rect = ui.Rect.new(wx, y0, ww, wt)
+            if !ui.paint_bounds_ok(rect) || !touches_clip(rect, clip, 1.5) { return }
+            let flags = quad_band_flags(mut bands, overlay, rect, clip, true) | field_flag
+            let q = quad(rect, clip, QUAD_RECT, flags, 0.0, 0.0, ink, ui.Color.clear(), 0.0, 0.0, 0.0, alpha_mul)
+            fb.quads.push(apply_quad_clip(q, clip, clip_r, mut fb))
+        }
+        ui.UnderlineStyle.Dashed => {
+            let y0 = std.f32.floor(wy - wt * 0.5 + 0.5)
+            let dash_w = std.num.max<f32>(3.0 * s, wt * 3.0)
+            let gap_w = std.num.max<f32>(2.0 * s, wt * 2.0)
+            let period = dash_w + gap_w
+            let count = underline_repeat_count(ww, period)
+            let x_end = wx + ww
+            for k in 0u64..count {
+                let x0 = wx + k.to_f32() * period
+                if x0 >= x_end { break }
+                let seg_w = std.num.min<f32>(dash_w, x_end - x0)
+                let rect = ui.Rect.new(x0, y0, seg_w, wt)
+                if !ui.paint_bounds_ok(rect) || !touches_clip(rect, clip, 1.5) { continue }
+                let flags = quad_band_flags(mut bands, overlay, rect, clip, true) | field_flag
+                let q = quad(rect, clip, QUAD_RECT, flags, 0.0, 0.0, ink, ui.Color.clear(), 0.0, 0.0, 0.0, alpha_mul)
+                fb.quads.push(apply_quad_clip(q, clip, clip_r, mut fb))
+            }
+        }
+        ui.UnderlineStyle.Dotted => {
+            let y0 = std.f32.floor(wy - wt * 0.5 + 0.5)
+            let dot_w = wt
+            let period = dot_w * 2.0
+            let radius = dot_w * 0.5
+            let count = underline_repeat_count(ww, period)
+            let x_end = wx + ww
+            for k in 0u64..count {
+                let x0 = wx + k.to_f32() * period
+                if x0 >= x_end { break }
+                let seg_w = std.num.min<f32>(dot_w, x_end - x0)
+                let rect = ui.Rect.new(x0, y0, seg_w, wt)
+                if !ui.paint_bounds_ok(rect) || !touches_clip(rect, clip, 1.5) { continue }
+                let flags = quad_band_flags(mut bands, overlay, rect, clip, true) | field_flag
+                let q = quad(rect, clip, QUAD_RECT, flags, radius, 0.0, ink, ui.Color.clear(), 0.0, 0.0, 0.0, alpha_mul)
+                fb.quads.push(apply_quad_clip(q, clip, clip_r, mut fb))
+            }
+        }
+        ui.UnderlineStyle.Wavy => {
+            let count = underline_wave_count(ww, wt, s)
+            if count == 0u64 { return }
+            let amp_raw = wt * 1.15
+            let amp_cap = std.num.max<f32>(1.0, 3.0 * sv)
+            let amp = if amp_raw < 1.0 { 1.0 } else if amp_raw > amp_cap { amp_cap } else { amp_raw }
+            let half_w = wt * 0.5
+            let pad = amp + half_w + 1.0
+            let hull = ui.Rect.new(wx - half_w, wy - pad, ww + wt, pad * 2.0)
+            if !ui.paint_bounds_ok(hull) || !touches_clip(hull, clip, 0.5) { return }
+            let sc = safe_clip(clip)
+            let clip_ix: u32 = if ui.engine.is_no_clip(sc) {
+                ui.engine.NO_CLIP
+            } else {
+                if !(sc.w > 0.0 && sc.h > 0.0) { return }
+                let cix = intern_fb_clip(mut fb, sc, clip_r)
+                if cix.to_u64() >= ui.engine.MAX_CLIPS { return }
+                cix
+            }
+            let step = ww / count.to_f32()
+            let ctrl_span = amp * 2.0
+            let caps_base: u32 = ui.CAP_ROUND | (if overlay { ui.canvas.STROKE_OVERLAY } else { 0u32 })
+            let band_clip = resolve_band_clip(clip_ix, sc)
+            let band = band_place_aabb(mut bands, overlay, RANK_STROKE, hull.x, hull.y, hull.right(), hull.bottom(), band_clip)
+            if overlay {
+                bands.saw_ov_stroke = true
+            } else if bands.saw_ov_stroke {
+                bands.strokes_mixed = true
+            }
+            for k in 0u64..count {
+                let x0 = wx + k.to_f32() * step
+                let x1 = if k + 1u64 == count { wx + ww } else { x0 + step }
+                let cx = (x0 + x1) * 0.5
+                let dir: f32 = if (k & 1u64) == 0u64 { -1.0 } else { 1.0 }
+                let cy = wy + dir * ctrl_span
+                if !std.f32.is_finite(cx) || !std.f32.is_finite(cy) { continue }
+                let dx0 = cx - x0
+                let dy0 = cy - wy
+                let dx1 = x1 - cx
+                let dy1 = wy - cy
+                let chord = x1 - x0
+                let poly = std.f32.sqrt(dx0 * dx0 + dy0 * dy0) + std.f32.sqrt(dx1 * dx1 + dy1 * dy1)
+                let len_pt = std.num.max<f32>(0.5, (chord + poly) * 0.5)
+                let st_inst = ui.engine.stroke_inst(
+                    x0, wy, cx, cy, x1, wy, half_w, len_pt,
+                    0.0, 1.0, 0.0, 0.0, 255u32, ui.engine.STROKE_BEZIER, caps_base,
+                    ink, alpha_mul, clip_ix,
+                ).with_band(band)
+                fb.strokes.push(st_inst)
+            }
+        }
+    }
+}
+
+/// Emits resolved `shown.text_underlines` (or fallback `Style.underline` when `encode_gpu` is
+/// called directly without `refresh_field_chrome`) for live node `i` right before its `TextRun`.
+@budget(max_heap_allocs: 0)
+priv fn emit_text_underlines_for_run(
+    shown: ui.engine.Shown,
+    i: u64,
+    at: ui.Rect,
+    shifted_tr: ui.Rect,
+    size_pt: f32,
+    zoom: f32,
+    zoom_y: f32,
+    rgba: [u8; 4],
+    alpha: f32,
+    run_clip: ui.Rect,
+    run_r: [f32; 4],
+    overlay: bool,
+    mut ul_cur: u64,
+    mut bands: DrawBands,
+    mut fb: FrameBuffers,
+) -> u64 {
+    if rgba[3u64] == 0u8 || !(alpha > 0.0) { return ul_cur }
+    let inherited = rgba_to_color(rgba)
+    if shown.underlines_resolved {
+        let total = shown.text_underlines.len()
+        while ul_cur < total && shown.text_underlines[ul_cur].node.to_u64() < i {
+            ul_cur += 1u64
+        }
+        while ul_cur < total && shown.text_underlines[ul_cur].node.to_u64() == i {
+            let u = shown.text_underlines[ul_cur]
+            ul_cur += 1u64
+            let (ink, a_mul) = match u.color {
+                .Some(c) => (c, alpha)
+                .None => (inherited, 1.0f32)
+            }
+            let wx = at.x + u.x * zoom
+            let wy = at.y + u.y * zoom_y
+            let ww = u.w * zoom
+            let wt = u.thickness * zoom_y
+            emit_underline_geometry(
+                u.style, wx, wy, ww, wt, zoom, zoom_y, ink, a_mul,
+                run_clip, run_r, overlay, u.own_clip, mut bands, mut fb,
+            )
+        }
+        return ul_cur
+    }
+    let st_ul = shown.style[i].underline
+    if !(st_ul is ui.UnderlineStyle.None) && shifted_tr.w > 0.0 && shifted_tr.h > 0.0 {
+        let t = underline_thickness(size_pt, shifted_tr.h / (if zoom_y > 0.0 { zoom_y } else { 1.0 }))
+        let uy = underline_center_y(shifted_tr.y, shifted_tr.h, shifted_tr.h * 0.75, t * zoom_y, st_ul)
+        emit_underline_geometry(
+            st_ul, shifted_tr.x, uy, shifted_tr.w, t * zoom_y, zoom, zoom_y, inherited, 1.0,
+            run_clip, run_r, overlay, false, mut bands, mut fb,
+        )
+    }
+    ul_cur
+}
+
 /// Emits `shown.field_paints` (selection, caret, preedit marks) for live node `target` after its
 /// surface and before its own `TextRun`, returning the next unconsumed index into `field_paints`.
 priv fn emit_field_paints_at(
@@ -1547,7 +1803,7 @@ priv fn emit_field_paints_at(
 @budget(max_heap_allocs: 0)
 priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.tokens.Theme,
     gctx: GhostTextCtx, first: u64, end: u64, mut slide: u64, mut field_slide: u64,
-    mut field_paint: u64, mut bands: DrawBands, mut fb: FrameBuffers, mut trace: ui.BandTrace) {
+    mut field_paint: u64, mut text_underline: u64, mut bands: DrawBands, mut fb: FrameBuffers, mut trace: ui.BandTrace) {
     let n = decl.len()
     let card_n = shown.cards().len()
     for i in first..end {
@@ -1800,6 +2056,12 @@ priv fn encode_rows(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.toke
                 }
                 if !snapped { run.loose = 1.0 }
             }
+            if live {
+                text_underline = emit_text_underlines_for_run(
+                    shown, i, at, shifted_tr, size_pt, zoom, zoom_y, rgba, alpha,
+                    run_clip, run_r, overlay, mut text_underline, mut bands, mut fb,
+                )
+            }
             let run_band: u32 = if rgba[3u64] > 0u8 && shifted_tr.w > 0.0 && shifted_tr.h > 0.0 {
                 band_place_rect(mut bands, overlay, RANK_GLYPH, shifted_tr, run_clip)
             } else {
@@ -1887,7 +2149,7 @@ priv fn unscaled_origin(decl: ui.engine.Decl, shown: ui.engine.Shown, i: u64) ->
 @derive(Copy)
 priv struct EncodeAt {
     priv row: u64 = 0, priv binding: u64 = 0, priv slide: u64 = 0, priv field_slide: u64 = 0,
-    priv field_paint: u64 = 0,
+    priv field_paint: u64 = 0, priv text_underline: u64 = 0,
 }
 
 @budget(max_heap_allocs: 0)
@@ -1901,7 +2163,7 @@ priv fn encode_through(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.t
             if i >= end { break }
             if cur.row < i {
                 encode_rows(decl, shown, theme, gctx, cur.row, i,
-                    mut cur.slide, mut cur.field_slide, mut cur.field_paint,
+                    mut cur.slide, mut cur.field_slide, mut cur.field_paint, mut cur.text_underline,
                     mut bands, mut fb, mut trace)
             }
             if bands.focus_end > 0u64 || bands.focus_fade_end > 0u64 {
@@ -1928,7 +2190,7 @@ priv fn encode_through(decl: ui.engine.Decl, shown: ui.engine.Shown, theme: ui.t
     }
     if cur.row < end {
         encode_rows(decl, shown, theme, gctx, cur.row, end,
-            mut cur.slide, mut cur.field_slide, mut cur.field_paint,
+            mut cur.slide, mut cur.field_slide, mut cur.field_paint, mut cur.text_underline,
             mut bands, mut fb, mut trace)
     }
     cur.row = end
