@@ -261,6 +261,7 @@ priv fn map_io_kind(kind: std.sys.IoKind) -> http.TlsErrorKind {
         std.sys.IoKind.TimedOut
             | std.sys.IoKind.NotFound
             | std.sys.IoKind.Denied
+            | std.sys.IoKind.NotPermitted
             | std.sys.IoKind.Exists
             | std.sys.IoKind.NotDir
             | std.sys.IoKind.IsDir

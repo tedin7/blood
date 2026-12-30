@@ -263,20 +263,14 @@ pub fn TraceContext.to_span_context(tc: TraceContext) -> Option<std.log.SpanCont
     if tc.version != 0u8 || trace_all_zero_16(tc.trace_id) || trace_all_zero_8(tc.parent_id) {
         return Option.None
     }
-    let sc: std.log.SpanContext = std.log.SpanContext {
-        trace_id: std.log.TraceId.from_bytes(tc.trace_id),
-        span_id: std.log.SpanId.from_u64(std.bytes.load_u64_be(tc.parent_id, 0u64)),
-        flags: tc.flags,
-    }
-    Option.Some(sc)
+    let trace_id: std.log.TraceId = std.log.TraceId.from_bytes(tc.trace_id)?
+    let span_id: std.log.SpanId = std.log.SpanId.from_u64(std.bytes.load_u64_be(tc.parent_id, 0u64))?
+    Option.Some(std.log.SpanContext { trace_id, span_id, flags: tc.flags })
 }
 
 /// Converts a valid `std.log.SpanContext` to a version-`00` [[TraceContext]], preserving
-/// `flags`. Returns `Option.None` when the span context has a zero `trace_id` or `span_id`.
+/// `flags`. In Blood 0.0.28+ `SpanContext` guarantees non-zero `trace_id` and `span_id`.
 pub fn TraceContext.from_span_context(sc: std.log.SpanContext) -> Option<TraceContext> {
-    if !sc.is_valid() {
-        return Option.None
-    }
     let trace_id: [u8; 16] = sc.trace_id.to_bytes()
     let parent_id: [u8; 8] = [0u8; 8]
     std.bytes.store_u64_be_slice(mut parent_id, 0u64, sc.span_id.as_u64())
