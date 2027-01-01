@@ -4384,6 +4384,50 @@ test "write_intrinsic emits LaneOp for SimdSatUsmadd and rejects wrong arity" {
     }
 }
 
+test "write_intrinsic emits LaneOp for SimdSign and rejects wrong arity" {
+    let fx = writer_fixture()
+    let i16_ty = fx.env.module.types.len().to_u32()
+    fx.env.module.types.push(.Simd { lane: .I8, width: 16 })
+    let i32_ty = fx.env.module.types.len().to_u32()
+    fx.env.module.types.push(.Simd { lane: .I8, width: 32 })
+    let oi: OpId = blood.Ordinal.of(0u64)
+    let no_targs: Vec<blood.TyId> = []
+    let orig = Option.Some(9u32)
+    let a0 = Arg.Temp { temp: blood.Ordinal.of(0u64) }
+    let a1 = Arg.Temp { temp: blood.Ordinal.of(1u64) }
+    let a2 = Arg.Temp { temp: blood.Ordinal.of(2u64) }
+    let args2: Vec<Arg> = [a0, a1]
+    let memo = LayoutMemos {}
+    for ty in [i16_ty, i32_ty] {
+        let regs: Vec<u32> = [ty, ty, ty]
+        let out: Vec<compiler.BirInst> = []
+        let ctx = IntrinsicCtx {
+            env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 2u32,
+            args: args2, type_args: no_targs, regs, origin: orig,
+        }
+        write_intrinsic(ctx, .SimdSign, mut memo, mut out)?
+        assert out.len() == 1 && out[0].origin == orig && out[0].ownership is Option.None
+        assert out[0].op is compiler.BirOp.LaneOp {
+            dst: Option.Some(2u32), ty: got_ty, kind: .Sign,
+            args: got_a, place: .None, bounds: .Proved,
+        } && got_ty == ty && got_a == [0u32, 1u32]
+    }
+    let regs4: Vec<u32> = [i16_ty, i16_ty, i16_ty, i16_ty]
+    let bads: Vec<Vec<Arg>> = [[], [a0], [a0, a1, a2]]
+    for bad in bads {
+        let out_bad: Vec<compiler.BirInst> = []
+        assert try {
+            let ctx = IntrinsicCtx {
+                env: fx.env, g: fx.graph, plan: fx.plan, oi, dst: 3u32,
+                args: bad, type_args: no_targs, regs: regs4, origin: orig,
+            }
+            write_intrinsic(ctx, .SimdSign, mut memo, mut out_bad)?
+            false
+        } catch { WriteGap.Shape => true, _ => ? }
+        assert out_bad.len() == 0
+    }
+}
+
 test "volatile_load_at and volatile_store_at write one BirOp of the value's exact unsigned width" {
     let fx = writer_fixture()
     let unit_ty = fx.env.module.types.len().to_u32()

@@ -170,7 +170,7 @@ test "op_memory_class classifies LaneOpKind variants explicitly" {
         LaneOpKind.SatAdd, LaneOpKind.SatSub, LaneOpKind.ReduceAdd, LaneOpKind.PopCount,
         LaneOpKind.UDot, LaneOpKind.SDot, LaneOpKind.Madd, LaneOpKind.WidenU8, LaneOpKind.WidenI8,
         LaneOpKind.MulQ15, LaneOpKind.WrappingMulQ15, LaneOpKind.MulQ15Add, LaneOpKind.MulQ15Sub,
-        LaneOpKind.SatUsMadd, LaneOpKind.Permute, LaneOpKind.AesRound, LaneOpKind.Permute2, LaneOpKind.Expand,
+        LaneOpKind.SatUsMadd, LaneOpKind.Permute, LaneOpKind.AesRound, LaneOpKind.Permute2, LaneOpKind.Expand, LaneOpKind.Sign,
     ]
     for k in pure_kinds {
         assert r2_lane_mem(m, mut memo, f, abi, own, k, Bounds.Checked) is FnMemory.None

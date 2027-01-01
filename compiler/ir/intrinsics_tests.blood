@@ -247,11 +247,11 @@ priv fn row_eq(a: Row, b: Row) -> bool {
     true
 }
 
-/// Exhaustive 193-row parity check pinning every field of `row_at`, `row_of`, `shape_of`,
+/// Exhaustive 194-row parity check pinning every field of `row_at`, `row_of`, `shape_of`,
 /// `accepts`, `binder_at`, `binder_of`, `caps_of`, `host_caps_of`, `index_of` and `id_of` against `ROWS`.
-test "exhaustive 193-row parity between ROWS and fast metadata / row_at lookups" {
+test "exhaustive 194-row parity between ROWS and fast metadata / row_at lookups" {
     let all: Vec<IntrinsicId> = std.Variants.values()
-    assert ROWS.len() == 193 && all.len() == ROWS.len()
+    assert ROWS.len() == 194 && all.len() == ROWS.len()
     for (name, id, bits) in [("f32_round_ties_even", IntrinsicId.F32RoundTiesEven, 32u8), ("f64_round_ties_even", IntrinsicId.F64RoundTiesEven, 64u8)] {
         assert id_of(name) == .Some(id)
         let r = row_at(id)
@@ -366,6 +366,13 @@ test "exhaustive 193-row parity between ROWS and fast metadata / row_at lookups"
         && ex.args[1] is .AnyView && ex.types.len() == 2 && ex.types[0] is .Simd
         && ex.types[1] is .SimdMask && ex.ret is .Simd
     assert id_of("simd_expand") is .Some(.SimdExpand)
+    let sg = row_at(.SimdSign)
+    assert sg.id == .SimdSign && sg.id.index() == 193 && sg.total && sg.deterministic
+        && !sg.worker_sync && !sg.target_abi && sg.caps == 0 && host_caps_of_id(.SimdSign) == 0
+        && sg.result is .Absent && sg.args.len() == 2 && sg.args[0] is .AnyView
+        && sg.args[1] is .AnyView && sg.types.len() == 2 && sg.types[0] is .Simd
+        && sg.types[1] is .Simd && sg.ret is .Simd
+    assert id_of("simd_sign") is .Some(.SimdSign)
     for (sb, sw, db, dw) in [(8u64, 1u64, 8u64, 1u64), (8, 8, 64, 1), (16, 8, 8, 16), (32, 4, 32, 4), (8, 32, 32, 8), (8, 64, 64, 8), (64, 64, 64, 64)] {
         assert simd_bitcast_shape_ok(sb, sw, db, dw)
     }

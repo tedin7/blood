@@ -746,7 +746,7 @@ test "emit_lane_op rejects wrong operand arity for every LaneOpKind with BodyGap
         (.WidenI8, 1), (.FromBitmask, 1), (.Bitcast, 1),
         (.Load, 2), (.LoadSlice, 2), (.Store, 2), (.StoreSlice, 2),
         (.Swizzle, 2), (.SatAdd, 2), (.SatSub, 2), (.Madd, 2), (.Compress, 2), (.Expand, 2),
-        (.MulQ15, 2), (.WrappingMulQ15, 2), (.SatUsMadd, 2), (.Permute, 2), (.AesRound, 2),
+        (.MulQ15, 2), (.WrappingMulQ15, 2), (.SatUsMadd, 2), (.Permute, 2), (.AesRound, 2), (.Sign, 2),
         (.Select, 3), (.Alignr, 3), (.Fma, 3), (.UDot, 3), (.SDot, 3), (.UsDot, 3),
         (.MulQ15Add, 3), (.MulQ15Sub, 3), (.Permute2, 3),
     ]

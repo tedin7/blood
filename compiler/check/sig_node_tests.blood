@@ -673,6 +673,35 @@ test "simd_sat_usmadd accepts u8 x i8 -> i16 for N in 16|32 and rejects invalid 
     }
 }
 
+test "simd_sign accepts (i8xN, i8xN) -> i8xN for N in 16|32 and rejects invalid shapes and arity" {
+    let op = "simd_sign"
+    let tail = " = @intrinsic(\"${op}\")"
+    for sig in [
+        "fn ok(a: simd<i8, 16>, b: simd<i8, 16>) -> simd<i8, 16>",
+        "fn ok(a: simd<i8, 32>, b: simd<i8, 32>) -> simd<i8, 32>",
+    ] {
+        assert sn_probe_refusal(sn_probe_def("${sig}${tail}")?) is .None
+    }
+    let bads: Vec<(str, str)> = [
+        ("fn bad(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16>", "for N in 16|32"),
+        ("fn bad(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16>", "for N in 16|32"),
+        ("fn bad(a: simd<f32, 16>, b: simd<f32, 16>) -> simd<f32, 16>", "for N in 16|32"),
+        ("fn bad(a: simd<i8, 8>, b: simd<i8, 8>) -> simd<i8, 8>", "for N in 16|32"),
+        ("fn bad(a: simd<i8, 64>, b: simd<i8, 64>) -> simd<i8, 64>", "for N in 16|32"),
+        ("fn bad(a: simd<i8, 16>, b: simd<u8, 16>) -> simd<i8, 16>", "reads parameter 1"),
+        ("fn bad(a: simd<i8, 16>, b: simd<i8, 32>) -> simd<i8, 16>", "reads parameter 1"),
+        ("fn bad(a: simd<i8, 16>, b: simd<i8, 16>) -> simd<u8, 16>", "returns"),
+        ("fn bad(a: i8, b: simd<i8, 16>) -> simd<i8, 16>", "reads parameter 0"),
+        ("fn bad() -> simd<i8, 16>", "takes 2 parameters"),
+        ("fn bad(a: simd<i8, 16>) -> simd<i8, 16>", "takes 2 parameters"),
+        ("fn bad(a: simd<i8, 16>, b: simd<i8, 16>, c: simd<i8, 16>) -> simd<i8, 16>",
+            "takes 2 parameters"),
+    ]
+    for (sig, needle) in bads {
+        assert sn_refused_with("${sig}${tail}", op, needle)?
+    }
+}
+
 test "needs expands SigNode.Bundle across services, member layers, nested bundles, and unifies impl ops" {
     let s_fs = fx_sig([], blood.SigNode.Service { origin: blood.NominalOrigin { a: 10, b: 1 }, ops: [], foreign: false })
     let s_clk = fx_sig([], blood.SigNode.Service { origin: blood.NominalOrigin { a: 10, b: 2 }, ops: [], foreign: false })

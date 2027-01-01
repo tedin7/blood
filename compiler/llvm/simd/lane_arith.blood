@@ -23,7 +23,7 @@ priv fn lane_vec_kind(kind: LaneOpKind) -> bool {
         | LaneOpKind.Alignr | LaneOpKind.Fma | LaneOpKind.SatAdd | LaneOpKind.SatSub | LaneOpKind.PopCount
         | LaneOpKind.UDot | LaneOpKind.SDot | LaneOpKind.Madd | LaneOpKind.WidenU8 | LaneOpKind.WidenI8 | LaneOpKind.UsDot | LaneOpKind.Compress | LaneOpKind.FromBitmask | LaneOpKind.Bitcast
         | LaneOpKind.MulQ15 | LaneOpKind.WrappingMulQ15 | LaneOpKind.MulQ15Add
-        | LaneOpKind.MulQ15Sub | LaneOpKind.SatUsMadd | LaneOpKind.Permute | LaneOpKind.AesRound | LaneOpKind.Permute2 | LaneOpKind.Expand => true
+        | LaneOpKind.MulQ15Sub | LaneOpKind.SatUsMadd | LaneOpKind.Permute | LaneOpKind.AesRound | LaneOpKind.Permute2 | LaneOpKind.Expand | LaneOpKind.Sign => true
         _ => false
     }
 }

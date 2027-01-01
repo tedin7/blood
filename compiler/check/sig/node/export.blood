@@ -345,6 +345,16 @@ pub fn sn_intrinsic_types(intrinsic: Option<str>, params: Vec<blood.SigParam>, r
                 fail sn_intrinsic_refusal(body, msg)
             }
         }
+        if id is .SimdSign {
+            // `Want.Simd` already checks arity and matching `(elem, lanes)` across params and `ret`.
+            let ok = match sn_simd_shape(types, ret) {
+                .Some((true, 8, w)) if w == 16u32 || w == 32u32 => true
+                _ => false
+            }
+            if !ok {
+                fail sn_intrinsic_refusal(body, "@intrinsic(\"simd_sign\") requires `(simd<i8, N>, simd<i8, N>) -> simd<i8, N>` for N in 16|32")
+            }
+        }
         if id is blood.intrinsics.IntrinsicId.SimdWidenU8 || id is blood.intrinsics.IntrinsicId.SimdWidenI8 {
             let signed = id is blood.intrinsics.IntrinsicId.SimdWidenI8
             let ok = match sn_simd_shape(types, ret) {

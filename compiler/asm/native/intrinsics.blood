@@ -489,7 +489,7 @@ fn NativeCode.lane_op(mut c: NativeCode, b: NativeBody, dst: Option<u32>, ty: u3
             c.lane_next(v, top)
         }
         .Compress | .FromBitmask | .Bitcast | .MulQ15 | .WrappingMulQ15 | .MulQ15Add | .MulQ15Sub
-        | .SatUsMadd | .Permute | .AesRound | .Permute2 | .Expand => fail NativeGap.Inst(.LaneOp)
+        | .SatUsMadd | .Permute | .AesRound | .Permute2 | .Expand | .Sign => fail NativeGap.Inst(.LaneOp)
         .Madd => {
             if !(v.s is .I32) || !(v.w == 4 || v.w == 8) || v.n != 4 { fail NativeGap.Inst(.LaneMaddResultShape) }
             let av = native_lanes(b, b.ty(args[0]))?

@@ -323,6 +323,7 @@ test "LaneOpKind FromBitmask appends after Compress without shifting wire tags" 
     assert !LaneOpKind.stores_place(.AesRound)
     assert !LaneOpKind.stores_place(.Permute2)
     assert !LaneOpKind.stores_place(.Expand)
+    assert !LaneOpKind.stores_place(.Sign)
     let cases: Vec<(LaneOpKind, u8)> = [
         (.Load, 0u8),
         (.Movemask, 3u8),
@@ -339,6 +340,7 @@ test "LaneOpKind FromBitmask appends after Compress without shifting wire tags" 
         (.AesRound, 28u8),
         (.Permute2, 29u8),
         (.Expand, 30u8),
+        (.Sign, 31u8),
     ]
     for (k, want_tag) in cases {
         let b = std.buf.new<u8>()

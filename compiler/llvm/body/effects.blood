@@ -670,7 +670,7 @@ pub fn op_memory_class(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: Fn
             | LaneOpKind.UDot | LaneOpKind.SDot | LaneOpKind.Madd | LaneOpKind.WidenU8
             | LaneOpKind.WidenI8 | LaneOpKind.UsDot | LaneOpKind.Compress | LaneOpKind.FromBitmask | LaneOpKind.Bitcast
             | LaneOpKind.MulQ15 | LaneOpKind.WrappingMulQ15 | LaneOpKind.MulQ15Add
-            | LaneOpKind.MulQ15Sub | LaneOpKind.SatUsMadd | LaneOpKind.Permute | LaneOpKind.AesRound | LaneOpKind.Permute2 | LaneOpKind.Expand => FnMemory.None
+            | LaneOpKind.MulQ15Sub | LaneOpKind.SatUsMadd | LaneOpKind.Permute | LaneOpKind.AesRound | LaneOpKind.Permute2 | LaneOpKind.Expand | LaneOpKind.Sign => FnMemory.None
         }
         BirOp.StrConst { .. } | BirOp.StrLen { .. } | BirOp.StrEq { .. } | BirOp.ExtractEnumTag { .. }
         | BirOp.RtLoadU8 { .. } | BirOp.RtLoadU64 { .. } | BirOp.RtStrParts { .. } | BirOp.RtJobParts { .. } => FnMemory.Reads

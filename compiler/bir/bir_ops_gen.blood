@@ -324,7 +324,7 @@ pub enum LayoutQuery { Size, Align, FieldOffset { @compiler.BirIds(role: "plain"
 pub enum LaneOpKind {
     Load, LoadSlice, Store, Movemask, Select, Swizzle, Alignr, Fma, SatAdd, SatSub, ReduceAdd, PopCount, StoreSlice,
     UDot, SDot, Madd, WidenU8, WidenI8, UsDot, Compress, FromBitmask, Bitcast,
-    MulQ15, WrappingMulQ15, MulQ15Add, MulQ15Sub, SatUsMadd, Permute, AesRound, Permute2, Expand,
+    MulQ15, WrappingMulQ15, MulQ15Add, MulQ15Sub, SatUsMadd, Permute, AesRound, Permute2, Expand, Sign,
 }
 
 /// Whether this lane kind writes through a place, stated once so the verifier and the emitter
@@ -338,7 +338,7 @@ pub fn LaneOpKind.stores_place(k: LaneOpKind) -> bool {
         | LaneOpKind.PopCount | LaneOpKind.UDot | LaneOpKind.SDot | LaneOpKind.Madd | LaneOpKind.WidenU8
         | LaneOpKind.WidenI8 | LaneOpKind.UsDot | LaneOpKind.Compress | LaneOpKind.FromBitmask | LaneOpKind.Bitcast
         | LaneOpKind.MulQ15 | LaneOpKind.WrappingMulQ15 | LaneOpKind.MulQ15Add
-        | LaneOpKind.MulQ15Sub | LaneOpKind.SatUsMadd | LaneOpKind.Permute | LaneOpKind.AesRound | LaneOpKind.Permute2 | LaneOpKind.Expand => false
+        | LaneOpKind.MulQ15Sub | LaneOpKind.SatUsMadd | LaneOpKind.Permute | LaneOpKind.AesRound | LaneOpKind.Permute2 | LaneOpKind.Expand | LaneOpKind.Sign => false
     }
 }
 
@@ -348,7 +348,7 @@ pub fn lane_op_arity(kind: LaneOpKind) -> u64 {
     match kind {
         .Movemask | .ReduceAdd | .PopCount | .WidenU8 | .WidenI8 | .FromBitmask | .Bitcast => 1
         .Load | .LoadSlice | .Store | .StoreSlice | .Swizzle | .SatAdd | .SatSub | .Madd
-        | .Compress | .MulQ15 | .WrappingMulQ15 | .SatUsMadd | .Permute | .AesRound | .Expand => 2
+        | .Compress | .MulQ15 | .WrappingMulQ15 | .SatUsMadd | .Permute | .AesRound | .Expand | .Sign => 2
         .Select | .Alignr | .Fma | .UDot | .SDot | .UsDot | .MulQ15Add | .MulQ15Sub | .Permute2 => 3
     }
 }

@@ -126,7 +126,7 @@ priv fn vb_check_op(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, m
                 | compiler.LaneOpKind.Compress | compiler.LaneOpKind.FromBitmask
                 | compiler.LaneOpKind.Bitcast | compiler.LaneOpKind.MulQ15 | compiler.LaneOpKind.WrappingMulQ15
                 | compiler.LaneOpKind.MulQ15Add | compiler.LaneOpKind.MulQ15Sub
-                | compiler.LaneOpKind.SatUsMadd | compiler.LaneOpKind.Permute | compiler.LaneOpKind.AesRound | compiler.LaneOpKind.Permute2 | compiler.LaneOpKind.Expand => match bounds {
+                | compiler.LaneOpKind.SatUsMadd | compiler.LaneOpKind.Permute | compiler.LaneOpKind.AesRound | compiler.LaneOpKind.Permute2 | compiler.LaneOpKind.Expand | compiler.LaneOpKind.Sign => match bounds {
                     compiler.Bounds.Checked | compiler.Bounds.Proved => bounds
                     compiler.Bounds.IndexMax { .. } => fail ProofInvalid { block: bi, inst: ii, kind: ProofSite.LaneBounds }
                 }

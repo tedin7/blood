@@ -12796,6 +12796,51 @@ test "verify_fn accepts valid SatUsMadd shapes and rejects bad lanes, widths, ar
     assert vt_struct_err(m, f) is Option.Some { value: .LanePlace }
 }
 
+test "verify_fn accepts valid Sign shapes and rejects bad lanes, widths, arities, and places" {
+    let m = compiler.empty_module()
+    m.types = [
+        compiler.BirTypeNode.Unit,                                              // 0
+        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I8, width: 16 },   // 1
+        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I8, width: 32 },   // 2
+        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.U8, width: 16 },   // 3
+        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I16, width: 16 },  // 4
+        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I8, width: 8 },    // 5
+        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I8, width: 64 },   // 6
+    ]
+    let k = compiler.LaneOpKind.Sign
+    assert !compiler.LaneOpKind.stores_place(k)
+    assert vt_lane_shape_err(m, k, 1, Option.Some(1), [1, 1], .Proved) is Option.None
+    assert vt_lane_shape_err(m, k, 2, Option.Some(2), [2, 2], .Checked) is Option.None
+    let bads: Vec<(u32, Option<u32>, Vec<u32>)> = [
+        (3, .Some(3), [3, 3]),       // u8 lanes
+        (4, .Some(4), [4, 4]),       // i16 lanes
+        (5, .Some(5), [5, 5]),       // N = 8
+        (6, .Some(6), [6, 6]),       // N = 64
+        (1, .Some(1), [3, 1]),       // lhs u8
+        (1, .Some(1), [1, 3]),       // rhs u8
+        (1, .Some(1), [1, 2]),       // mismatched rhs width
+        (1, .Some(1), [1]),          // arity 1
+        (1, .Some(1), [1, 1, 1]),    // arity 3
+        (1, .None, [1, 1]),          // missing dst
+        (1, .Some(2), [1, 1]),       // dst reg type != op ty
+    ]
+    for (ty, dst, args) in bads {
+        assert vt_lane_shape_err(m, k, ty, dst, args, .Proved) is Option.Some
+    }
+    let f = vt_fn([vt_slot(0, 1), vt_slot(1, 1)], [1, 1, 1, 0], [
+        vt_blk(0, [
+            vt_inst(.LoadPlace { dst: 0, place: vt_place_of(0) }),
+            vt_inst(.LoadPlace { dst: 1, place: vt_place_of(1) }),
+            vt_inst(.LaneOp {
+                dst: Option.Some(2), ty: 1, kind: k, args: [0, 1],
+                place: Option.Some(vt_place_of(0)), bounds: .Proved,
+            }),
+            vt_inst(.Const { dst: 3, value: .Unit }),
+        ], .Return { value: 3, origin: .None }),
+    ])
+    assert vt_struct_err(m, f) is Option.Some { value: .LanePlace }
+}
+
 test "verify_bir rejects ranged scalars and range casts until range proofs land" {
     let m_plain = compiler.empty_module()
     m_plain.types = [

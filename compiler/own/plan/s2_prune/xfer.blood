@@ -447,7 +447,7 @@ priv fn intrinsic_xfer(id: blood.intrinsics.IntrinsicId) -> IntrinsicXfer {
         | .SimdFma | .SimdSatAdd | .SimdSatSub | .SimdReduceAdd | .SimdPopcount | .SimdUdot | .SimdSdot | .SimdMadd | .SimdWidenU8 | .SimdWidenI8
         | .SimdUsdot | .SimdCompress | .SimdFromBitmask | .SimdBitcast
         | .SimdMulQ15 | .SimdWrappingMulQ15 | .SimdMulQ15Add | .SimdMulQ15Sub
-        | .SimdSatUsmadd | .SimdPermute | .SimdAesRound | .SimdPermute2 | .SimdExpand => IntrinsicXfer.Clear
+        | .SimdSatUsmadd | .SimdPermute | .SimdAesRound | .SimdPermute2 | .SimdExpand | .SimdSign => IntrinsicXfer.Clear
         // Atomics and park/wake return raw addresses, scalars, or unit; none propagate tracked loans.
         .AtomicAddr | .AtomicFence | .AtomicCompareExchange | .AtomicCompareExchangeAt | .AtomicFetchAdd | .AtomicFetchAddAt | .AtomicFetchAnd
         | .AtomicFetchAndAt | .AtomicFetchOr | .AtomicFetchOrAt | .AtomicFetchSub | .AtomicFetchSubAt | .AtomicLoad | .AtomicLoadAt | .AtomicStore

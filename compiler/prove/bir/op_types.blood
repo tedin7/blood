@@ -439,6 +439,18 @@ priv fn verify_op_types(m: compiler.BirModule, f: compiler.BirFunction, inst: co
                     req_rule(a_ok, compiler.VerifyRule.BinaryLeft)?
                     req_rule(b_ok, compiler.VerifyRule.BinaryRight)?
                 }
+                compiler.LaneOpKind.Sign => {
+                    let ok = tn is compiler.BirTypeNode.Simd {
+                        lane: compiler.BirScalar.I8, width: w,
+                    } && (w == 16u32 || w == 32u32)
+                    let dst_ok = dst is Option.Some { value: d } && regs[d.to_u64()] == ty
+                    req_rule(
+                        ok && dst_ok && args.len() == 2 && place is Option.None,
+                        compiler.VerifyRule.BinaryResult,
+                    )?
+                    req_rule(regs[args[0].to_u64()] == ty, compiler.VerifyRule.BinaryLeft)?
+                    req_rule(regs[args[1].to_u64()] == ty, compiler.VerifyRule.BinaryRight)?
+                }
                 compiler.LaneOpKind.WidenU8 | compiler.LaneOpKind.WidenI8 => {
                     let ok = tn is compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I16, width: w } && simd_width_ok(w)
                     req_rule(ok && dst is Option.Some { value: d } && regs[d.to_u64()] == ty && args.len() == 1 && place is Option.None, compiler.VerifyRule.UnaryResult)?

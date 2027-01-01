@@ -678,6 +678,76 @@ priv fn emit_lane_sat_usmadd(
     bind_lane_vec(mut out, fe, d, ctx.vt, "%lsm_r_$n", ctx.al)
 }
 
+/// Target intrinsic and native `i8` lane count for `LaneOpKind.Sign` (conditional sign
+/// `b < 0 ? -a : (b == 0 ? 0 : a)` with wrapping negation on `-128`). Emitting `psign.b`
+/// directly on x86 SSSE3+ produces a single `psignb`/`vpsignb` where LLVM does not fold the
+/// portable `sub`/`icmp`/`select` sequence.
+priv fn lane_sign_intr(isa: SimdIsa, w: u64) -> Option<(str, u64)> {
+    if !(w == 16 || w == 32) { return .None }
+    match isa {
+        .X86Ssse3 => .Some(("llvm.x86.ssse3.psign.b.128", 16))
+        .X86Avx2 | .X86Avx512Bw => if w == 32 {
+            .Some(("llvm.x86.avx2.psign.b", 32))
+        } else {
+            .Some(("llvm.x86.ssse3.psign.b.128", 16))
+        }
+        .Generic | .Neon | .NeonCrypto | .WasmSimd128 => .None
+    }
+}
+
+/// Lowers `LaneOpKind.Sign`: per lane `b < 0 ? wrapping_neg(a) : (b == 0 ? 0 : a)` on
+/// `simd<i8, 16|32>`.
+priv fn emit_lane_sign(
+    mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, dst: Option<u32>, args: Vec<u32>,
+) fails { BodyGap } {
+    let Option.Some(d) = dst else { fail BodyGap { reason: "lane sign missing dst" } }
+    let w = ctx.w
+    if !(ctx.parts.scalar is BirScalar.I8) || ctx.parts.bool_lane || !(w == 16u64 || w == 32u64) {
+        fail BodyGap { reason: "lane sign result shape" }
+    }
+    let Option.Some(ap) = lane_emit_parts(ctx.m, body_reg_ty(ctx.c, args[0]))
+        else { fail BodyGap { reason: "lane sign operand type" } }
+    let Option.Some(bp) = lane_emit_parts(ctx.m, body_reg_ty(ctx.c, args[1]))
+        else { fail BodyGap { reason: "lane sign operand type" } }
+    if !(ap.scalar is BirScalar.I8) || ap.bool_lane || ap.width.to_u64() != w
+        || !(bp.scalar is BirScalar.I8) || bp.bool_lane || bp.width.to_u64() != w {
+        fail BodyGap { reason: "lane sign shape" }
+    }
+    let vt = "<${w} x i8>"
+    let av = load_lane_value(mut out, mut fe, ctx.c.f, args[0], vt, lane_align(ap.align))
+    let bv = load_lane_value(mut out, mut fe, ctx.c.f, args[1], vt, lane_align(bp.align))
+    let isa = fn_simd_isa(ctx.c.simd_isa, ctx.c.simd_features)
+    match lane_sign_intr(isa, w) {
+        .Some((intr, chunk_w)) => if chunk_w == w {
+            let n = fresh_tmp(mut fe)
+            emit_ir4(mut out, fe, "  %lsgn_r_~n = call ~0 @~1(~0 ~2, ~0 ~3)\n", n, vt, intr, av, bv)
+            bind_lane_vec(mut out, fe, d, ctx.vt, "%lsgn_r_$n", ctx.al)
+        } else {
+            let cvt = "<${chunk_w} x i8>"
+            let chunks: Vec<str> = Vec.with_capacity(w / chunk_w)
+            for ci in 0..(w / chunk_w) {
+                let ac = emit_lane_slice_chunk(mut out, mut fe, vt, av, ci * chunk_w, chunk_w)
+                let bc = emit_lane_slice_chunk(mut out, mut fe, vt, bv, ci * chunk_w, chunk_w)
+                let cn = fresh_tmp(mut fe)
+                emit_ir4(mut out, fe, "  %lsgn_r_~n = call ~0 @~1(~0 ~2, ~0 ~3)\n", cn, cvt, intr, ac, bc)
+                chunks.push("%lsgn_r_$cn")
+            }
+            let joined = emit_lane_concat_chunks(mut out, mut fe, "i8", chunk_w, move chunks)
+            bind_lane_vec(mut out, fe, d, ctx.vt, joined, ctx.al)
+        }
+        .None => {
+            let n = fresh_tmp(mut fe)
+            let ct = "<${w} x i1>"
+            emit_ir2(mut out, fe, "  %lsgn_neg_~n = sub ~0 zeroinitializer, ~1\n", n, vt, av)
+            emit_ir2(mut out, fe, "  %lsgn_lt_~n = icmp slt ~0 ~1, zeroinitializer\n", n, vt, bv)
+            emit_ir2(mut out, fe, "  %lsgn_eq_~n = icmp eq ~0 ~1, zeroinitializer\n", n, vt, bv)
+            emit_ir3(mut out, fe, "  %lsgn_nz_~n = select ~0 %lsgn_lt_~n, ~1 %lsgn_neg_~n, ~1 ~2\n", n, ct, vt, av)
+            emit_ir2(mut out, fe, "  %lsgn_r_~n = select ~0 %lsgn_eq_~n, ~1 zeroinitializer, ~1 %lsgn_nz_~n\n", n, ct, vt)
+            bind_lane_vec(mut out, fe, d, ctx.vt, "%lsgn_r_$n", ctx.al)
+        }
+    }
+}
+
 priv fn emit_lane_widen(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, kind: LaneOpKind, dst: Option<u32>, args: Vec<u32>) fails { BodyGap } {
     let Option.Some(d) = dst else { fail BodyGap { reason: "lane widen missing dst" } }
     let Option.Some(ap) = lane_emit_parts(ctx.m, body_reg_ty(ctx.c, args[0])) else { fail BodyGap { reason: "lane widen operand type" } }
@@ -1105,6 +1175,7 @@ pub fn emit_lane_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
         LaneOpKind.UDot | LaneOpKind.SDot => emit_lane_dot(mut out, mut fe, ctx, kind, dst, args)?
         LaneOpKind.Madd => emit_lane_madd(mut out, mut fe, ctx, dst, args)?
         LaneOpKind.SatUsMadd => emit_lane_sat_usmadd(mut out, mut fe, ctx, dst, args)?
+        LaneOpKind.Sign => emit_lane_sign(mut out, mut fe, ctx, dst, args)?
         LaneOpKind.WidenU8 | LaneOpKind.WidenI8 => emit_lane_widen(mut out, mut fe, ctx, kind, dst, args)?
         LaneOpKind.UsDot => emit_lane_usdot(mut out, mut fe, ctx, dst, args)?
         LaneOpKind.Compress => emit_lane_mask_pack(mut out, mut fe, ctx, .Compress, dst, args)?
@@ -1189,6 +1260,12 @@ priv fn push_lane_op_decls(m: BirModule, target: LlvmTarget, isa: SimdIsa, dotpr
                     let name = "llvm.sadd.sat.v${w}i16"
                     set.push(c_decl(name, "declare $vt @$name($vt, $vt) nounwind readnone"))
                 }
+            }
+        }
+        .Sign => if (parts.scalar is .I8) && !parts.bool_lane && (w == 16 || w == 32) {
+            if lane_sign_intr(isa, w) is .Some((intr, chunk_w)) {
+                let cvt = "<${chunk_w} x i8>"
+                set.push(c_decl(intr, "declare ${cvt} @${intr}(${cvt}, ${cvt}) nounwind readnone"))
             }
         }
         .Select => if uses_wasm_f16_bitselect(target, isa, parts) {

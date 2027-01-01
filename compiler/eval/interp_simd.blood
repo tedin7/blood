@@ -549,6 +549,32 @@ priv fn eval_lane_op(m: compiler.BirModule, dst: Option<u32>, ty: u32, kind: com
             }
             eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
         }
+        compiler.LaneOpKind.Sign => {
+            let Option.Some(d) = dst else { fail Gap { what: "lane sign missing dst" } }
+            let di = eval_at(f, d)?
+            let ar = lane_arg(args, 0, "lane sign")?
+            let br = lane_arg(args, 1, "lane sign")?
+            if args.len() != 2 {
+                fail Gap { what: "lane sign expects 2 args, got ${args.len()}" }
+            }
+            let LaneShape.Scalar { scalar: compiler.BirScalar.I8, width } = lane_shape(m, ty)?
+                else { fail Gap { what: "lane sign expects simd<i8, 16|32>" } }
+            if !(width == 16 || width == 32) {
+                fail Gap { what: "lane sign expects simd<i8, 16|32>" }
+            }
+            let av = eval_reg(f, ar)?; let bv = eval_reg(f, br)?
+            lane_reserve_check(clk, f, width)?
+            let af = lane_fields(av, width, h)?
+            let bf = lane_fields(bv, width, h)?
+            let out: Vec<Val> = Vec.with_capacity(width)
+            for k in 0..width {
+                let a = scalar_sext(eval_bits(af[k])? & 0xff, 8)
+                let b = scalar_sext(eval_bits(bf[k])? & 0xff, 8)
+                let r: i64 = if b < 0 { 0 - a } else if b == 0 { 0 } else { a }
+                out.push(Val.Bits { bits: r.to_u64() & 0xff })
+            }
+            eval_put(mut f, di, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)
+        }
         compiler.LaneOpKind.WidenU8 | compiler.LaneOpKind.WidenI8 => {
             let Option.Some(d) = dst else { fail Gap { what: "lane widen missing dst" } }
             let di = eval_at(f, d)?

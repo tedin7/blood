@@ -252,7 +252,7 @@ test "eval_lane_op rejects truncated args and float sat/popcount with Gap instea
         (compiler.LaneOpKind.FromBitmask, 5u32), (compiler.LaneOpKind.Bitcast, 2u32),
         (compiler.LaneOpKind.MulQ15, 10u32), (compiler.LaneOpKind.WrappingMulQ15, 10u32),
         (compiler.LaneOpKind.MulQ15Add, 10u32), (compiler.LaneOpKind.MulQ15Sub, 10u32),
-        (compiler.LaneOpKind.SatUsMadd, 10u32), (compiler.LaneOpKind.Permute, 2u32), (compiler.LaneOpKind.AesRound, 2u32), (compiler.LaneOpKind.Permute2, 2u32), (compiler.LaneOpKind.Expand, 2u32),
+        (compiler.LaneOpKind.SatUsMadd, 10u32), (compiler.LaneOpKind.Permute, 2u32), (compiler.LaneOpKind.AesRound, 2u32), (compiler.LaneOpKind.Permute2, 2u32), (compiler.LaneOpKind.Expand, 2u32), (compiler.LaneOpKind.Sign, 2u32),
     ]
     for (k, ty) in cases {
         let p = Option.Some(interp_root(0))
@@ -1346,6 +1346,101 @@ test "BIR VM eval_lane_op SatUsMadd covers 16/32 lanes, saturation edges, sign o
         assert try {
             eval_lane_op(
                 m, gdst, gty, .SatUsMadd, gargs, Option.None, .Proved, mut f_bad, mut h, mut clk,
+            )?
+            false
+        } catch { Gap { what } => what.contains(needle), Trap { .. } => false }
+        assert h.cells.len() == cells0 && clk.steps == steps0 && clk.allocs == allocs0
+            && clk.bytes == bytes0 && clk.heap_bytes == hbytes0
+    }
+}
+
+test "BIR VM eval_lane_op Sign covers 16/32 lanes, -128 wrapping, zero/sign masks, dirty bits, and gaps" {
+    let m = eval_simd_test_module()
+    // 8: i8x16, 9: i8x32, 10: i8x8, 11: i8x64, 12: u8x16, 13: i16x16
+    m.types.push(compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I8, width: 16 })
+    m.types.push(compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I8, width: 32 })
+    m.types.push(compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I8, width: 8 })
+    m.types.push(compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I8, width: 64 })
+    m.types.push(compiler.BirTypeNode.Simd { lane: compiler.BirScalar.U8, width: 16 })
+    m.types.push(compiler.BirTypeNode.Simd { lane: compiler.BirScalar.I16, width: 16 })
+    let h = heap_new(); let clk = t_clk()
+
+    // Edges: positive/zero/negative control, -128 wrapping to -128 on negative control,
+    // 127 -> -127, -1 -> 1, 0 -> 0, and dirty high bits masked to 8 bits.
+    let a16_raw: [u64; 16] = [
+        0x00, 0x01, 0x7f, 0x80, 0xff, 0x2a, 0xd6, 0x80,
+        0x7f, 0x80, 0x01, 0xff, 0x12, 0x81, 0x1ff, 0x380,
+    ]
+    let b16_raw: [u64; 16] = [
+        0x01, 0x01, 0x7f, 0x01, 0x05, 0x00, 0x00, 0x00,
+        0xff, 0xff, 0x80, 0x80, 0xfe, 0xff, 0x101, 0x5ff,
+    ]
+    let want16: [u64; 16] = [
+        0x00, 0x01, 0x7f, 0x80, 0xff, 0x00, 0x00, 0x00,
+        0x81, 0x80, 0xff, 0x01, 0xee, 0x7f, 0xff, 0x80,
+    ]
+    let af16: Vec<Val> = [Val.Bits { bits: a16_raw[i] } for i in 0..16]
+    let bf16: Vec<Val> = [Val.Bits { bits: b16_raw[i] } for i in 0..16]
+    let va16 = heap_put(mut h, Cell.Record { fields: af16 })
+    let vb16 = heap_put(mut h, Cell.Record { fields: bf16 })
+    let f16 = place_test_frame(move [va16, vb16, Val.Unit], move [])
+    eval_lane_op(
+        m, Option.Some(2), 8, .Sign, [0, 1], Option.None, .Proved, mut f16, mut h, mut clk,
+    )?
+    let got16 = lane_fields(eval_reg(f16, 2)?, 16, h)?
+    for i in 0..16 { assert eval_bits(got16[i])? == want16[i] }
+
+    // 32 lanes: first half = a16/b16, second half = flipped control signs and boundaries.
+    let af32: Vec<Val> = Vec.with_capacity(32)
+    let bf32: Vec<Val> = Vec.with_capacity(32)
+    let want32: Vec<u64> = Vec.with_capacity(32)
+    for i in 0..16 {
+        af32.push(Val.Bits { bits: a16_raw[i] })
+        bf32.push(Val.Bits { bits: b16_raw[i] })
+        want32.push(want16[i])
+    }
+    for i in 0..16 {
+        let av = (i * 17u64 + 3u64) & 0xff
+        let bv = (0xf8u64 + i) & 0xff
+        af32.push(Val.Bits { bits: av })
+        bf32.push(Val.Bits { bits: bv })
+        let a_s = scalar_sext(av, 8)
+        let b_s = scalar_sext(bv, 8)
+        let w_s: i64 = if b_s < 0 { 0 - a_s } else if b_s == 0 { 0 } else { a_s }
+        want32.push(w_s.to_u64() & 0xff)
+    }
+    let va32 = heap_put(mut h, Cell.Record { fields: af32 })
+    let vb32 = heap_put(mut h, Cell.Record { fields: bf32 })
+    let f32 = place_test_frame(move [va32, vb32, Val.Unit], move [])
+    eval_lane_op(
+        m, Option.Some(2), 9, .Sign, [0, 1], Option.None, .Proved, mut f32, mut h, mut clk,
+    )?
+    let got32 = lane_fields(eval_reg(f32, 2)?, 32, h)?
+    for i in 0..32 { assert eval_bits(got32[i])? == want32[i] }
+
+    // Fail-closed Gaps without mutating heap or clock.
+    let z16 = heap_put(mut h, Cell.Record { fields: Vec.filled(16u64, Val.Bits { bits: 1 }) })
+    let z8 = heap_put(mut h, Cell.Record { fields: Vec.filled(8u64, Val.Bits { bits: 1 }) })
+    let z64 = heap_put(mut h, Cell.Record { fields: Vec.filled(64u64, Val.Bits { bits: 1 }) })
+    let f_bad = place_test_frame(move [z16, z8, Val.Unit, z64], move [])
+    let cells0 = h.cells.len()
+    let (steps0, allocs0, bytes0, hbytes0) = (clk.steps, clk.allocs, clk.bytes, clk.heap_bytes)
+    let bad_ty = "expects simd<i8, 16|32>"
+    let gaps: Vec<(Option<u32>, u32, Vec<u32>, str)> = [
+        (.None, 8u32, [0u32, 0u32], "missing dst"),
+        (.Some(99u32), 8u32, [0u32, 0u32], "register outside frame"),
+        (.Some(2u32), 10u32, [1u32, 1u32], bad_ty.clone()),
+        (.Some(2u32), 11u32, [3u32, 3u32], bad_ty.clone()),
+        (.Some(2u32), 12u32, [0u32, 0u32], bad_ty.clone()),
+        (.Some(2u32), 13u32, [0u32, 0u32], bad_ty.clone()),
+        (.Some(2u32), 8u32, [0u32], "missing arg"),
+        (.Some(2u32), 8u32, [0u32, 0u32, 0u32], "expects 2 args, got 3"),
+        (.Some(2u32), 9u32, [0u32, 0u32], "lane width mismatch: expected 32, got 16"),
+    ]
+    for (gdst, gty, gargs, needle) in gaps {
+        assert try {
+            eval_lane_op(
+                m, gdst, gty, .Sign, gargs, Option.None, .Proved, mut f_bad, mut h, mut clk,
             )?
             false
         } catch { Gap { what } => what.contains(needle), Trap { .. } => false }

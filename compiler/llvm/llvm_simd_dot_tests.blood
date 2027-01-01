@@ -1791,3 +1791,249 @@ test "sat_usmadd deduplicates shared decls and compiles cleanly across x86, arm6
         assert a_w.contains("i16x8.add_sat_s")
     }
 }
+
+priv fn sign_wire(
+    a_lane: BirScalar, b_lane: BirScalar, r_lane: BirScalar,
+    a_w: u32, b_w: u32, r_w: u32, target: str, sym_id: u64,
+) -> BirWire {
+    simd_lane_leaf_wire(LaneOpKind.Sign, [
+        BirTypeNode.Simd { lane: a_lane, width: a_w },
+        BirTypeNode.Simd { lane: b_lane, width: b_w },
+        BirTypeNode.Simd { lane: r_lane, width: r_w },
+    ], [0u32, 1u32], 2u32, target, sym_id)
+}
+
+test "simd_sign lowers to psign.b on x86 SSSE3+ and portable select elsewhere, and rejects bad BIR" {
+    let x64 = "x86_64-unknown-linux-gnu"
+    let n128 = "llvm.x86.ssse3.psign.b.128"
+    let n256 = "llvm.x86.avx2.psign.b"
+    let d128 = "declare <16 x i8> @${n128}(<16 x i8>, <16 x i8>) nounwind readnone"
+    let d256 = "declare <32 x i8> @${n256}(<32 x i8>, <32 x i8>) nounwind readnone"
+    for w in [16u32, 32u32] {
+        for (tr, isa) in [
+            (x64.clone(), SimdIsa.Generic),
+            ("aarch64-unknown-linux-gnu", SimdIsa.Neon),
+            ("wasm32-unknown-unknown", SimdIsa.WasmSimd128),
+        ] {
+            let u = ir_probe_unit(
+                sign_wire(.I8, .I8, .I8, w, w, w, tr, 0x9800 + w.to_u64()), [],
+            )?
+            u.simd_isa = isa
+            let ir = emit_fn_unit(u)?
+            assert ir.contains("sub <${w} x i8> zeroinitializer")
+            assert ir.contains("icmp slt <${w} x i8>")
+            assert ir.contains("icmp eq <${w} x i8>")
+            assert ir.contains("select <${w} x i1>")
+            assert !ir.contains("extractelement") && !ir.contains("insertelement")
+            assert !ir.contains("psign.b")
+        }
+
+        let us = ir_probe_unit(
+            sign_wire(.I8, .I8, .I8, w, w, w, x64, 0x9820 + w.to_u64()), [],
+        )?
+        us.simd_isa = .X86Ssse3
+        let irs = emit_fn_unit(us)?
+        let want_sse: u64 = if w == 16 { 1 } else { 2 }
+        assert irs.contains(d128) && !irs.contains("icmp slt")
+        assert std.text.count(irs, "call <16 x i8> @${n128}(") == want_sse
+
+        for isa in [SimdIsa.X86Avx2, SimdIsa.X86Avx512Bw] {
+            let ua = ir_probe_unit(
+                sign_wire(.I8, .I8, .I8, w, w, w, x64, 0x9840 + w.to_u64()), [],
+            )?
+            ua.simd_isa = isa
+            let ira = emit_fn_unit(ua)?
+            assert !ira.contains("icmp slt") && !ira.contains("select <")
+            if w == 16 {
+                assert ira.contains(d128)
+                assert std.text.count(ira, "call <16 x i8> @${n128}(") == 1
+            } else {
+                assert ira.contains(d256)
+                assert std.text.count(ira, "call <32 x i8> @${n256}(") == 1
+            }
+        }
+    }
+
+    // Malformed BIR shapes and missing dst fail closed with BodyGap.
+    let bad_shapes: Vec<(BirScalar, BirScalar, BirScalar, u32, u32, u32)> = [
+        (.U8, .U8, .U8, 16, 16, 16),
+        (.I16, .I16, .I16, 16, 16, 16),
+        (.U8, .I8, .I8, 16, 16, 16),
+        (.I8, .U8, .I8, 16, 16, 16),
+        (.I8, .I8, .I8, 8, 8, 8),
+        (.I8, .I8, .I8, 64, 64, 64),
+        (.I8, .I8, .I8, 32, 16, 16),
+        (.I8, .I8, .I8, 16, 32, 16),
+    ]
+    for (al, bl, rl, aw, bw, rw) in bad_shapes {
+        let ub = ir_probe_unit(sign_wire(al, bl, rl, aw, bw, rw, x64, 0x9860), [])?
+        assert try { let _ = emit_fn_unit(ub)?; false } catch { BodyGap { .. } => true, _ => ? }
+    }
+    let no_dst = sign_wire(.I8, .I8, .I8, 16, 16, 16, x64, 0x9861)
+    no_dst.module.functions[0].function.blocks[0].insts[2] = ir_probe_inst(.LaneOp {
+        dst: .None, ty: 2, kind: .Sign, args: [0, 1], place: .None, bounds: .Proved,
+    })
+    let und = ir_probe_unit(no_dst, [])?
+    assert try { let _ = emit_fn_unit(und)?; false } catch { BodyGap { .. } => true, _ => ? }
+}
+
+test "simd_sign deduplicates decls, compiles cleanly across targets, and matches reference on all 65536 i8 pairs" {
+    let x64 = "x86_64-unknown-linux-gnu"
+    let arm = "aarch64-unknown-linux-gnu"
+    let wasm = "wasm32-unknown-unknown"
+    let sg_k = (LaneOpKind.Sign, LaneOpKind.Sign, LaneOpKind.SatAdd)
+    let t32: Vec<BirTypeNode> = [
+        .Simd { lane: .I8, width: 32 }, .Simd { lane: .I8, width: 32 },
+        .Simd { lane: .I8, width: 32 },
+    ]
+    let uv2_d = ir_probe_unit(bin_dedup_wire(sg_k, t32, [0, 1], 2, x64, 0x9870), [])?
+    uv2_d.simd_isa = .X86Ssse3
+    let irv2 = emit_fn_unit(uv2_d)?
+    assert std.text.count(irv2, "declare <16 x i8> @llvm.x86.ssse3.psign.b.128(") == 1
+    assert std.text.count(irv2, "call <16 x i8> @llvm.x86.ssse3.psign.b.128(") == 4
+
+    let uv3_d = ir_probe_unit(bin_dedup_wire(sg_k, t32, [0, 1], 2, x64, 0x9871), [])?
+    uv3_d.simd_isa = .X86Avx2
+    let irv3 = emit_fn_unit(uv3_d)?
+    assert std.text.count(irv3, "declare <32 x i8> @llvm.x86.avx2.psign.b(") == 1
+    assert std.text.count(irv3, "call <32 x i8> @llvm.x86.avx2.psign.b(") == 2
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc(); assert cc != ""
+        let _ = dot_compile_asm(cc, "sg_dedup_v2", x64, ["-O3", "-march=x86-64-v2"], irv2)?
+        let _ = dot_compile_asm(cc, "sg_dedup_v3", x64, ["-O3", "-march=x86-64-v3"], irv3)?
+
+        let u_sse2 = ir_probe_unit(sign_wire(.I8, .I8, .I8, 32, 32, 32, x64, 0x9872), [])?
+        u_sse2.simd_isa = .Generic
+        let a_sse2 = dot_compile_asm(
+            cc, "sg_sse2", x64, ["-O3", "-march=x86-64"], emit_fn_unit(u_sse2)?,
+        )?
+        assert !a_sse2.contains("psignb")
+
+        let u_v2 = ir_probe_unit(sign_wire(.I8, .I8, .I8, 32, 32, 32, x64, 0x9873), [])?
+        u_v2.simd_isa = .X86Ssse3
+        let a_v2 = dot_compile_asm(
+            cc, "sg_v2", x64, ["-O3", "-march=x86-64-v2"], emit_fn_unit(u_v2)?,
+        )?
+        assert !a_v2.contains("vpsignb") && std.text.count(a_v2, "psignb") == 2
+
+        let u_v3 = ir_probe_unit(sign_wire(.I8, .I8, .I8, 32, 32, 32, x64, 0x9874), [])?
+        u_v3.simd_isa = .X86Avx2
+        let a_v3 = dot_compile_asm(
+            cc, "sg_v3", x64, ["-O3", "-march=x86-64-v3"], emit_fn_unit(u_v3)?,
+        )?
+        assert std.text.count(a_v3, "vpsignb") == 1 && !a_v3.contains("rsp")
+
+        let u_v4 = ir_probe_unit(sign_wire(.I8, .I8, .I8, 32, 32, 32, x64, 0x9875), [])?
+        u_v4.simd_isa = .X86Avx512Bw
+        let a_v4 = dot_compile_asm(
+            cc, "sg_v4", x64, ["-O3", "-march=x86-64-v4"], emit_fn_unit(u_v4)?,
+        )?
+        assert std.text.count(a_v4, "vpsignb") == 1 && !a_v4.contains("rsp")
+
+        let u_arm = ir_probe_unit(sign_wire(.I8, .I8, .I8, 32, 32, 32, arm, 0x9876), [])?
+        u_arm.simd_isa = .Neon
+        let a_arm = dot_compile_asm(
+            cc, "sg_arm", arm, ["-O3", "-march=armv8-a"], emit_fn_unit(u_arm)?,
+        )?
+        assert a_arm.contains("cmlt") && a_arm.contains("cmeq")
+
+        let u_w = ir_probe_unit(sign_wire(.I8, .I8, .I8, 16, 16, 16, wasm, 0x9877), [])?
+        u_w.simd_isa = .WasmSimd128
+        let a_w = dot_compile_asm(
+            cc, "sg_wasm", wasm, ["-O3", "-msimd128"], emit_fn_unit(u_w)?,
+        )?
+        assert a_w.contains("i8x16.neg") && a_w.contains("v128.bitselect")
+
+        // Execute compiled binaries on host CPU across all 65,536 (i8, i8) input pairs.
+        if std.os.windows() { return }
+        let host = ir_judge_host_target()
+        let dir = std.os.temp_dir("/tmp", "blood-simd-sign-run")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        let harness: str = ""
+        harness.push("#include <stdint.h>\n")
+        harness.push("extern void run_sign16(int8_t *, const int8_t *, const int8_t *);\n")
+        harness.push("extern void run_sign32(int8_t *, const int8_t *, const int8_t *);\n")
+        harness.push("typedef void (*sg_fn)(int8_t *, const int8_t *, const int8_t *);\n")
+        harness.push("static int8_t ref_sign(int8_t a, int8_t b) {\n")
+        harness.push("  if (b < 0) return (int8_t)(uint8_t)(0u - (uint8_t)a);\n")
+        harness.push("  return b == 0 ? (int8_t)0 : a;\n")
+        harness.push("}\n")
+        harness.push("static int check_all(sg_fn fn, int w) {\n")
+        harness.push("  _Alignas(32) int8_t a[32], b[32], out[32];\n")
+        harness.push("  for (int bv = -128; bv <= 127; bv++) {\n")
+        harness.push("    for (int base = -128; base <= 127; base += w) {\n")
+        harness.push("      for (int i = 0; i < w; i++) { a[i] = (int8_t)(base + i); b[i] = (int8_t)bv; }\n")
+        harness.push("      fn(out, a, b);\n")
+        harness.push("      for (int i = 0; i < w; i++) {\n")
+        harness.push("        if (out[i] != ref_sign(a[i], b[i])) return 1 + (i & 31);\n")
+        harness.push("      }\n")
+        harness.push("    }\n")
+        harness.push("  }\n")
+        harness.push("  return 0;\n")
+        harness.push("}\n")
+        harness.push("int main(void) {\n")
+        harness.push("#if defined(REQUIRE_AVX2) && defined(__x86_64__)\n")
+        harness.push("  __builtin_cpu_init();\n")
+        harness.push("  if (!__builtin_cpu_supports(\"avx2\")) return 0;\n")
+        harness.push("#elif defined(REQUIRE_V2) && defined(__x86_64__)\n")
+        harness.push("  __builtin_cpu_init();\n")
+        harness.push("  if (!(__builtin_cpu_supports(\"ssse3\") && __builtin_cpu_supports(\"sse4.2\") && __builtin_cpu_supports(\"popcnt\"))) return 0;\n")
+        harness.push("#endif\n")
+        harness.push("  int e;\n")
+        harness.push("  if ((e = check_all(run_sign16, 16))) return 10 + e;\n")
+        harness.push("  if ((e = check_all(run_sign32, 32))) return 50 + e;\n")
+        harness.push("  return 0;\n")
+        harness.push("}\n")
+        shard_test_write("$dir/main.c", harness)?
+
+        let modes: Vec<(str, SimdIsa, TargetCpuAttrs, str)> = [
+            ("sw", .Generic, TargetCpuAttrs {}, ""),
+        ]
+        if std.os.host_cpu() is .X86_64 {
+            modes.push(("v2", .X86Ssse3, TargetCpuAttrs { cpu: "x86-64-v2", features: "" }, "-DREQUIRE_V2"))
+            modes.push(("v3", .X86Avx2, TargetCpuAttrs { cpu: "x86-64-v3", features: "" }, "-DREQUIRE_AVX2"))
+        } else if std.os.host_cpu() is .Aarch64 {
+            modes.push(("neon", .Neon, TargetCpuAttrs {}, ""))
+        }
+        for mi in 0..modes.len() {
+            let (mode, isa, attrs, def_flag) = modes[mi]
+            let main_obj = "$dir/main_${mode}.o"
+            let main_args: Vec<str> = if def_flag != "" { ["-O3", def_flag.clone(), "-c", "$dir/main.c", "-o", main_obj.clone()] } else { ["-O3", "-c", "$dir/main.c", "-o", main_obj.clone()] }
+            dot_run_cc(cc, main_args, "sign main ($mode)")?
+            let objs: Vec<str> = Vec.new()
+            for (wi, w) in [(0u64, 16u32), (1u64, 32u32)] {
+                let sid = 0x9880u64 + mi * 4u64 + wi
+                let u = ir_probe_unit(sign_wire(.I8, .I8, .I8, w, w, w, host, sid), [])?
+                u.target_attrs = attrs.clone()
+                u.simd_isa = isa
+                let ir = std.text.replace(emit_fn_unit(u)?, " = external hidden constant i8", " = internal constant i8 0")
+                let sym = fn_symbol(tsym(sid))
+                let sty: str = ""
+                push_simd_mem_ty(mut sty, .I8, w)
+                let sret_out = render_sret_arg(sty, 16, .Blood, "%out")
+                let rest = "ptr readonly align 16 %a, ptr readonly align 16 %b"
+                ir.push("\ndefine void @run_sign${w}(ptr noalias nonnull align 16 %out, ${rest}) nounwind {\nentry:\n  call fastcc void ${sym}(${sret_out}, ${rest})\n  ret void\n}\n")
+                let ll = "$dir/${mode}_sign${w}.ll"
+                shard_test_write(ll, ir)?
+                let obj = "$dir/${mode}_sign${w}.o"
+                let cpu = attrs.cpu
+                let cargs: Vec<str> = if cpu.starts_with("x86-64-") { ["-O3", "-march=${cpu}", "-Wno-override-module", "-x", "ir", "-c", ll.clone(), "-o", obj.clone()] } else { ["-O3", "-Wno-override-module", "-x", "ir", "-c", ll.clone(), "-o", obj.clone()] }
+                dot_run_cc(cc, cargs, "sign compile $mode $w")?
+                objs.push(obj)
+            }
+            let bin = "$dir/run_${mode}"
+            let link_args: Vec<str> = ["-O3", "-Wno-override-module", main_obj]
+            for o in objs { link_args.push(o.clone()) }
+            link_args.push("-o")
+            link_args.push(bin.clone())
+            dot_run_cc(cc, link_args, "sign link ($mode)")?
+            let run = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command(bin))? }
+            match run.status {
+                std.sys.Exit.Code { code: 0 } => (),
+                std.sys.Exit.Code { code } => { std.os.print("sign run ($mode) exit=${code}\n")?; assert false },
+                _ => { std.os.print("sign run ($mode) signaled\n")?; assert false },
+            }
+        }
+    }
+}
