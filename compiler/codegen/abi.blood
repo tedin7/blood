@@ -362,11 +362,13 @@ pub fn niche_uses_payload_cell(m: BirModule, mut memo: AbiMemo, def: u32, layout
     owns_buf_or_unknown(m, pay, mut memo)
 }
 
-/// The type of a niche enum's one payload field: what a payload-wide niche enum is stored as.
+/// The type of a niche enum's single payload field, or `None` for multi-field payload-wide niches.
 pub fn niche_payload_ty(m: BirModule, memo: AbiMemo, def: u32, layout: EnumLayout) -> Option<u32> {
     let EnumEncoding.Niche { niche } = layout.encoding else { return Option<u32>.None }
     let at = memo_enum_row(memo, def) ?? return Option<u32>.None
-    match first_field(m.enums[at.to_u64()].variants[niche.dataful_variant.to_u64()]) { Option.Some(value) => Option<u32>.Some(value.ty), Option.None => Option<u32>.None }
+    let v = m.enums[at.to_u64()].variants[niche.dataful_variant.to_u64()]
+    if v.fields.len() != 1 { return Option<u32>.None }
+    Option<u32>.Some(v.fields[0].ty)
 }
 
 /// How the dataful variant's first field sits in registers ([[compiler.ScalarPayload]]): a

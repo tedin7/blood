@@ -768,3 +768,292 @@ test "Box.into_inner loads before freeing and verifies under clang -O3 on B64 an
         }
     }
 }
+
+priv fn niche_tree_module() -> BirModule {
+    let m = empty_module()
+    // 0: Unit, 1: u64, 2: i64, 3: buf<u64>, 4: Box<u64>, 5: Pair { p: Box<u64>, meta: u64 },
+    // 6: Option<Pair>, 7: Tree, 8: buf<Tree>, 9: Box<Tree>, 10: List, 11: buf<List>, 12: Box<List>
+    m.refs = [
+        tlayout(0xD100), // 0: Box<u64>
+        tlayout(0xD101), // 1: Pair
+        tlayout(0xD102), // 2: Option<Pair>
+        tlayout(0xD103), // 3: Tree
+        tlayout(0xD104), // 4: Box<Tree>
+        tlayout(0xD105), // 5: List
+        tlayout(0xD106), // 6: Box<List>
+        tcallee(0xD200), // 7: buf_free_sized
+        tcallee(0xD201), // 8: box_alloc_cell
+    ]
+    m.types = [
+        BirTypeNode.Unit,
+        BirTypeNode.Scalar { scalar: BirScalar.U64 },
+        BirTypeNode.Scalar { scalar: BirScalar.I64 },
+        BirTypeNode.Buf { elem: 1u32 },
+        BirTypeNode.Struct { def: 0u32 },
+        BirTypeNode.Struct { def: 1u32 },
+        BirTypeNode.Enum { def: 2u32 },
+        BirTypeNode.Enum { def: 3u32 },
+        BirTypeNode.Buf { elem: 7u32 },
+        BirTypeNode.Struct { def: 4u32 },
+        BirTypeNode.Enum { def: 5u32 },
+        BirTypeNode.Buf { elem: 10u32 },
+        BirTypeNode.Struct { def: 6u32 },
+    ]
+    m.structs = [
+        BirStructDef {
+            def: 0u32,
+            fields: [BirField { name: "slot", ty: 3u32, private: true }],
+            field_ranges: [Option.Some(STD_BOX_FIELD_RANGE)],
+        },
+        BirStructDef {
+            def: 1u32,
+            fields: [BirField { name: "p", ty: 4u32 }, BirField { name: "meta", ty: 1u32 }],
+            field_ranges: [Option.None, Option.None],
+        },
+        BirStructDef {
+            def: 4u32,
+            fields: [BirField { name: "slot", ty: 8u32, private: true }],
+            field_ranges: [Option.Some(STD_BOX_FIELD_RANGE)],
+        },
+        BirStructDef {
+            def: 6u32,
+            fields: [BirField { name: "slot", ty: 11u32, private: true }],
+            field_ranges: [Option.Some(STD_BOX_FIELD_RANGE)],
+        },
+    ]
+    m.enums = [
+        BirEnumDef {
+            def: 2u32, group: [],
+            variants: [
+                BirVariantDef { name: "None", fields: [], field_ranges: [] },
+                BirVariantDef { name: "Some", fields: [BirField { name: "value", ty: 5u32 }], field_ranges: [Option.None] },
+            ],
+        },
+        BirEnumDef {
+            def: 3u32, group: [],
+            variants: [
+                BirVariantDef { name: "Leaf", fields: [], field_ranges: [] },
+                BirVariantDef { name: "Node", fields: [BirField { name: "left", ty: 9u32 }, BirField { name: "right", ty: 9u32 }], field_ranges: [Option.None, Option.None] },
+            ],
+        },
+        BirEnumDef {
+            def: 5u32, group: [],
+            variants: [
+                BirVariantDef { name: "Nil", fields: [], field_ranges: [] },
+                BirVariantDef { name: "Cons", fields: [BirField { name: "head", ty: 2u32 }, BirField { name: "tail", ty: 12u32 }], field_ranges: [Option.None, Option.None] },
+            ],
+        },
+    ]
+    m.struct_order = [0u32, 1u32, 4u32, 6u32]
+    m.enum_order = [2u32, 3u32, 5u32]
+    let stub = BirFunction {
+        def: 7u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 0u32, slots: [], reg_types: [], blocks: [],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+    m.functions = [
+        BirFunctionEntry { def: 7u32, function: stub.clone() },
+        BirFunctionEntry { def: 8u32, function: BirFunction { def: 8u32, ..stub } },
+    ]
+    m.runtime = [
+        BirName { def: 7u32, name: "std.rt.buf_free_sized" },
+        BirName { def: 8u32, name: "std.rt.box_alloc_cell" },
+    ]
+    m
+}
+
+priv fn niche_test_counted(regs_n: u64, slots_n: u64, block_inst_lens: Vec<u64>) -> Option<FnOwnership> {
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let no_io = InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] }
+    let blocks: Vec<BlockOwnership> = [
+        BlockOwnership {
+            dead_on_entry: [],
+            entry: Vec.filled(slots_n, SlotState.Init),
+            insts: Vec.filled(n, no_io.clone()),
+        }
+        for n in block_inst_lens
+    ]
+    Option.Some { value: FnOwnership { regs: Vec.filled(regs_n, no_rc), slots: Vec.filled(slots_n, no_rc), blocks } }
+}
+
+test "multi-field niche Tree, List, and Option<Pair> use 16B BOX_FREE_16_CAP glue and valid clang -O3 IR" {
+    let m = niche_tree_module()
+    let memo = emit_memo_for(m, LlvmTarget.X86_64Linux)
+    let op = enum_layout(m, mut memo.abi, 2u32) ?? fail BodyGap { reason: "Option<Pair> missing" }
+    let tl = enum_layout(m, mut memo.abi, 3u32) ?? fail BodyGap { reason: "Tree missing" }
+    let ll = enum_layout(m, mut memo.abi, 5u32) ?? fail BodyGap { reason: "List missing" }
+    assert op.total.size == 16u64 && niche_in_payload(op) && niche_offset(op) == 0u64
+    assert tl.total.size == 16u64 && niche_in_payload(tl) && niche_offset(tl) == 0u64
+    assert ll.total.size == 16u64 && niche_in_payload(ll) && niche_offset(ll) == 8u64
+    assert box_free_cap(op.total) == std.rt.BOX_FREE_16_CAP
+    assert box_free_cap(tl.total) == std.rt.BOX_FREE_16_CAP
+    assert box_free_cap(ll.total) == std.rt.BOX_FREE_16_CAP
+
+    let ids: Vec<u32> = [4u32, 5u32, 6u32, 7u32, 9u32, 10u32, 12u32]
+    cache_unit_glue_tags(m, mut memo, ids)
+    let tags: Vec<str> = [memo_glue_tag(m, memo, i, ids[i])? for i in 0..ids.len()]
+    let seen = Set.new<str>()
+    let defs = emit_layout_glue_group(m, mut memo, ids, tags, [], [], LlvmTarget.X86_64Linux, mut seen)?
+    let tree_drop_ir = ""
+    let list_drop_ir = ""
+    let opt_pair_drop_ir = ""
+    let box_tree_drop_ir = ""
+    let box_list_drop_ir = ""
+    for d in defs {
+        if d.sym == "__blood_drop_${tags[3]}" { tree_drop_ir = ir_glue_text(d) }
+        else if d.sym == "__blood_drop_${tags[5]}" { list_drop_ir = ir_glue_text(d) }
+        else if d.sym == "__blood_drop_${tags[2]}" { opt_pair_drop_ir = ir_glue_text(d) }
+        else if d.sym == "__blood_dispose_${tags[4]}" { box_tree_drop_ir = ir_glue_text(d) }
+        else if d.sym == "__blood_dispose_${tags[6]}" { box_list_drop_ir = ir_glue_text(d) }
+    }
+    assert tree_drop_ir.contains("i64 0") && tree_drop_ir.contains("i64 8")
+    assert tree_drop_ir.contains("icmp ne i64 %nw, 0")
+    assert tree_drop_ir.contains("call void @__blood_drop_${tags[4]}(ptr nonnull %p)")
+    assert tree_drop_ir.contains("call void @__blood_drop_${tags[4]}(ptr nonnull %nf_1)")
+    assert list_drop_ir.contains("getelementptr inbounds i8, ptr %p, i64 8")
+    assert list_drop_ir.contains("icmp ne i64 %nw, 0")
+    assert list_drop_ir.contains("call void @__blood_drop_${tags[6]}(ptr nonnull %nf_1)")
+    assert opt_pair_drop_ir.contains("icmp ne i64 %nw, 0")
+    assert opt_pair_drop_ir.contains("call void @__blood_drop_${tags[1]}(ptr nonnull %p)")
+    assert box_tree_drop_ir.contains("i64 ${std.rt.BOX_FREE_16_CAP}")
+    assert box_list_drop_ir.contains("i64 ${std.rt.BOX_FREE_16_CAP}")
+
+    // Verify Tree.Leaf / Tree.Node construct, tag match, and field projection IR compiles under clang -O3.
+    let m2 = niche_tree_module()
+    m2.types.push(BirTypeNode.Scalar { scalar: BirScalar.U8 }) // 13: u8 tag
+    m2.refs.push(tcallee(0xD300)) // 9: fn make_and_proj
+    let f = BirFunction {
+        def: 9u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [
+            BirParam { name: "l", slot: 0u32, ty: 9u32, convention: ParamConvention.Move },
+            BirParam { name: "r", slot: 1u32, ty: 9u32, convention: ParamConvention.Move },
+        ],
+        return_type: 9u32,
+        slots: [
+            BirSlot { id: 0u32, name: "l", ty: 9u32, kind: BirSlotKind.ParamValue },
+            BirSlot { id: 1u32, name: "r", ty: 9u32, kind: BirSlotKind.ParamValue },
+        ],
+        reg_types: [9u32, 9u32, 7u32, 7u32, 13u32, 9u32, 9u32],
+        blocks: [
+            BirBlock {
+                id: 0u32, label: "",
+                insts: [
+                    ir_probe_copy_load(0u32, BirPlace { root: 0u32, projections: [] }),
+                    ir_probe_copy_load(1u32, BirPlace { root: 1u32, projections: [] }),
+                    ir_probe_inst(BirOp.MakeEnum { dst: 2u32, enum_hash: 3u32, variant_idx: 0u32, fields: [] }),
+                    ir_probe_inst(BirOp.MakeEnum { dst: 3u32, enum_hash: 3u32, variant_idx: 1u32, fields: [0u32, 1u32] }),
+                    ir_probe_inst(BirOp.ExtractEnumTag { dst: 4u32, enum_hash: 3u32, src: 3u32 }),
+                ],
+                term: BirTerminator.Switch {
+                    discr: 4u32,
+                    discr_ty: BirScalar.U8,
+                    cases: [BirSwitchCase { case: 1u64, block: 1u32 }],
+                    default_bb: 2u32,
+                },
+                loop_origin: Option.None,
+            },
+            BirBlock {
+                id: 1u32, label: "",
+                insts: [
+                    ir_probe_inst(BirOp.ExtractEnumField { dst: 5u32, enum_hash: 3u32, variant_idx: 1u32, field_idx: 1u64, src: 3u32 }),
+                ],
+                term: BirTerminator.Return { value: 5u32, origin: Option.None },
+                loop_origin: Option.None,
+            },
+            BirBlock {
+                id: 2u32, label: "",
+                insts: [
+                    ir_probe_inst(BirOp.ExtractEnumField { dst: 6u32, enum_hash: 3u32, variant_idx: 1u32, field_idx: 0u64, src: 3u32 }),
+                ],
+                term: BirTerminator.Return { value: 6u32, origin: Option.None },
+                loop_origin: Option.None,
+            },
+        ],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        counted: niche_test_counted(7u64, 2u64, [5u64, 1u64, 1u64]),
+    }
+    let old2_0 = m2.functions[0].clone()
+    let old2_1 = m2.functions[1].clone()
+    m2.functions = [BirFunctionEntry { def: 9u32, function: f }, old2_0, old2_1]
+    let w = BirWire {
+        target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program,
+        arena_capacity_bytes: 65536, unchecked_bounds: false, module: m2, library: Option<AbiPlan>.None,
+    }
+    let ir = emit_fn_unit(fixture_with_runtime(fixture_unit_input(w, 9, StepCount.Off, false)?, w.module, ["std.rt.buf_free_sized", "std.rt.box_alloc_cell"])?)?
+    assert ir.contains("store { i64, i64 } { i64 0, i64 0 }")
+    assert ir.contains("icmp eq i64 %rrt_")
+
+    // Also verify List.Nil / List.Cons (niche at offset 8) construct, tag match, and field projection.
+    let m3 = niche_tree_module()
+    m3.types.push(BirTypeNode.Scalar { scalar: BirScalar.U8 }) // 13: u8 tag
+    m3.refs.push(tcallee(0xD301)) // 9: fn list_head_or_zero
+    let fl = BirFunction {
+        def: 9u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [
+            BirParam { name: "h", slot: 0u32, ty: 2u32, convention: ParamConvention.Move },
+            BirParam { name: "t", slot: 1u32, ty: 12u32, convention: ParamConvention.Move },
+        ],
+        return_type: 2u32,
+        slots: [
+            BirSlot { id: 0u32, name: "h", ty: 2u32, kind: BirSlotKind.ParamValue },
+            BirSlot { id: 1u32, name: "t", ty: 12u32, kind: BirSlotKind.ParamValue },
+        ],
+        reg_types: [2u32, 12u32, 10u32, 10u32, 13u32, 2u32, 2u32],
+        blocks: [
+            BirBlock {
+                id: 0u32, label: "",
+                insts: [
+                    ir_probe_copy_load(0u32, BirPlace { root: 0u32, projections: [] }),
+                    ir_probe_copy_load(1u32, BirPlace { root: 1u32, projections: [] }),
+                    ir_probe_inst(BirOp.MakeEnum { dst: 2u32, enum_hash: 5u32, variant_idx: 0u32, fields: [] }),
+                    ir_probe_inst(BirOp.MakeEnum { dst: 3u32, enum_hash: 5u32, variant_idx: 1u32, fields: [0u32, 1u32] }),
+                    ir_probe_inst(BirOp.ExtractEnumTag { dst: 4u32, enum_hash: 5u32, src: 3u32 }),
+                ],
+                term: BirTerminator.Switch {
+                    discr: 4u32,
+                    discr_ty: BirScalar.U8,
+                    cases: [BirSwitchCase { case: 1u64, block: 1u32 }],
+                    default_bb: 2u32,
+                },
+                loop_origin: Option.None,
+            },
+            BirBlock {
+                id: 1u32, label: "",
+                insts: [
+                    ir_probe_inst(BirOp.ExtractEnumField { dst: 5u32, enum_hash: 5u32, variant_idx: 1u32, field_idx: 0u64, src: 3u32 }),
+                ],
+                term: BirTerminator.Return { value: 5u32, origin: Option.None },
+                loop_origin: Option.None,
+            },
+            BirBlock {
+                id: 2u32, label: "",
+                insts: [
+                    ir_probe_const(6u32, BirLiteral.Scalar { scalar: BirScalar.I64, bits: 0u64 }),
+                ],
+                term: BirTerminator.Return { value: 6u32, origin: Option.None },
+                loop_origin: Option.None,
+            },
+        ],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        counted: niche_test_counted(7u64, 2u64, [5u64, 1u64, 1u64]),
+    }
+    let old3_0 = m3.functions[0].clone()
+    let old3_1 = m3.functions[1].clone()
+    m3.functions = [BirFunctionEntry { def: 9u32, function: fl }, old3_0, old3_1]
+    let w3 = BirWire {
+        target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program,
+        arena_capacity_bytes: 65536, unchecked_bounds: false, module: m3, library: Option<AbiPlan>.None,
+    }
+    let ir_list = emit_fn_unit(fixture_with_runtime(fixture_unit_input(w3, 9, StepCount.Off, false)?, w3.module, ["std.rt.buf_free_sized", "std.rt.box_alloc_cell"])?)?
+    assert ir_list.contains("store { i64, i64 } { i64 0, i64 0 }")
+    assert ir_list.contains("getelementptr inbounds i8, ptr %areg_3, i64 8")
+    assert ir_list.contains("icmp eq i64 %rrt_")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        let verify_cc = if cc != "" { cc } else if ir_judge_major("clang") >= 18 { "clang" } else { "" }
+        assert verify_cc != ""
+        bf_clang_o3(verify_cc, "niche_tree_multi_field", "x86_64-unknown-linux-gnu", ir)?
+        bf_clang_o3(verify_cc, "niche_list_multi_field", "x86_64-unknown-linux-gnu", ir_list)?
+    }
+}

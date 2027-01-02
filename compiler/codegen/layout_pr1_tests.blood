@@ -483,10 +483,13 @@ test "wrapper_niche_walk skips seen allocation for leaves and rejects while catc
     let m: BirModule = empty_module()
     m.types.push(BirTypeNode.Str)                               // 0: 24 B, niche at offset 16
     m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U64 })  // 1: 8 B
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U8 })   // 2: 1 B
+    m.types.push(BirTypeNode.Bool)                              // 3: 1 B
     let leaf_str = lp1_struct(mut m, [lp1_f("s", 0u32, 0u32)], BirRepr.Default, 0u32)
     let leaf_u64 = lp1_struct(mut m, [lp1_f("x", 1u32, 0u32)], BirRepr.Default, 0u32)
     let empty = lp1_struct(mut m, Vec.new(), BirRepr.Default, 0u32)
     let pair = lp1_struct(mut m, [lp1_f("a", 0u32, 0u32), lp1_f("b", 1u32, 0u32)], BirRepr.Default, 0u32)
+    let small_pair = lp1_struct(mut m, [lp1_f("a", 2u32, 0u32), lp1_f("b", 3u32, 0u32)], BirRepr.Default, 0u32)
     let repr_c = lp1_struct(mut m, [lp1_f("s", 0u32, 0u32)], BirRepr.C { nopad: false }, 0u32)
     let aligned = lp1_struct(mut m, [lp1_f("s", 0u32, 0u32)], BirRepr.Default, 16u32)
     let field_aligned = lp1_struct(mut m, [lp1_f("s", 0u32, 16u32)], BirRepr.Default, 0u32)
@@ -527,8 +530,10 @@ test "wrapper_niche_walk skips seen allocation for leaves and rejects while catc
     let spill = SpillU32Set {}
     let .Some(leaf_niche) = wrapper_niche_walk(m, mut memo, lp1_def(m, leaf_str), mut seen, mut spill) else { assert false; return }
     assert leaf_niche.offset == 16u64 && seen.len() == 0u64
+    let .Some(pair_niche) = wrapper_niche_walk(m, mut memo, lp1_def(m, pair), mut seen, mut spill) else { assert false; return }
+    assert pair_niche.offset == 16u64 && seen.len() == 0u64
     let no_push_defs: Vec<u32> = [
-        lp1_def(m, leaf_u64), lp1_def(m, empty), lp1_def(m, pair), lp1_def(m, repr_c),
+        lp1_def(m, leaf_u64), lp1_def(m, empty), lp1_def(m, small_pair), lp1_def(m, repr_c),
         lp1_def(m, aligned), lp1_def(m, field_aligned), imut_def, 999u32,
     ]
     for d in no_push_defs {
@@ -546,6 +551,110 @@ test "wrapper_niche_walk skips seen allocation for leaves and rejects while catc
     let spill_cyc = SpillU32Set {}
     assert wrapper_niche_walk(m, mut memo, cyc_base_def, mut seen_cyc, mut spill_cyc) is Option.None
     assert seen_cyc.len() == 20u64 && spill_cyc.ready
+}
+
+test "multi-field struct and enum variant Box niches pack to 16B and preserve non-ptr invariants" {
+    let m: BirModule = empty_module()
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U64 })  // 0: u64
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.I64 })  // 1: i64
+    m.types.push(BirTypeNode.Scalar { scalar: BirScalar.U8 })   // 2: u8
+    m.types.push(BirTypeNode.Bool)                              // 3: bool
+    m.types.push(BirTypeNode.Buf { elem: 0u32 })                // 4: buf<u64>
+    m.types.push(BirTypeNode.View { elem: 0u32 })               // 5: view u64
+
+    let box_u64_def = m.refs.len().to_u32()
+    m.refs.push(lp1_ref(box_u64_def.to_u64() + 1u64))
+    m.structs.push(BirStructDef {
+        def: box_u64_def,
+        fields: [BirField { name: "slot", ty: 4u32, private: true }],
+        field_ranges: [Option.Some(STD_BOX_FIELD_RANGE)],
+    })
+    m.struct_order.push(box_u64_def)
+    m.types.push(BirTypeNode.Struct { def: box_u64_def })
+    let box_u64_ty = (m.types.len() - 1u64).to_u32()
+
+    // Pair { p: Box<u64>, meta: u64 } and PairRev { meta: u64, p: Box<u64> }
+    let pair = lp1_struct(mut m, [lp1_f("p", box_u64_ty, 0u32), lp1_f("meta", 0u32, 0u32)], BirRepr.Default, 0u32)
+    let pair_rev = lp1_struct(mut m, [lp1_f("meta", 0u32, 0u32), lp1_f("p", box_u64_ty, 0u32)], BirRepr.Default, 0u32)
+    let ref_pair = lp1_struct(mut m, [lp1_f("r", 5u32, 0u32), lp1_f("meta", 0u32, 0u32)], BirRepr.Default, 0u32)
+    let small_pair = lp1_struct(mut m, [lp1_f("a", 2u32, 0u32), lp1_f("b", 3u32, 0u32)], BirRepr.Default, 0u32)
+    let opt_pair = lp1_enum(mut m, [lp1_v("None", []), lp1_v("Some", [lp1_f("v", pair, 0u32)])], BirRepr.Default, 0u32)
+    let opt_pair_rev = lp1_enum(mut m, [lp1_v("None", []), lp1_v("Some", [lp1_f("v", pair_rev, 0u32)])], BirRepr.Default, 0u32)
+    let opt_ref_pair = lp1_enum(mut m, [lp1_v("None", []), lp1_v("Some", [lp1_f("v", ref_pair, 0u32)])], BirRepr.Default, 0u32)
+    let opt_small_pair = lp1_enum(mut m, [lp1_v("None", []), lp1_v("Some", [lp1_f("v", small_pair, 0u32)])], BirRepr.Default, 0u32)
+    let opt_opt_pair = lp1_enum(mut m, [lp1_v("None", []), lp1_v("Some", [lp1_f("v", opt_pair, 0u32)])], BirRepr.Default, 0u32)
+
+    // enum Tree { Leaf, Node { left: Box<Tree>, right: Box<Tree> } }
+    let tree_def = m.refs.len().to_u32()
+    m.refs.push(lp1_ref(tree_def.to_u64() + 1u64))
+    let tree_ty = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Enum { def: tree_def })
+    let buf_tree_ty = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Buf { elem: tree_ty })
+    let box_tree_def = m.refs.len().to_u32()
+    m.refs.push(lp1_ref(box_tree_def.to_u64() + 1u64))
+    m.structs.push(BirStructDef {
+        def: box_tree_def,
+        fields: [BirField { name: "slot", ty: buf_tree_ty, private: true }],
+        field_ranges: [Option.Some(STD_BOX_FIELD_RANGE)],
+    })
+    m.struct_order.push(box_tree_def)
+    let box_tree_ty = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Struct { def: box_tree_def })
+    m.enums.push(BirEnumDef {
+        def: tree_def,
+        variants: [lp1_v("Leaf", []), lp1_v("Node", [lp1_f("left", box_tree_ty, 0u32), lp1_f("right", box_tree_ty, 0u32)])],
+        group: [], repr: BirRepr.Default, align: 0u32,
+    })
+    m.enum_order.push(tree_def)
+    let opt_tree = lp1_enum(mut m, [lp1_v("None", []), lp1_v("Some", [lp1_f("v", tree_ty, 0u32)])], BirRepr.Default, 0u32)
+
+    // enum List { Nil, Cons { head: i64, tail: Box<List> } }
+    let list_def = m.refs.len().to_u32()
+    m.refs.push(lp1_ref(list_def.to_u64() + 1u64))
+    let list_ty = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Enum { def: list_def })
+    let buf_list_ty = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Buf { elem: list_ty })
+    let box_list_def = m.refs.len().to_u32()
+    m.refs.push(lp1_ref(box_list_def.to_u64() + 1u64))
+    m.structs.push(BirStructDef {
+        def: box_list_def,
+        fields: [BirField { name: "slot", ty: buf_list_ty, private: true }],
+        field_ranges: [Option.Some(STD_BOX_FIELD_RANGE)],
+    })
+    m.struct_order.push(box_list_def)
+    let box_list_ty = m.types.len().to_u32()
+    m.types.push(BirTypeNode.Struct { def: box_list_def })
+    m.enums.push(BirEnumDef {
+        def: list_def,
+        variants: [lp1_v("Nil", []), lp1_v("Cons", [lp1_f("head", 1u32, 0u32), lp1_f("tail", box_list_ty, 0u32)])],
+        group: [], repr: BirRepr.Default, align: 0u32,
+    })
+    m.enum_order.push(list_def)
+
+    let memo = abi_memo(m)
+    let op = enum_layout(m, mut memo, lp1_def(m, opt_pair)) ?? fail std.Malformed { at: 0 }
+    assert op.total.size == 16u64 && niche_in_payload(op) && niche_offset(op) == 0u64 && !is_ptr_niche(op)
+    let opr = enum_layout(m, mut memo, lp1_def(m, opt_pair_rev)) ?? fail std.Malformed { at: 1 }
+    assert opr.total.size == 16u64 && niche_in_payload(opr) && niche_offset(opr) == 0u64 && !is_ptr_niche(opr)
+    let oop = enum_layout(m, mut memo, lp1_def(m, opt_opt_pair)) ?? fail std.Malformed { at: 2 }
+    assert oop.total.size == 16u64 && niche_in_payload(oop) && niche_offset(oop) == 0u64 && !is_ptr_niche(oop)
+    assert encoded_unit(op, 0u32) == Option.Some(0u64) && encoded_unit(oop, 0u32) == Option.Some(1u64)
+    let orp = enum_layout(m, mut memo, lp1_def(m, opt_ref_pair)) ?? fail std.Malformed { at: 3 }
+    assert orp.total.size == 16u64 && niche_in_payload(orp) && niche_offset(orp) == 0u64 && !is_ptr_niche(orp)
+    let osp = enum_layout(m, mut memo, lp1_def(m, opt_small_pair)) ?? fail std.Malformed { at: 4 }
+    assert osp.encoding is EnumEncoding.Tagged && osp.total.size == 3u64
+
+    let tl = enum_layout(m, mut memo, tree_def) ?? fail std.Malformed { at: 5 }
+    assert tl.total.size == 16u64 && niche_in_payload(tl) && niche_offset(tl) == 0u64 && !is_ptr_niche(tl)
+    let otl = enum_layout(m, mut memo, lp1_def(m, opt_tree)) ?? fail std.Malformed { at: 6 }
+    assert otl.total.size == 16u64 && niche_in_payload(otl) && niche_offset(otl) == 0u64 && !is_ptr_niche(otl)
+    assert encoded_unit(tl, 0u32) == Option.Some(0u64) && encoded_unit(otl, 0u32) == Option.Some(1u64)
+
+    let ll = enum_layout(m, mut memo, list_def) ?? fail std.Malformed { at: 7 }
+    assert ll.total.size == 16u64 && niche_in_payload(ll) && niche_offset(ll) == 8u64 && !is_ptr_niche(ll)
+    assert encoded_unit(ll, 0u32) == Option.Some(0u64)
 }
 
 priv fn lp1_check_field_order(order: Vec<u64>, wants: Vec<u64>, layouts: Vec<TypeLayout>, niches: Vec<bool>) {

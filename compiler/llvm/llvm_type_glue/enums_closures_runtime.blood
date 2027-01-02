@@ -371,7 +371,7 @@ priv fn write_niche_glue_op(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, 
         NicheOp.Glue { op: gop } => (glue_op_name(gop), "glue", "%p", "ptr nonnull %p")
         NicheOp.Rehome => ("rehome", "rehome", "%s", "ptr nonnull %d, ptr nonnull %s")
     }
-    let pay = niche_payload_ty(m, memo.abi, def, layout) ?? fail BodyGap { reason: "a niche enum's $role needs its payload type" }
+    let pay_opt = niche_payload_ty(m, memo.abi, def, layout)
     let ity = llvm_scalar(layout.tag)
     let dv = niche.dataful_variant.to_u64()
     let arms: str = ""
@@ -387,11 +387,40 @@ priv fn write_niche_glue_op(mut out: GlueOut, m: BirModule, mut memo: EmitMemo, 
             blocks.push("v_$vi:\n  call void @__blood_${op}_${ftag}($call_args)\n  br label %done\n")
         }
     }
-    let live: str = if niche_ty_needs(m, mut memo.abi, pay, kind) {
-        let ptag = memo_glue_tag(m, memo, require_glue_in(ids, mut index, pay)?, pay)?
-        uses.push("@__blood_${op}_${ptag}")
-        "  call void @__blood_${op}_${ptag}($call_args)\n"
-    } else { "" }
+    let live: str = match pay_opt {
+        Option.Some(pay) => if niche_ty_needs(m, mut memo.abi, pay, kind) {
+            let ptag = memo_glue_tag(m, memo, require_glue_in(ids, mut index, pay)?, pay)?
+            uses.push("@__blood_${op}_${ptag}")
+            "  call void @__blood_${op}_${ptag}($call_args)\n"
+        } else { "" }
+        Option.None => {
+            let dv_fs = e.variants[dv].fields
+            let out_live = ""
+            for i in 0..dv_fs.len() {
+                if !niche_ty_needs(m, mut memo.abi, dv_fs[i].ty, kind) { continue }
+                let foff = variant_field_byte_offset(m, mut memo.abi, def, dv.to_u32(), i) ?? fail BodyGap { reason: "a niche enum's $role field lacks a layout offset" }
+                let ftag = memo_glue_tag(m, memo, require_glue_in(ids, mut index, dv_fs[i].ty)?, dv_fs[i].ty)?
+                uses.push("@__blood_${op}_${ftag}")
+                match kind {
+                    NicheOp.Glue { .. } => {
+                        if foff == 0u64 {
+                            out_live.push("  call void @__blood_${op}_${ftag}(ptr nonnull %p)\n")
+                        } else {
+                            out_live.push("  %nf_$i = getelementptr inbounds i8, ptr %p, i64 $foff\n  call void @__blood_${op}_${ftag}(ptr nonnull %nf_$i)\n")
+                        }
+                    }
+                    NicheOp.Rehome => {
+                        if foff == 0u64 {
+                            out_live.push("  call void @__blood_rehome_${ftag}(ptr nonnull %d, ptr nonnull %s)\n")
+                        } else {
+                            out_live.push("  %ndf_$i = getelementptr inbounds i8, ptr %d, i64 $foff\n  %nsf_$i = getelementptr inbounds i8, ptr %s, i64 $foff\n  call void @__blood_rehome_${ftag}(ptr nonnull %ndf_$i, ptr nonnull %nsf_$i)\n")
+                        }
+                    }
+                }
+            }
+            out_live
+        }
+    }
     let (miss, other): (str, str) = if arms.len() == 0 { ("done", "") } else { ("other", "other:\n  %k = sub $ity %nw, ${niche.first}\n  switch $ity %k, label %done [\n$arms  ]\n$blocks") }
     let is_live = niche_live_ir(ity, niche, niche_run_tops(m, mut memo.abi, e, layout))
     glue_fn(mut out, mut memo, head, uses, "entry:\n  %np = getelementptr inbounds i8, ptr $src, i64 ${niche.offset}\n  %nw = load $ity, ptr %np, align ${layout.tag_size}\n${is_live}  br i1 %live, label %pay, label %$miss\npay:\n${live}  br label %done\n${other}done:\n  ret void\n}\n\n")

@@ -1923,7 +1923,20 @@ pub fn is_ptr_niche(layout: EnumLayout) -> bool {
     layout.encoding is EnumEncoding.Niche { niche } && niche.is_ptr
 }
 
-/// The niche encoding of an enum, when there is one: one dataful variant holding a single field
+/// Whether a payload-wide niche satisfies the invariant required by `push_niche_unit` and the
+/// other payload-wide niche emitters: whole 8-byte word size, aligned in-bounds 8-byte niche
+/// word, and never `is_ptr` (which routes to bare `ptr` `NullablePtr`).
+priv fn payload_niche_ok(niche: Niche, payload: TypeLayout) -> bool {
+    let whole: TypeLayout = scalar_layout(niche.scalar)
+    !niche.is_ptr
+        && whole.size == 8u64
+        && payload.size > 0u64
+        && payload.size % 8u64 == 0u64
+        && niche.offset % 8u64 == 0u64
+        && niche.offset + whole.size <= payload.size
+}
+
+/// The niche encoding of an enum, when there is one: one dataful variant holding a field
 /// whose niche covers the payload (with enough spare values for every unit variant), or, for
 /// several dataful variants, a shared word niche ([[compiler.shared_niche_layout]]).
 pub fn niche_layout(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<EnumLayout> {
@@ -1960,11 +1973,7 @@ pub fn niche_layout(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<EnumLay
                             Option<EnumLayout>.None
                         } else {
                             let v: BirVariantDef = e.variants[dataful.to_u64()]
-                            if v.fields.len() != 1 {
-                                Option<EnumLayout>.None
-                            } else {
-                                niche_enum(m, mut memo, e, dataful, v.fields[0], v)
-                            }
+                            niche_enum_variant(m, mut memo, e, dataful, v)
                         }
                     }
                 }
@@ -2051,6 +2060,41 @@ priv fn pick_niche_first(niche: Niche, unit_count: u64) -> u64 {
 /// exactly as big as
 /// its payload, with the unit variants written into the niche word and the payload's other bytes
 /// zero.
+/// Niche encoding for single-field or multi-field default-repr dataful variant `v`.
+priv fn niche_enum_variant(
+    m: BirModule, mut memo: AbiMemo, e: BirEnumDef, dataful: u32, v: BirVariantDef,
+) -> Option<EnumLayout> {
+    if v.fields.len() == 1 {
+        return niche_enum(m, mut memo, e, dataful, v.fields[0], v)
+    }
+    if !(e.repr is BirRepr.Default) || v.fields.len() == 0 { return Option<EnumLayout>.None }
+    let plan = variant_plan(m, mut memo, e.def, dataful) ?? return Option<EnumLayout>.None
+    let payload = plan.total
+    let unit_count: u64 = e.variants.len() - 1
+    for i in 0..v.fields.len() {
+        if v.fields[i].align != 0 { continue }
+        let .Some(raw_niche) = type_niche(m, mut memo, v.fields[i].ty, range_at(v.field_ranges, i)) else { continue }
+        if raw_niche.count < unit_count { continue }
+        let .Some(off) = checked_add(plan.offsets[i], raw_niche.offset) else { continue }
+        let niche = Niche {
+            scalar: raw_niche.scalar, first: raw_niche.first, count: raw_niche.count,
+            offset: off, is_ptr: false,
+        }
+        if !payload_niche_ok(niche, payload) { continue }
+        let whole: TypeLayout = scalar_layout(niche.scalar)
+        let first = pick_niche_first(niche, unit_count)
+        let encoding = EnumEncoding.Niche { niche: NicheEncoding {
+            dataful_variant: dataful, scalar: niche.scalar, first,
+            unit_count: unit_count.to_u32(), offset: niche.offset, is_ptr: false,
+        } }
+        return Option<EnumLayout>.Some(EnumLayout {
+            tag: niche.scalar, tag_size: whole.size, payload_offset: 0,
+            payload_size: payload.size, payload_align: payload.align, total: payload, encoding,
+        })
+    }
+    Option<EnumLayout>.None
+}
+
 priv fn niche_enum(
     m: BirModule, mut memo: AbiMemo, e: BirEnumDef, dataful: u32, field: BirField, v: BirVariantDef,
 ) -> Option<EnumLayout> {
@@ -2066,7 +2110,7 @@ priv fn niche_enum(
     } }
     if niche.offset == 0 && payload.size == whole.size && payload.align == whole.align {
         Option<EnumLayout>.Some(EnumLayout { tag: niche.scalar, tag_size: whole.size, payload_offset: 0, payload_size: whole.size, payload_align: whole.align, total: whole, encoding })
-    } else if niche.offset > 0 && e.repr is BirRepr.Default && field.align == 0 && niche.offset + whole.size <= payload.size {
+    } else if e.repr is BirRepr.Default && field.align == 0 && payload_niche_ok(niche, payload) {
         Option<EnumLayout>.Some(EnumLayout { tag: niche.scalar, tag_size: whole.size, payload_offset: 0, payload_size: payload.size, payload_align: payload.align, total: payload, encoding })
     } else { Option<EnumLayout>.None }
 }
@@ -2092,22 +2136,40 @@ pub fn niche_tops(n: Niche) -> bool {
 }
 
 /// Whether niche enum `e`'s run reaches its scalar's top ([[compiler.niche_tops]]): the same
-/// `type_niche` question `niche_enum` asked of the dataful variant's one field.
+/// `type_niche` question `niche_enum` asked of the dataful variant's niche field.
 /// `false` is always safe: a reader then tests exactly the `unit_count` values from `first`.
 pub fn niche_run_tops(m: BirModule, mut memo: AbiMemo, e: BirEnumDef, layout: EnumLayout) -> bool {
     let EnumEncoding.Niche { niche } = layout.encoding else { return false }
     let d = niche.dataful_variant.to_u64()
     if d >= e.variants.len() || e.variants[d].fields.len() == 0 || is_cell(e, m, niche.dataful_variant) { return false }
     let v = e.variants[d]
-    match type_niche(m, mut memo, v.fields[0].ty, range_at(v.field_ranges, 0)) {
-        .Some(n) => n.offset == niche.offset && n.scalar == niche.scalar && niche_tops(n)
+    if v.fields.len() == 1 {
+        return match type_niche(m, mut memo, v.fields[0].ty, range_at(v.field_ranges, 0)) {
+            .Some(n) => n.offset == niche.offset && n.scalar == niche.scalar && niche_tops(n)
+                && (n.first == niche.first
+                    || (niche.unit_count > 0u32 && niche.first >= n.first
+                        && mask_scalar(
+                            niche.first.wrapping_add(niche.unit_count.to_u64()), niche.scalar,
+                        ) == 0u64))
+            .None => false
+        }
+    }
+    let .Some(plan) = variant_plan(m, mut memo, e.def, niche.dataful_variant) else { return false }
+    for i in 0..v.fields.len() {
+        if v.fields[i].align != 0 { continue }
+        if type_niche(m, mut memo, v.fields[i].ty, range_at(v.field_ranges, i)) is .Some(n)
+            && checked_add(plan.offsets[i], n.offset) is .Some(off)
+            && off == niche.offset && n.scalar == niche.scalar && niche_tops(n)
             && (n.first == niche.first
                 || (niche.unit_count > 0u32 && niche.first >= n.first
                     && mask_scalar(
                         niche.first.wrapping_add(niche.unit_count.to_u64()), niche.scalar,
                     ) == 0u64))
-        .None => false
+        {
+            return true
+        }
     }
+    false
 }
 
 /// A niche enum's stored value for unit variant `vidx`: the value it occupies in the payload's
@@ -2374,23 +2436,56 @@ pub fn wrapper_niche(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<Niche>
 priv fn wrapper_niche_walk(m: BirModule, mut memo: AbiMemo, def: u32, mut seen: Vec<u32>, mut spill: SpillU32Set) -> Option<Niche> {
     let at = memo_struct_row(memo, def) ?? return Option<Niche>.None
     let s = m.structs[at.to_u64()]
-    if s.interior_mut || !(s.repr is BirRepr.Default) || s.align != 0 || s.fields.len() != 1 || s.fields[0].align != 0 { return Option<Niche>.None }
-    if is_std_box_struct(s.fields, s.field_ranges, m.types) {
-        if memo.ptr != PtrWidth.B64 { return Option<Niche>.None }
-        return Option<Niche>.Some(Niche { scalar: BirScalar.U64, first: 0u64, count: 16u64, offset: 0u64 })
-    }
-    // A nested record keeps walking under the same `seen` guard (only touched when recursing, so
-    // rejected structs and leaf wrappers never allocate `seen`); every other field asks `type_niche`
-    // with the record's own range for it, as a variant's field does.
-    match m.types[s.fields[0].ty.to_u64()] {
-        BirTypeNode.Struct { def: inner } => {
-            if spill_u32_has(seen, mut spill, def) { return Option<Niche>.None }
-            spill_u32_push(mut seen, mut spill, def)
-            if memo.wrapper_niches.get_cloned(inner) is Option.Some(cached) { return cached }
-            wrapper_niche_walk(m, mut memo, inner, mut seen, mut spill)
+    if s.interior_mut || !(s.repr is BirRepr.Default) || s.align != 0 || s.fields.len() == 0 { return Option<Niche>.None }
+    if s.fields.len() == 1 {
+        if s.fields[0].align != 0 { return Option<Niche>.None }
+        if is_std_box_struct(s.fields, s.field_ranges, m.types) {
+            if memo.ptr != PtrWidth.B64 { return Option<Niche>.None }
+            return Option<Niche>.Some(Niche { scalar: BirScalar.U64, first: 0u64, count: 16u64, offset: 0u64 })
         }
-        _ => type_niche(m, mut memo, s.fields[0].ty, range_at(s.field_ranges, 0))
+        // A nested record keeps walking under the same `seen` guard (only touched when recursing, so
+        // rejected structs and leaf wrappers never allocate `seen`); every other field asks `type_niche`
+        // with the record's own range for it, as a variant's field does.
+        return match m.types[s.fields[0].ty.to_u64()] {
+            BirTypeNode.Struct { def: inner } => {
+                if spill_u32_has(seen, mut spill, def) { return Option<Niche>.None }
+                spill_u32_push(mut seen, mut spill, def)
+                if memo.wrapper_niches.get_cloned(inner) is Option.Some(cached) { return cached }
+                wrapper_niche_walk(m, mut memo, inner, mut seen, mut spill)
+            }
+            _ => type_niche(m, mut memo, s.fields[0].ty, range_at(s.field_ranges, 0))
+        }
     }
+    let plan = struct_plan(m, mut memo, def) ?? return Option<Niche>.None
+    let pushed = false
+    for i in 0..s.fields.len() {
+        if s.fields[i].align != 0 { continue }
+        let fty = s.fields[i].ty
+        let raw_opt: Option<Niche> = match m.types[fty.to_u64()] {
+            BirTypeNode.Struct { def: inner } => {
+                if !pushed {
+                    if spill_u32_has(seen, mut spill, def) { return Option<Niche>.None }
+                    spill_u32_push(mut seen, mut spill, def)
+                    pushed = true
+                }
+                match memo.wrapper_niches.get_cloned(inner) {
+                    Option.Some(cached) => cached
+                    Option.None => wrapper_niche_walk(m, mut memo, inner, mut seen, mut spill)
+                }
+            }
+            _ => type_niche(m, mut memo, fty, range_at(s.field_ranges, i))
+        }
+        let .Some(raw) = raw_opt else { continue }
+        let .Some(off) = checked_add(plan.offsets[i], raw.offset) else { continue }
+        let cand = Niche {
+            scalar: raw.scalar, first: raw.first, count: raw.count,
+            offset: off, is_ptr: false,
+        }
+        if payload_niche_ok(cand, plan.total) {
+            return Option<Niche>.Some(cand)
+        }
+    }
+    Option<Niche>.None
 }
 
 pub fn enum_niche(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<Niche> {
@@ -2423,6 +2518,22 @@ pub fn enum_niche(m: BirModule, mut memo: AbiMemo, def: u32) -> Option<Niche> {
     res
 }
 
+priv fn nested_niche_shrink(niche: NicheEncoding, nested: Niche) -> Option<Niche> {
+    if niche.first == nested.first {
+        niche_skip(nested, niche.unit_count)
+    } else {
+        let want = niche.unit_count.to_u64()
+        if want > 0u64 && nested.count > want
+            && checked_add(nested.first, nested.count - want) is .Some(hi)
+            && hi == niche.first
+        {
+            Option<Niche>.Some(Niche { count: nested.count - want, ..nested })
+        } else {
+            Option<Niche>.None
+        }
+    }
+}
+
 pub fn nested_niche(m: BirModule, mut memo: AbiMemo, def: u32, niche: NicheEncoding) -> Option<Niche> {
     match memo_enum_row(memo, def) {
         .None => Option<Niche>.None
@@ -2430,28 +2541,27 @@ pub fn nested_niche(m: BirModule, mut memo: AbiMemo, def: u32, niche: NicheEncod
             let e = m.enums[at.to_u64()]
             if is_cell(e, m, niche.dataful_variant) { return Option<Niche>.None }
             let v = e.variants[niche.dataful_variant.to_u64()]
-            match first_field(v) {
-                .None => Option<Niche>.None
-                .Some(field) => {
-                    let inner: Option<WrappingRange> = range_at(v.field_ranges, 0)
-                    match type_niche(m, mut memo, field.ty, inner) {
-                        .None => Option<Niche>.None
-                        .Some(nested) => if niche.first == nested.first {
-                            niche_skip(nested, niche.unit_count)
-                        } else {
-                            let want = niche.unit_count.to_u64()
-                            if want > 0u64 && nested.count > want
-                                && checked_add(nested.first, nested.count - want) is .Some(hi)
-                                && hi == niche.first
-                            {
-                                Option<Niche>.Some(Niche { count: nested.count - want, ..nested })
-                            } else {
-                                Option<Niche>.None
-                            }
-                        }
-                    }
+            if v.fields.len() == 1 {
+                let inner: Option<WrappingRange> = range_at(v.field_ranges, 0)
+                let nested = type_niche(m, mut memo, v.fields[0].ty, inner) ?? return Option<Niche>.None
+                return nested_niche_shrink(niche, nested)
+            }
+            if v.fields.len() == 0 { return Option<Niche>.None }
+            let plan = variant_plan(m, mut memo, def, niche.dataful_variant) ?? return Option<Niche>.None
+            for i in 0..v.fields.len() {
+                if v.fields[i].align != 0 { continue }
+                let .Some(raw) = type_niche(m, mut memo, v.fields[i].ty, range_at(v.field_ranges, i)) else { continue }
+                let .Some(off) = checked_add(plan.offsets[i], raw.offset) else { continue }
+                if off != niche.offset || raw.scalar != niche.scalar { continue }
+                let shifted = Niche {
+                    scalar: raw.scalar, first: raw.first, count: raw.count,
+                    offset: off, is_ptr: false,
+                }
+                if nested_niche_shrink(niche, shifted) is Option.Some(out) {
+                    return Option<Niche>.Some(out)
                 }
             }
+            Option<Niche>.None
         }
     }
 }

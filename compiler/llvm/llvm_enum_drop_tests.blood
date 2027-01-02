@@ -217,7 +217,7 @@ test "MakeEnum skips 72 B memset on LargeAggregate while keeping WordPair and ne
     let err_ty = w.module.types.len().to_u32(); w.module.types.push(BirTypeNode.Struct { def: err_def })
     let res_def = w.module.refs.len().to_u32(); w.module.refs.push(tlayout(0x8802))
     let res_ty = w.module.types.len().to_u32(); w.module.types.push(ty_enum(res_def))
-    w.module.structs.push(BirStructDef { def: err_def, fields: fields([("msg", str_ty), ("pad", arr_ty)]), field_ranges: [Option.None, Option.None] })
+    w.module.structs.push(BirStructDef { def: err_def, fields: fields([("msg", str_ty), ("pad", arr_ty)]), field_ranges: [Option.None, Option.None], repr: BirRepr.C { nopad: false } })
     w.module.struct_order.push(err_def)
     let res_enum = BirEnumDef { def: res_def, variants: [variant("Ok", fields([("v", f64_ty)]), no_ranges()), variant("Err", fields([("e", err_ty)]), no_ranges())], group: [] }
     w.module.enums.push(res_enum)

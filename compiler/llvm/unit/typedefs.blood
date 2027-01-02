@@ -110,8 +110,14 @@ priv fn used_visit_enum(m: BirModule, mut abi: AbiMemo, mut us: UsedTypeSet, def
     } else {
         if !has_head { spill_u32_push(mut us.seen_e, mut us.seen_e_spill, at) }
         spill_u32_push(mut us.seen_ev, mut us.seen_ev_spill, at)
-        if !is_cell_niche(m, abi, def, layout) && niche_uses_payload_cell(m, mut abi, def, layout) && niche_payload_ty(m, abi, def, layout) is .Some(pay) {
-            used_visit_type(m, mut abi, mut us, pay)
+        if !is_cell_niche(m, abi, def, layout) && niche_uses_payload_cell(m, mut abi, def, layout) {
+            if niche_payload_ty(m, abi, def, layout) is .Some(pay) {
+                used_visit_type(m, mut abi, mut us, pay)
+            } else if layout.encoding is EnumEncoding.Niche { niche } {
+                for f in m.enums[at.to_u64()].variants[niche.dataful_variant.to_u64()].fields {
+                    used_visit_type(m, mut abi, mut us, f.ty)
+                }
+            }
         }
     }
 }

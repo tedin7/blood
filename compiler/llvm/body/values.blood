@@ -419,10 +419,18 @@ pub fn push_make_enum(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, m
                     push_niche_unit(mut out, fe, layout, size, value, reg_cell(fe, dst))?
                     if fields.len() > 0 { init_value(mut out, mut fe, c, m, mut memo, fields[0], reg_cell(fe, dst), CopyMode.Move)? }
                 }
-                Option.None => if reg_is_dest_field(fe, fields[0], dst, 0) {
-                    finish_copy(mut out, mut fe, c, m, mut memo, fields[0], reg_cell(fe, fields[0]), CopyMode.Move)?
+                Option.None => if fields.len() == 1 {
+                    if reg_is_dest_field(fe, fields[0], dst, 0) {
+                        finish_copy(mut out, mut fe, c, m, mut memo, fields[0], reg_cell(fe, fields[0]), CopyMode.Move)?
+                    } else {
+                        init_value(mut out, mut fe, c, m, mut memo, fields[0], reg_cell(fe, dst), CopyMode.Move)?
+                    }
                 } else {
-                    init_value(mut out, mut fe, c, m, mut memo, fields[0], reg_cell(fe, dst), CopyMode.Move)?
+                    for i in 0..fields.len() {
+                        let off = variant_field_byte_offset(m, mut memo.abi, key, vi, i) ?? fail BodyGap { reason: "a payload-wide niche variant field lacks a layout offset" }
+                        let p = if off == 0u64 { reg_cell(fe, dst) } else { byte_gep(mut out, fe, ir_id("%nmf_", fresh_tmp(mut fe)), reg_cell(fe, dst), off) }
+                        init_value(mut out, mut fe, c, m, mut memo, fields[i], p, CopyMode.Move)?
+                    }
                 }
             }
         }
@@ -837,15 +845,24 @@ pub fn push_enum_field(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
         EnumAbiKind.NicheWords { .. } => {
             let row = body_enum_row(memo.abi, key)?
             let fs = m.enums[row].variants[vi.to_u64()].fields
-            if fs.len() != 1 || fi != 0 {
-                fail BodyGap { reason: "a payload-wide niche variant holds one field" }
+            if fi >= fs.len() {
+                fail BodyGap { reason: "a payload-wide niche variant field index is out of range" }
             }
+            let off: u64 = if fs.len() == 1 && fi == 0 {
+                0u64
+            } else {
+                variant_field_byte_offset(m, mut memo.abi, key, vi, fi) ?? fail BodyGap { reason: "a payload-wide niche variant field lacks a layout offset" }
+            }
+            let src_ptr = reg_cell(fe, src)
             if reg_is_inline_place(fe, dst) {
                 if owns_buf(m, out_ty, mut memo.abi) {
                     fail BodyGap { reason: "owning enum field in an inline-place register" }
                 }
-                let src_ptr = reg_cell(fe, src)
-                bind_inline_cell(mut fe, dst, move src_ptr)?
+                if off == 0u64 {
+                    bind_inline_cell(mut fe, dst, move src_ptr)?
+                } else {
+                    inst_ir4(mut out, fe, "  ~0 = getelementptr inbounds i8, ptr ~1, ~2 ~3", ir_id("%areg_", dst.to_u64()), src_ptr, ptr_idx_ty(fe.ptr_width), ir_id("", off))
+                }
                 if moving(fe, c, m, mut memo.abi, src)
                     && !owning_variant(m, mut memo.abi, m.enums[row], vi.to_u64())
                 {
@@ -853,12 +870,13 @@ pub fn push_enum_field(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
                 }
                 return
             }
-            let pay = fs[0].ty
-            push_load(mut out, fe, c, m, mut memo, dst, reg_cell(fe, src))?
+            let fp = if off == 0u64 { src_ptr.clone() } else { byte_gep(mut out, fe, ir_id("%nef_", fresh_tmp(mut fe)), src_ptr, off) }
+            push_load(mut out, fe, c, m, mut memo, dst, fp)?
             if owns_buf(m, out_ty, mut memo.abi) {
+                let tys: Vec<u32> = [f.ty for f in fs]
+                let var_info = if fs.len() == 1 { Option<(u32, u32, u64)>.None } else { Option.Some((key, vi, 0u64)) }
                 take_or_retain_field(
-                    mut out, mut fe, c, m, mut memo, dst, src, reg_cell(fe, src), [pay], 0,
-                    Option<(u32, u32, u64)>.None,
+                    mut out, mut fe, c, m, mut memo, dst, src, src_ptr, tys, fi, var_info,
                 )?
             } else if moving(fe, c, m, mut memo.abi, src)
                 && !owning_variant(m, mut memo.abi, m.enums[row], vi.to_u64())

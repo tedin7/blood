@@ -274,9 +274,10 @@ priv fn emit_guarded_niche_glue_if_eligible(mut out: str, mut fe: FnEmitter, m: 
     let cold_drop = mix.ok_plain && is_result_enum_in(memo, def)
     let mixed_arms: Option<GlueGuardArms> = Option<GlueGuardArms>.None
     if only_dv {
-        let Option.Some(pay) = niche_payload_ty(m, memo.abi, def, layout) else { return false }
+        let pay_opt = niche_payload_ty(m, memo.abi, def, layout)
         tops = niche_run_tops(m, mut memo.abi, e, layout)
-        if pay.to_u64() < m.types.len() && m.types[pay.to_u64()] is BirTypeNode.Str
+        if pay_opt is Option.Some(pay)
+            && pay.to_u64() < m.types.len() && m.types[pay.to_u64()] is BirTypeNode.Str
             && memo.abi.ptr is PtrWidth.B64 && niche.offset == 16 && niche.scalar is BirScalar.U64
             && niche.first >= 0x8000_0000_0000_0000u64 && tops
         {

@@ -728,9 +728,16 @@ priv fn glue_op_escape_walk(m: BirModule, mut abi: AbiMemo, ty: u32, op: GlueOp,
                 } else if niche_uses_payload_cell(m, mut abi, def, layout) {
                     let Option.Some(row) = memo_enum_row(abi, def) else { return PtrEscape.May }
                     let e = m.enums[row.to_u64()]
-                    let Option.Some(pay) = niche_payload_ty(m, abi, def, layout) else { return PtrEscape.May }
-                    if glue_op_escape_walk(m, mut abi, pay, op, mut seen, mut spill) is PtrEscape.May { return PtrEscape.May }
                     let dv = niche.dataful_variant.to_u64()
+                    if niche_payload_ty(m, abi, def, layout) is Option.Some(pay) {
+                        if glue_op_escape_walk(m, mut abi, pay, op, mut seen, mut spill) is PtrEscape.May { return PtrEscape.May }
+                    } else {
+                        for fi in 0..e.variants[dv].fields.len() {
+                            if glue_op_escape_walk(m, mut abi, e.variants[dv].fields[fi].ty, op, mut seen, mut spill) is PtrEscape.May {
+                                return PtrEscape.May
+                            }
+                        }
+                    }
                     for vi in 0..e.variants.len() {
                         if vi != dv && e.variants[vi].fields.len() == 1 {
                             if glue_op_escape_walk(m, mut abi, e.variants[vi].fields[0].ty, op, mut seen, mut spill) is PtrEscape.May {
