@@ -205,10 +205,138 @@ test "Box.new emits the dedicated allocation call and refuses ordinary buffer he
     let memo = emit_memo(w.module)
     let sym = rt_symbol_in(w.module, memo, "std.rt.box_alloc_cell")?
     assert ir.contains("%bx_raw64 = call fastcc i64 ${sym}(i64 0, i64 8, i64 8, i64 %bx_site)")
+    assert ir.contains("declare void @llvm.assume(i1 noundef)")
+    assert ir.contains("%bx_al_0 = and i64 %bx_raw64, 15\n  %bx_al_ok_0 = icmp eq i64 %bx_al_0, 0\n  call void @llvm.assume(i1 %bx_al_ok_0)")
+    assert ir.contains("%bx_ge_0 = icmp uge i64 %bx_raw64, 16\n  call void @llvm.assume(i1 %bx_ge_0)")
     provide { std.os.Libc } {
         let cc = ir_judge_cc()
         assert cc != ""
         bf_clang_o3(cc, "box_new_cell", target, ir)?
+    }
+}
+
+priv fn box_new_wire_for(
+    target: str, elem_node: BirTypeNode, extra_struct: Option<BirStructDef>,
+) -> BirWire {
+    let m = empty_module()
+    // 0: Unit, 1: u64, 2: elem, 3: buf<elem>, 4: Box<elem>
+    m.types = [
+        BirTypeNode.Unit,
+        ty_scalar(BirScalar.U64),
+        elem_node.clone(),
+        ty_buf(2),
+        BirTypeNode.Struct { def: 1 },
+    ]
+    m.refs = [tcallee(0xB401), tlayout(0xB402), tcallee(0xB403), tlayout(0xB404)]
+    m.structs = [BirStructDef {
+        def: 1, fields: [BirField { name: "slot", ty: 3, private: true }],
+        field_ranges: [Option.Some(STD_BOX_FIELD_RANGE)],
+    }]
+    m.struct_order = [1]
+    if extra_struct is Option.Some(es) {
+        m.struct_order.push(es.def)
+        m.structs.push(es.clone())
+    }
+    let f = ir_probe_fn(0, [BirParam { name: "x", slot: 0, ty: 2, convention: ParamConvention.Move }],
+        [BirSlot { id: 0, name: "x", ty: 2, kind: BirSlotKind.ParamValue }], 4, [2, 1, 3, 4], [
+            ir_probe_copy_load(0, BirPlace { root: 0, projections: [] }),
+            ir_probe_const(1, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1u64 }),
+            ir_probe_inst(BirOp.BufFilled { dst: 2, count: 1, elem_ty: 2, elem: 0 }),
+            ir_probe_inst(BirOp.MakeStruct { dst: 3, struct_hash: 1, fields: [2] }),
+        ], 3)
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    ir_probe_rt_args(mut m, 2, "std.rt.box_alloc_cell", 4)
+    m.functions[1].function.return_type = 1
+    BirWire {
+        target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536,
+        unchecked_bounds: false, module: m, library: Option<AbiPlan>.None,
+    }
+}
+
+test "Box.new emits proven alignment and lower-bound invariants on B64 and B32" {
+    let zst = BirStructDef { def: 3, fields: [], field_ranges: [] }
+    let a64 = BirStructDef {
+        def: 3, align: 64,
+        fields: [BirField { name: "x", ty: 1 }],
+        field_ranges: [Option.None],
+    }
+    let big24 = BirStructDef {
+        def: 3,
+        fields: [
+            BirField { name: "a", ty: 1 },
+            BirField { name: "b", ty: 1 },
+            BirField { name: "c", ty: 1 },
+        ],
+        field_ranges: [Option.None, Option.None, Option.None],
+    }
+    let zst_a64 = BirStructDef { def: 3, align: 64, fields: [], field_ranges: [] }
+    let cases: Vec<(str, bool, BirTypeNode, Option<BirStructDef>, u64, u64, u64)> = [
+        ("x86_64-unknown-linux-gnu", false, ty_scalar(BirScalar.U64), .None, 8, 8, 16),
+        ("x86_64-unknown-linux-gnu", false, BirTypeNode.Struct { def: 3 }, .Some(zst.clone()), 0, 1, 16),
+        ("x86_64-unknown-linux-gnu", false, BirTypeNode.Struct { def: 3 }, .Some(a64.clone()), 64, 64, 64),
+        ("x86_64-unknown-linux-gnu", false, BirTypeNode.Struct { def: 3 }, .Some(big24), 24, 8, 16),
+        ("x86_64-unknown-linux-gnu", false, BirTypeNode.Struct { def: 3 }, .Some(zst_a64), 0, 64, 64),
+        ("wasm32-unknown-unknown", true, ty_scalar(BirScalar.U64), .None, 8, 8, 16),
+        ("wasm32-unknown-unknown", true, BirTypeNode.Struct { def: 3 }, .Some(a64), 64, 64, 64),
+    ]
+    for (target, is_b32, elem, extra, sz, eal, eff_align) in cases {
+        let w = box_new_wire_for(target, elem, extra)
+        let ir = emit_fn_unit(ir_probe_unit(w, ["std.rt.box_alloc_cell"])?)?
+        let memo = emit_memo(w.module)
+        let sym = rt_symbol_in(w.module, memo, "std.rt.box_alloc_cell")?
+        let mask = eff_align - 1u64
+        assert ir.contains("%bx_raw64 = call fastcc i64 ${sym}(i64 0, i64 ${sz}, i64 ${eal}, i64 %bx_site)")
+        assert ir.contains("declare void @llvm.assume(i1 noundef)")
+        assert ir.contains("%bx_al_0 = and i64 %bx_raw64, ${mask}\n  %bx_al_ok_0 = icmp eq i64 %bx_al_0, 0\n  call void @llvm.assume(i1 %bx_al_ok_0)")
+        assert ir.contains("%bx_ge_0 = icmp uge i64 %bx_raw64, ${eff_align}\n  call void @llvm.assume(i1 %bx_ge_0)")
+        if is_b32 {
+            assert ir.contains("%bx_hi_0 = icmp ult i64 %bx_raw64, 4294967296\n  call void @llvm.assume(i1 %bx_hi_0)")
+        } else {
+            assert !ir.contains("%bx_hi_0")
+        }
+    }
+}
+
+test "clang -O2 folds Box.new empty-tag, null, and alignment guards away" {
+    let target = "x86_64-unknown-linux-gnu"
+    let w = box_new_wire_for(target, ty_scalar(BirScalar.U64), .None)
+    let ir = emit_fn_unit(ir_probe_unit(w, ["std.rt.box_alloc_cell"])?)?
+    let memo = emit_memo(w.module)
+    let fn_sym = memo_fn_symbol(w.module, memo, 0u32)?
+    let alloc_sym = rt_symbol_in(w.module, memo, "std.rt.box_alloc_cell")?
+    let prog = ir.clone()
+    prog.push("\ndeclare void @__blood_trap_bounds_check(ptr) noreturn\n")
+    prog.push("declare void @__blood_trap_double_free() noreturn\n")
+    prog.push("define i64 @read_fresh_probe(i64 %x) #0 {\nentry:\n")
+    prog.push("  %raw = call fastcc i64 ${fn_sym}(i64 %x)\n")
+    prog.push("  %tk = and i64 %raw, 1\n  %emp = icmp ne i64 %tk, 0\n  br i1 %emp, label %trap_b, label %chk_null\n")
+    prog.push("trap_b:\n  call void @__blood_trap_bounds_check(ptr null)\n  unreachable\n")
+    prog.push("chk_null:\n  %p = inttoptr i64 %raw to ptr\n  %v = load i64, ptr %p, align 8\n")
+    prog.push("  %z = icmp eq i64 %raw, 0\n  br i1 %z, label %done, label %chk_al8\n")
+    prog.push("chk_al8:\n  %m6 = and i64 %raw, 6\n  %b6 = icmp ne i64 %m6, 0\n  br i1 %b6, label %trap_d, label %chk_al16\n")
+    prog.push("chk_al16:\n  %m8 = and i64 %raw, 8\n  %b8 = icmp ne i64 %m8, 0\n  br i1 %b8, label %trap_d, label %done\n")
+    prog.push("trap_d:\n  call void @__blood_trap_double_free()\n  unreachable\n")
+    prog.push("done:\n  ret i64 %v\n}\n")
+    assert prog.contains("call fastcc i64 ${alloc_sym}(i64 0, i64 8, i64 8,")
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-box-inv-o2")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        shard_test_write("$dir/in.ll", prog)?
+        let out_ll = shard_test_command([
+            "-c",
+            "set -e; \"$$1\" -O2 -Wno-override-module -S -emit-llvm \"$$2/in.ll\" -o \"$$2/out.ll\" && cat \"$$2/out.ll\"",
+            "sh", cc, dir.clone(),
+        ])?
+        let body_at = out_ll.find_from("define i64 @read_fresh_probe(", 0)?
+        let body_end = out_ll.find_from("\n}", body_at)?
+        let probe_body = out_ll[body_at..body_end]
+        assert !probe_body.contains("@__blood_trap_bounds_check(")
+        assert !probe_body.contains("@__blood_trap_double_free(")
+        assert !probe_body.contains("br ")
+        assert probe_body.contains("align 16")
+        assert probe_body.contains("ret i64 %x")
     }
 }
 

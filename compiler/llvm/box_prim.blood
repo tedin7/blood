@@ -72,6 +72,27 @@ priv fn push_box_store_param(
     }
 }
 
+/// Emits LLVM invariants proven unconditionally by `std.rt.box_alloc_cell` on `raw64`:
+/// - `(raw64 & (eff_align - 1)) == 0` (live bit-0 tag clear, plus full cell alignment)
+/// - `raw64 >= eff_align` (always `>= 16`, outside the `Option<Box<T>>` `[0..16)` niche)
+/// where `eff_align = max(16, eal)` for power-of-two `eal` (falling back to `16` otherwise).
+/// On 32-bit targets `raw64 < 2^32` also holds, letting `trunc i64 %bx_raw64 to i32` preserve
+/// both bounds in the returned handle.
+priv fn push_box_alloc_invariants(mut out: str, mut fe: FnEmitter, raw64: str, eal: u64, is_b32: bool) {
+    let eff_align: u64 = if eal > 16u64 && (eal & (eal - 1u64)) == 0u64 { eal } else { 16u64 }
+    let mask: u64 = eff_align - 1u64
+    let n = fresh_tmp(mut fe)
+    out.push("  %bx_al_"); out.push_u64(n); out.push(" = and i64 "); out.push(raw64); out.push(", "); out.push_u64(mask); push_inst_end(mut out, fe)
+    out.push("  %bx_al_ok_"); out.push_u64(n); out.push(" = icmp eq i64 %bx_al_"); out.push_u64(n); out.push(", 0"); push_inst_end(mut out, fe)
+    out.push("  call void @llvm.assume(i1 %bx_al_ok_"); out.push_u64(n); out.push(")"); push_inst_end(mut out, fe)
+    out.push("  %bx_ge_"); out.push_u64(n); out.push(" = icmp uge i64 "); out.push(raw64); out.push(", "); out.push_u64(eff_align); push_inst_end(mut out, fe)
+    out.push("  call void @llvm.assume(i1 %bx_ge_"); out.push_u64(n); out.push(")"); push_inst_end(mut out, fe)
+    if is_b32 {
+        out.push("  %bx_hi_"); out.push_u64(n); out.push(" = icmp ult i64 "); out.push(raw64); out.push(", 4294967296"); push_inst_end(mut out, fe)
+        out.push("  call void @llvm.assume(i1 %bx_hi_"); out.push_u64(n); out.push(")"); push_inst_end(mut out, fe)
+    }
+}
+
 /// Traps `BoundsCheck` when `raw_reg` has the emptied bit-0 tag set, else defines `%bx_cell`.
 priv fn push_box_check_live(mut out: str, mut fe: FnEmitter, ity: str, raw_reg: str) {
     out.push("  %bx_tk = and "); out.push(ity); out.push(" "); out.push(raw_reg); out.push(", 1"); push_inst_end(mut out, fe)
@@ -251,6 +272,7 @@ pub fn emit_std_box_primitive(mut e: Emit, mut run: FnEmit, m: BirModule, prim: 
             e.out.push("  %bx_site = ptrtoint ptr "); e.out.push(site); e.out.push(" to i64"); push_inst_end(mut e.out, fe)
             let asym = rt_symbol_in(m, e.memo, "std.rt.box_alloc_cell")?
             e.out.push("  %bx_raw64 = call fastcc i64 "); e.out.push(asym); e.out.push("(i64 0, i64 "); e.out.push_u64(sz); e.out.push(", i64 "); e.out.push_u64(eal); e.out.push(", i64 %bx_site)"); push_inst_end(mut e.out, fe)
+            push_box_alloc_invariants(mut e.out, mut fe, "%bx_raw64", eal, is_b32)
             inst_push(mut e.out, fe, "  %bx_cell = inttoptr i64 %bx_raw64 to ptr")
             push_box_store_param(mut e.out, mut fe, c.abi.params[0], 0u64, "%bx_cell", esa, pal)
             match c.abi.ret {
